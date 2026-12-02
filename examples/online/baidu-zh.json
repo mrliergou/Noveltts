@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "packId": "on-baidu-zh",
+  "revision": 1,
+  "provider": "bdotts",
+  "name": "百度中文语音",
+  "voices": [
+    {
+      "code": "bd-per-0",
+      "providerVoiceId": "0",
+      "name": "度小美",
+      "locale": "zh"
+    },
+    {
+      "code": "bd-per-4114",
+      "providerVoiceId": "4114",
+      "name": "阿龙",
+      "locale": "zh"
+    }
+  ]
+}

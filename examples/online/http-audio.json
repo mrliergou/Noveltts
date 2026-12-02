@@ -1,0 +1,41 @@
+{
+  "schemaVersion": 1,
+  "packId": "on-my-service",
+  "revision": 1,
+  "provider": "http-audio",
+  "name": "自建在线语音",
+  "connection": {
+    "origin": "https://speech.example.org",
+    "auth": "none",
+    "catalog": {
+      "path": "/voices",
+      "items": "voices",
+      "fields": {
+        "id": "id",
+        "name": "name",
+        "locale": "locale"
+      }
+    },
+    "synthesis": {
+      "method": "POST",
+      "path": "/synthesize",
+      "json": {
+        "text": "{text}",
+        "voice": "{providerVoiceId}",
+        "rate": "{rate}",
+        "pitch": "{pitch}"
+      },
+      "response": {
+        "format": "wav"
+      }
+    }
+  },
+  "voices": [
+    {
+      "code": "narrator",
+      "providerVoiceId": "narrator-zh",
+      "name": "旁白",
+      "locale": "zh-CN"
+    }
+  ]
+}

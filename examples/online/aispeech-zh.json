@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "packId": "on-aispeech-zh",
+  "revision": 1,
+  "provider": "http_aispeech",
+  "name": "思必驰中文试听",
+  "voices": [
+    {
+      "code": "linbafp_qingxin",
+      "providerVoiceId": "linbafp_qingxin",
+      "name": "零八",
+      "locale": "zh"
+    },
+    {
+      "code": "gdfanfp",
+      "providerVoiceId": "gdfanfp",
+      "name": "芳芳",
+      "locale": "zh"
+    }
+  ]
+}

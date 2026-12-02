@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "packId": "on-edge-zh",
+  "revision": 1,
+  "provider": "edgetts",
+  "name": "Edge 中文",
+  "voices": [
+    {
+      "code": "xiaoxiao",
+      "providerVoiceId": "zh-CN-XiaoxiaoNeural",
+      "name": "晓晓",
+      "locale": "zh-CN"
+    },
+    {
+      "code": "yunxi",
+      "providerVoiceId": "zh-CN-YunxiNeural",
+      "name": "云希",
+      "locale": "zh-CN"
+    },
+    {
+      "code": "xiaobei",
+      "providerVoiceId": "zh-CN-liaoning-XiaobeiNeural",
+      "name": "晓北",
+      "locale": "zh-CN-liaoning"
+    },
+    {
+      "code": "hiugaai",
+      "providerVoiceId": "zh-HK-HiuGaaiNeural",
+      "name": "曉佳",
+      "locale": "zh-HK"
+    },
+    {
+      "code": "hsiaochen",
+      "providerVoiceId": "zh-TW-HsiaoChenNeural",
+      "name": "曉臻",
+      "locale": "zh-TW"
+    }
+  ]
+}

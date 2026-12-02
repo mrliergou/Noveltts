@@ -1,0 +1,3 @@
+code,providerVoiceId,name,locale,rate,pitch,volume
+xiaoxiao,zh-CN-XiaoxiaoNeural,晓晓,zh-CN,1,1,1
+yunxi,zh-CN-YunxiNeural,云希,zh-CN,0.95,1,1

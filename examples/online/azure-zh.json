@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "packId": "on-azure-zh",
+  "revision": 1,
+  "provider": "azure-speech",
+  "name": "Azure 中文",
+  "connection": {
+    "region": "eastasia"
+  },
+  "voices": [
+    {
+      "code": "xiaoxiao",
+      "providerVoiceId": "zh-CN-XiaoxiaoNeural",
+      "name": "晓晓",
+      "locale": "zh-CN"
+    },
+    {
+      "code": "yunxi",
+      "providerVoiceId": "zh-CN-YunxiNeural",
+      "name": "云希",
+      "locale": "zh-CN"
+    }
+  ]
+}
