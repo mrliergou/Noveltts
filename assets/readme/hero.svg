@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="400" viewBox="0 0 1200 400" role="img" aria-labelledby="hero-title hero-desc">
+  <title id="hero-title">NovelTTS — Android 小说多角色朗读引擎</title>
+  <desc id="hero-desc">NovelTTS 为小说旁白与已配置人物分配不同声音，在应用内朗读、Android 系统 TTS 和 Legado HTTP 三个入口共用同一套文本与配音规则。右侧示例展示叙述段使用旁白白桦，林舟与许宁两句对白分别使用本书声音池固定配音。</desc>
+
+  <!-- Canvas background (high contrast on both light and dark GitHub themes) -->
+  <rect x="0" y="0" width="1200" height="400" rx="28" fill="#EBF6F1"/>
+  <rect x="1" y="1" width="1198" height="398" rx="27" fill="none" stroke="#D1E4DC" stroke-width="2"/>
+
+  <!-- Subtle background book-page geometry -->
+  <path d="M0 328 Q260 284 560 338 T1200 318 V372 A28 28 0 0 1 1172 400 H28 A28 28 0 0 1 0 372 Z" fill="#E0F0E9" opacity="0.7"/>
+
+  <!-- Left column: Project identity & value proposition -->
+  <g id="brand-mark" transform="translate(56 44)">
+    <path d="M12 0 H52 A12 12 0 0 1 64 12 V44 A12 12 0 0 1 52 56 H28 L12 68 V56 H12 A12 12 0 0 1 0 44 V12 A12 12 0 0 1 12 0 Z" fill="#005B57"/>
+    <g fill="none" stroke="#EBF6F1" stroke-width="4.5" stroke-linecap="round">
+      <path d="M16 34 V22 M24 40 V16 M40 40 V16 M48 34 V22"/>
+      <path d="M32 45 V11" stroke="#F0A87C"/>
+    </g>
+  </g>
+
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">
+    <text x="136" y="70" fill="#005B57" font-size="21" font-weight="700">Android 小说多角色朗读引擎</text>
+    <text x="136" y="100" fill="#516368" font-size="18" font-weight="500">按书固定配音 · 多引擎混用 · 预算可控</text>
+
+    <text x="56" y="182" fill="#005B57" font-size="62" font-weight="800" letter-spacing="-1">NovelTTS</text>
+
+    <text x="56" y="234" fill="#202D33" font-size="25" font-weight="600">旁白与人物各有配音，三入口始终一致</text>
+    <text x="56" y="272" fill="#46585D" font-size="19" font-weight="400">应用内朗读 · 系统 TTS · Legado HTTP 共用同一套规则</text>
+  </g>
+
+  <!-- Platform / capability metadata pills -->
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" font-weight="600" text-anchor="middle">
+    <rect x="56" y="310" width="152" height="40" rx="20" fill="#FFFFFF" stroke="#C8DDD4" stroke-width="1.5"/>
+    <text x="132" y="336" fill="#005B57">Android 8.0+</text>
+
+    <rect x="220" y="310" width="136" height="40" rx="20" fill="#FFFFFF" stroke="#C8DDD4" stroke-width="1.5"/>
+    <text x="288" y="336" fill="#005B57">arm64-v8a</text>
+
+    <rect x="368" y="310" width="214" height="40" rx="20" fill="#005B57"/>
+    <text x="475" y="336" fill="#FFFFFF">语音包 + 在线服务</text>
+  </g>
+
+  <!-- Right column: Concrete novel dialogue-to-voice specimen card -->
+  <g id="dialogue-specimen">
+    <rect x="644" y="32" width="508" height="336" rx="22" fill="#FFFFFF" stroke="#CBE0D7" stroke-width="2"/>
+
+    <!-- Card header -->
+    <circle cx="674" cy="64" r="6" fill="#005B57"/>
+    <text x="690" y="71" fill="#005B57" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="20" font-weight="700">实时分段配音示意</text>
+    <rect x="998" y="47" width="128" height="32" rx="16" fill="#EBF6F1"/>
+    <text x="1062" y="69" fill="#005B57" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" font-weight="600" text-anchor="middle">三入口同步</text>
+    <line x1="668" y1="90" x2="1128" y2="90" stroke="#E4EEE9" stroke-width="1.5"/>
+
+    <!-- Row 1: Narrator -->
+    <rect x="668" y="104" width="460" height="74" rx="14" fill="#F4F9F7"/>
+    <rect x="668" y="104" width="7" height="74" rx="3.5" fill="#005B57"/>
+    <rect x="688" y="113" width="142" height="28" rx="14" fill="#DCEEE7"/>
+    <text x="759" y="133" fill="#005B57" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" font-weight="700" text-anchor="middle">旁白 · 白桦</text>
+    <text x="1112" y="133" fill="#516368" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" text-anchor="end">工作台旁白</text>
+    <text x="688" y="166" fill="#202D33" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="20" font-weight="500">夜色渐深，窗边仍亮着一盏灯。</text>
+
+    <!-- Row 2: Character A -->
+    <rect x="668" y="188" width="460" height="74" rx="14" fill="#FDF8F4"/>
+    <rect x="668" y="188" width="7" height="74" rx="3.5" fill="#BE5C2A"/>
+    <rect x="688" y="197" width="166" height="28" rx="14" fill="#F7E3D5"/>
+    <text x="771" y="217" fill="#9C4519" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" font-weight="700" text-anchor="middle">林舟 · 固定配音</text>
+    <text x="1112" y="217" fill="#516368" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" text-anchor="end">本书声音池</text>
+    <text x="688" y="250" fill="#202D33" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="20" font-weight="500">林舟说：“明天一早就出发。”</text>
+
+    <!-- Row 3: Character B -->
+    <rect x="668" y="272" width="460" height="74" rx="14" fill="#F4F9F7"/>
+    <rect x="668" y="272" width="7" height="74" rx="3.5" fill="#007770"/>
+    <rect x="688" y="281" width="166" height="28" rx="14" fill="#DCEEE7"/>
+    <text x="771" y="301" fill="#005B57" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" font-weight="700" text-anchor="middle">许宁 · 固定配音</text>
+    <text x="1112" y="301" fill="#516368" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" text-anchor="end">本书声音池</text>
+    <text x="688" y="334" fill="#202D33" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="20" font-weight="500">许宁说：“好，我在桥头等你。”</text>
+  </g>
+</svg>

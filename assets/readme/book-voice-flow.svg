@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300" viewBox="0 0 1200 300" role="img" aria-labelledby="title desc">
   <title id="title">按书配置人物与固定配音</title>
-  <desc id="desc">依次选择书籍、手动添加已知人物、保存人物的配音绑定。人物需由用户配置，此示意不表示自动发现人物。声音池重排或重启不会重新分配已有绑定。</desc>
+  <desc id="desc">依次选择书籍、添加或发现人物、保存人物的固定配音绑定。声音池重排或重启不会自动覆盖已有绑定；需要按新声音池刷新时可手动执行按池重配人物。</desc>
   <rect width="1200" height="300" rx="24" fill="#F4F7F5"/>
 
   <g id="choose-book" transform="translate(200 102)" fill="none" stroke="#005B57" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">

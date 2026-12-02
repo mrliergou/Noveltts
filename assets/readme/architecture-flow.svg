@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="390" viewBox="0 0 1200 390" role="img" aria-labelledby="arch-title arch-desc">
+  <title id="arch-title">NovelTTS 统一朗读与规则边界管线</title>
+  <desc id="arch-desc">小说正文依次经过正文预处理、角色与规则边界判定、多引擎合成与本地无变调变速，最终在应用内播放、Android 系统 TTS 和 Legado HTTP 三个入口保持一致输出。</desc>
+
+  <!-- Canvas background -->
+  <rect x="0" y="0" width="1200" height="390" rx="24" fill="#F4F7F5"/>
+  <rect x="1" y="1" width="1198" height="388" rx="23" fill="none" stroke="#DDE7E2" stroke-width="2"/>
+
+  <!-- Header -->
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">
+    <text x="44" y="54" fill="#005B57" font-size="26" font-weight="700">同一套文本与配音链路，贯通三大朗读入口</text>
+    <text x="1156" y="54" fill="#516368" font-size="18" font-weight="500" text-anchor="end">旁白统一 · 按书隔离 · 本地无变调变速</text>
+  </g>
+
+  <!-- Stage 01 -->
+  <g id="stage-1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">
+    <rect x="44" y="84" width="254" height="252" rx="18" fill="#FFFFFF" stroke="#D3E2DC" stroke-width="2"/>
+    <rect x="66" y="106" width="50" height="28" rx="14" fill="#EBF6F1"/>
+    <text x="91" y="126" fill="#005B57" font-size="18" font-weight="700" text-anchor="middle">01</text>
+    <text x="66" y="170" fill="#202D33" font-size="24" font-weight="700">正文预处理</text>
+    <line x1="66" y1="190" x2="276" y2="190" stroke="#E5EFEA" stroke-width="1.5"/>
+    <text x="66" y="226" fill="#415358" font-size="19">• 替换规则与多音字</text>
+    <text x="66" y="262" fill="#415358" font-size="19">• 旁白与对白切分</text>
+    <text x="66" y="298" fill="#415358" font-size="19">• 说话句式与别名</text>
+  </g>
+
+  <!-- Arrow 1 -> 2 -->
+  <path d="M306 210 H322 M314 201 L323 210 L314 219" fill="none" stroke="#89A69C" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Stage 02 (highlighted rule-boundary card) -->
+  <g id="stage-2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">
+    <rect x="330" y="84" width="254" height="252" rx="18" fill="#FFFFFF" stroke="#E4C7B5" stroke-width="2"/>
+    <rect x="352" y="106" width="50" height="28" rx="14" fill="#FBF0E8"/>
+    <text x="377" y="126" fill="#BE5C2A" font-size="18" font-weight="700" text-anchor="middle">02</text>
+    <text x="352" y="170" fill="#202D33" font-size="24" font-weight="700">角色与边界</text>
+    <line x1="352" y1="190" x2="562" y2="190" stroke="#F0E2D8" stroke-width="1.5"/>
+    <text x="352" y="226" fill="#415358" font-size="19">• 旁白以工作台为准</text>
+    <text x="352" y="262" fill="#415358" font-size="19">• 选书独占人物与池</text>
+    <text x="352" y="298" fill="#415358" font-size="19">• 全局角色自动隔离</text>
+  </g>
+
+  <!-- Arrow 2 -> 3 -->
+  <path d="M592 210 H608 M600 201 L609 210 L600 219" fill="none" stroke="#89A69C" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Stage 03 -->
+  <g id="stage-3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">
+    <rect x="616" y="84" width="254" height="252" rx="18" fill="#FFFFFF" stroke="#D3E2DC" stroke-width="2"/>
+    <rect x="638" y="106" width="50" height="28" rx="14" fill="#EBF6F1"/>
+    <text x="663" y="126" fill="#005B57" font-size="18" font-weight="700" text-anchor="middle">03</text>
+    <text x="638" y="170" fill="#202D33" font-size="24" font-weight="700">多引擎合成</text>
+    <line x1="638" y1="190" x2="848" y2="190" stroke="#E5EFEA" stroke-width="1.5"/>
+    <text x="638" y="226" fill="#415358" font-size="19">• 在线服务与语音包</text>
+    <text x="638" y="262" fill="#415358" font-size="19">• 本地无变调变速</text>
+    <text x="638" y="298" fill="#415358" font-size="19">• 余额与单 Key 限额</text>
+  </g>
+
+  <!-- Arrow 3 -> 4 -->
+  <path d="M878 210 H894 M886 201 L895 210 L886 219" fill="none" stroke="#89A69C" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Stage 04 (primary teal anchor) -->
+  <g id="stage-4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">
+    <rect x="902" y="84" width="254" height="252" rx="18" fill="#005B57"/>
+    <rect x="924" y="106" width="50" height="28" rx="14" fill="#0A736D"/>
+    <text x="949" y="126" fill="#F0A87C" font-size="18" font-weight="700" text-anchor="middle">04</text>
+    <text x="924" y="170" fill="#FFFFFF" font-size="24" font-weight="700">三入口输出</text>
+    <line x1="924" y1="190" x2="1134" y2="190" stroke="#1E7570" stroke-width="1.5"/>
+    <text x="924" y="226" fill="#EBF6F1" font-size="19">• 应用内播放与续读</text>
+    <text x="924" y="262" fill="#EBF6F1" font-size="19">• Android 系统 TTS</text>
+    <text x="924" y="298" fill="#EBF6F1" font-size="19">• Legado HTTP 转发</text>
+  </g>
+
+  <!-- Bottom note -->
+  <text x="600" y="368" fill="#516368" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" text-anchor="middle">切换书籍或调整参数后，新朗读段立即统一生效；未选书时才启用侧栏全局角色</text>
+</svg>
