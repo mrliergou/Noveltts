@@ -2,15 +2,12 @@ package app.noveltts.data.config
 
 import app.noveltts.data.stringOrDefault
 
+import app.noveltts.data.config.RuleJsonCodec.DecodePolicy
 import app.noveltts.data.JsonInput
 import app.noveltts.domain.ReplacementRule
-import app.noveltts.domain.RoleMatchScope
-import app.noveltts.domain.ReplacementScope
-import app.noveltts.domain.RoleMatchMode
 import app.noveltts.domain.RoleRule
 import app.noveltts.domain.RuleGroup
 import app.noveltts.domain.RuleSet
-import app.noveltts.domain.VoiceSelectionMode
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -68,8 +65,7 @@ data class RulesImportPreview<T>(
  * 规则导入导出的纯数据层：解析、校验、冲突预览与合并，不依赖 Android 与 Compose，可直接单测。
  *
  * 文件格式与 [RulesRepository] 的 v2 结构一致（`{schema, groups, items}`），额外带
- * `kind` 与 `exportedAt` 便于诊断。编码/解码逻辑与仓库保持一致，但仓库里的实现是私有的，
- * 这里保留一份用于导入导出；修改字段时两处都要改。
+ * `kind` 与 `exportedAt` 便于诊断。字段由 [RuleJsonCodec] 共用，导入限制、冲突与合并归本层。
  */
 object RulesImport {
     /** 导入文件上限 1 MB。 */
@@ -95,10 +91,10 @@ object RulesImport {
     // ---- 导出 ---------------------------------------------------------------
 
     fun exportRoles(set: RuleSet<RoleRule>): String =
-        exportJson(RulesKind.ROLE, set.groups, set.items.map(::encodeRole))
+        exportJson(RulesKind.ROLE, set.groups, set.items.map(RuleJsonCodec::encodeRole))
 
     fun exportReplacements(set: RuleSet<ReplacementRule>): String =
-        exportJson(RulesKind.REPLACEMENT, set.groups, set.items.map(::encodeReplacement))
+        exportJson(RulesKind.REPLACEMENT, set.groups, set.items.map(RuleJsonCodec::encodeReplacement))
 
     fun exportFileName(kind: RulesKind, date: LocalDate = LocalDate.now()): String =
         "${kind.filePrefix}-export-${date.toString().replace("-", "")}.json"
@@ -109,53 +105,9 @@ object RulesImport {
             .put("kind", kind.jsonKind)
             .put("app", APP_TAG)
             .put("exportedAt", Instant.now().toString())
-            .put("groups", encodeGroups(groups))
+            .put("groups", RuleJsonCodec.encodeGroups(groups))
             .put("items", JSONArray().apply { items.forEach(::put) })
             .toString(2)
-
-    private fun encodeGroups(groups: List<RuleGroup>) = JSONArray().apply {
-        groups.forEach { group ->
-            put(
-                JSONObject()
-                    .put("id", group.id)
-                    .put("name", group.name)
-                    .put("enabled", group.enabled)
-                    .put("order", group.order),
-            )
-        }
-    }
-
-    private fun encodeRole(rule: RoleRule) = JSONObject()
-        .put("id", rule.id)
-        .put("name", rule.name)
-        .put("pattern", rule.pattern)
-        .put("voiceIds", JSONArray(rule.voiceIds))
-        .put("voiceId", rule.primaryVoiceId.orEmpty())
-        .put("priority", rule.priority)
-        .put("onlyDialogue", rule.onlyDialogue)
-        .put("enabled", rule.enabled)
-        .put("groupId", rule.groupId)
-        .put("matchMode", rule.matchMode.name)
-        .put("voiceSelectionMode", rule.voiceSelectionMode.name)
-        .put("matchScope", rule.matchScope.name)
-        .put("contextChars", rule.contextChars)
-        .put("speechRate", rule.speechRate)
-        .put("speechPitch", rule.speechPitch)
-        .put("speechVolume", rule.speechVolume)
-        .put("sortIndex", rule.sortIndex)
-
-    private fun encodeReplacement(rule: ReplacementRule) = JSONObject()
-        .put("id", rule.id)
-        .put("name", rule.name)
-        .put("find", rule.find)
-        .put("replaceWith", rule.replaceWith)
-        .put("isRegex", rule.isRegex)
-        .put("scope", rule.scope.name)
-        .put("targetRoleId", rule.targetRoleId)
-        .put("enabled", rule.enabled)
-        .put("order", rule.order)
-        .put("sortIndex", rule.sortIndex)
-        .put("groupId", rule.groupId)
 
     // ---- 解析与冲突预览 -----------------------------------------------------
 
@@ -170,7 +122,7 @@ object RulesImport {
         externalImport = externalImport,
         currentGroups = currentGroups,
         existing = existing,
-        decode = ::decodeRole,
+        decode = { item, index, schema -> RuleJsonCodec.decodeRole(item, index, schema, DecodePolicy.IMPORT) },
         idOf = RoleRule::id,
         nameOf = RoleRule::name,
         groupOf = RoleRule::groupId,
@@ -189,7 +141,7 @@ object RulesImport {
         externalImport = externalImport,
         currentGroups = currentGroups,
         existing = existing,
-        decode = ::decodeReplacement,
+        decode = { item, index, schema -> RuleJsonCodec.decodeReplacement(item, index, schema, DecodePolicy.IMPORT) },
         idOf = ReplacementRule::id,
         nameOf = ReplacementRule::name,
         groupOf = ReplacementRule::groupId,
@@ -216,7 +168,7 @@ object RulesImport {
         if (externalImport && rawItems.size > MAX_ITEMS) {
             throw IllegalArgumentException("文件包含 ${rawItems.size} 条规则，超过 ${MAX_ITEMS} 条上限，请拆分后再导入")
         }
-        val importedGroups = normalizeRuleGroups(readGroups(root))
+        val importedGroups = normalizeRuleGroups(RuleJsonCodec.readGroups(root))
         val knownGroups = importedGroups.mapTo(HashSet()) { it.id }
         val seenIds = HashSet<String>()
         var dropped = 0
@@ -437,76 +389,11 @@ object RulesImport {
         }
     }
 
-    private fun readGroups(root: JSONObject): List<RuleGroup> {
-        val array = root.optJSONArray("groups") ?: return emptyList()
-        return (0 until array.length()).mapNotNull { index ->
-            val item = array.optJSONObject(index) ?: return@mapNotNull null
-            val id = item.stringOrDefault("id").takeIf { it.isNotBlank() } ?: return@mapNotNull null
-            RuleGroup(
-                id = id,
-                name = item.stringOrDefault("name").ifBlank {
-                    if (id == RuleGroup.DEFAULT_ID) RuleGroup.DEFAULT.name else id
-                },
-                enabled = item.optBoolean("enabled", true),
-                order = item.optInt("order", 100),
-            )
-        }
-    }
+    internal fun decodeRoleDraft(item: JSONObject): RoleRule =
+        requireNotNull(RuleJsonCodec.decodeRole(item, 0, SCHEMA, DecodePolicy.DRAFT))
 
-    internal fun decodeRoleDraft(item: JSONObject): RoleRule = requireNotNull(decodeRoleFields(item, 0, SCHEMA, true))
-    internal fun decodeReplacementDraft(item: JSONObject): ReplacementRule = requireNotNull(decodeReplacementFields(item, 0, SCHEMA, true))
-
-    private fun decodeRole(item: JSONObject, index: Int, schema: Int): RoleRule? = decodeRoleFields(item, index, schema, false)
-
-    private fun decodeRoleFields(item: JSONObject, index: Int, schema: Int, incomplete: Boolean): RoleRule? {
-        val pattern = item.stringOrDefault("pattern")
-        if (!incomplete && pattern.isBlank()) return null
-        val name = if (incomplete) item.stringOrDefault("name") else item.stringOrDefault("name").trim().ifBlank { pattern }
-        val legacyVoice = item.stringOrDefault("voiceId").takeIf { it.isNotBlank() }
-        val voiceIds = if (schema >= 2) {
-            item.optJSONArray("voiceIds")?.toStringList() ?: listOfNotNull(legacyVoice)
-        } else {
-            listOfNotNull(legacyVoice)
-        }
-        return RoleRule(
-            id = item.stringOrDefault("id").ifBlank { "import-role-$index" },
-            name = name,
-            pattern = pattern,
-            voiceIds = voiceIds,
-            priority = item.optInt("priority", 100),
-            onlyDialogue = item.optBoolean("onlyDialogue", true),
-            enabled = item.optBoolean("enabled", true),
-            groupId = if (schema >= 2) item.stringOrDefault("groupId").ifBlank { RuleGroup.DEFAULT_ID } else RuleGroup.DEFAULT_ID,
-            matchMode = item.optEnum("matchMode", RoleMatchMode.REGEX_CONTAINS),
-            voiceSelectionMode = item.optEnum("voiceSelectionMode", VoiceSelectionMode.FIXED),
-            matchScope = item.optEnum("matchScope", RoleMatchScope.SEGMENT),
-            contextChars = item.optInt("contextChars", 200).coerceIn(1, 2000),
-            speechRate = item.optDouble("speechRate", 1.0).toFloat().takeIf { it.isFinite() }?.coerceIn(0.25f, 4f) ?: 1f,
-            speechPitch = item.optDouble("speechPitch", 1.0).toFloat().takeIf { it.isFinite() }?.coerceIn(0.25f, 4f) ?: 1f,
-            speechVolume = item.optDouble("speechVolume", 1.0).toFloat().takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 1f,
-            sortIndex = item.optInt("sortIndex", index),
-        )
-    }
-
-    private fun decodeReplacement(item: JSONObject, index: Int, schema: Int): ReplacementRule? = decodeReplacementFields(item, index, schema, false)
-
-    private fun decodeReplacementFields(item: JSONObject, index: Int, schema: Int, incomplete: Boolean): ReplacementRule? {
-        val find = item.stringOrDefault("find")
-        if (!incomplete && find.isEmpty()) return null
-        return ReplacementRule(
-            id = item.stringOrDefault("id").ifBlank { "import-replacement-$index" },
-            name = if (incomplete) item.stringOrDefault("name") else item.stringOrDefault("name").ifBlank { find },
-            find = find,
-            replaceWith = item.stringOrDefault("replaceWith"),
-            isRegex = item.optBoolean("isRegex", false),
-            scope = item.optEnum("scope", ReplacementScope.ALL),
-            targetRoleId = item.stringOrDefault("targetRoleId"),
-            enabled = item.optBoolean("enabled", true),
-            order = item.optInt("order", 100),
-            sortIndex = item.optInt("sortIndex", index),
-            groupId = if (schema >= 2) item.stringOrDefault("groupId").ifBlank { RuleGroup.DEFAULT_ID } else RuleGroup.DEFAULT_ID,
-        )
-    }
+    internal fun decodeReplacementDraft(item: JSONObject): ReplacementRule =
+        requireNotNull(RuleJsonCodec.decodeReplacement(item, 0, SCHEMA, DecodePolicy.DRAFT))
 
     // ---- 通用工具 -----------------------------------------------------------
 
@@ -551,9 +438,3 @@ internal fun normalizeRuleGroups(groups: List<RuleGroup>): List<RuleGroup> {
 /** 新分组排在现有分组之后。 */
 internal fun nextRuleGroupOrder(groups: List<RuleGroup>): Int =
     (groups.maxOfOrNull { it.order } ?: RuleGroup.DEFAULT.order) + 100
-
-private fun JSONArray.toStringList(): List<String> =
-    (0 until length()).mapNotNull { stringOrDefault(it).takeIf { value -> value.isNotBlank() } }
-
-private inline fun <reified T : Enum<T>> JSONObject.optEnum(key: String, default: T): T =
-    enumValues<T>().firstOrNull { it.name == stringOrDefault(key) } ?: default

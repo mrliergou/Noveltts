@@ -47,6 +47,7 @@ data class ParsedBackup(
     val includesProfiles: Boolean = true,
     val voiceOverrides: Map<String, app.noveltts.data.voicepack.VoiceOverride>? = null,
     val bookLibrary: BookLibrary? = null,
+    val onlineServices: List<app.noveltts.data.online.OnlineService>? = null,
 ) {
     val settingsCount: Int get() = settings.size
 }
@@ -58,13 +59,14 @@ data class BackupRestorePreview(
     val replacements: RulesImportPreview<ReplacementRule>,
     val bookRevision: String? = null,
     val bookFingerprint: String? = null,
+    val serviceFingerprint: String? = null,
 ) {
     val roleNewCount: Int get() = roles.newCount
     val roleConflictCount: Int get() = roles.conflictCount
     val replacementNewCount: Int get() = replacements.newCount
     val replacementConflictCount: Int get() = replacements.conflictCount
     val hasConflict: Boolean get() = roles.hasConflict || replacements.hasConflict
-    val isEmpty: Boolean get() = roles.entries.isEmpty() && replacements.entries.isEmpty() && backup.bookLibrary?.books.isNullOrEmpty()
+    val isEmpty: Boolean get() = roles.entries.isEmpty() && replacements.entries.isEmpty() && backup.bookLibrary?.books.isNullOrEmpty() && backup.onlineServices.isNullOrEmpty()
 }
 
 /**
@@ -132,6 +134,7 @@ object BackupManager {
         voiceHints: Map<String, String> = emptyMap(),
         voiceOverrides: Map<String, app.noveltts.data.voicepack.VoiceOverride>? = null,
         bookLibrary: BookLibrary? = null,
+        onlineServices: List<app.noveltts.data.online.OnlineService>? = null,
     ): String {
         val roles = JSONObject(RulesImport.exportRoles(roleSet))
         val replacements = JSONObject(RulesImport.exportReplacements(replacementSet))
@@ -148,6 +151,7 @@ object BackupManager {
             .put("voiceHints", JSONObject(voiceHints))
         if (voiceOverrides != null) root.put("voiceOverrides", JSONObject(app.noveltts.data.voicepack.VoiceOverrides.encode(voiceOverrides)))
         if (bookLibrary != null) root.put("bookLibrary", JSONObject(BookLibraryJson.encode(bookLibrary)))
+        if (onlineServices != null) root.put("onlineServices", JSONObject(app.noveltts.data.online.OnlineServiceJson.encode(onlineServices)))
         if (credentials != null && !credentials.isEmpty) {
             val json = JSONObject()
             credentials.license?.takeIf { it.isNotBlank() }?.let { json.put("license", it.take(MAX_LICENSE_CHARS)) }
@@ -196,6 +200,7 @@ object BackupManager {
             includesProfiles = root.has("profiles"),
             voiceOverrides = root.optJSONObject("voiceOverrides")?.let { app.noveltts.data.voicepack.VoiceOverrides.decode(it.toString()) },
             bookLibrary = if (root.has("bookLibrary")) BookLibraryJson.decode(root.getJSONObject("bookLibrary").toString()) else null,
+            onlineServices = if (root.has("onlineServices")) app.noveltts.data.online.OnlineServiceJson.decode(root.getJSONObject("onlineServices").toString()) else null,
             voiceHints = root.optJSONObject("voiceHints")?.let { hints ->
                 hints.keys().asSequence().take(1000).associateWith { hints.stringOrDefault(it).take(160) } } ?: emptyMap(),
         )
@@ -231,10 +236,12 @@ object BackupManager {
         currentReplacements: List<ReplacementRule>,
         bookRevision: String? = null,
         bookFingerprint: String? = null,
+        serviceFingerprint: String? = null,
     ): BackupRestorePreview = BackupRestorePreview(
         backup = backup,
         bookRevision = bookRevision,
         bookFingerprint = bookFingerprint,
+        serviceFingerprint = serviceFingerprint,
         roles = RulesImport.previewRoles(backup.rolesJson, currentRoleGroups, currentRoles, externalImport = false),
         replacements = RulesImport.previewReplacements(
             backup.replacementsJson,

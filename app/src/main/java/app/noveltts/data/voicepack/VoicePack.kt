@@ -8,6 +8,7 @@ import org.json.JSONObject
 enum class VoicePackFormat {
     LEGACY_JSON,
     ORIGINAL_YAML,
+    ONLINE_YAML,
     ;
 
     companion object {
@@ -71,6 +72,8 @@ data class PackVoice(
     val description: String = "",
     val note: String = "",
     val avatar: String = "",
+    val styles: List<String> = emptyList(),
+    val style: String? = null,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
@@ -129,6 +132,7 @@ data class VoicePack(
     val format: VoicePackFormat = VoicePackFormat.LEGACY_JSON,
     val engines: List<PackEngine> = emptyList(),
     val contentRevision: String = "",
+    val connection: OnlineConnection? = null,
 ) {
     val isOriginal: Boolean get() = format == VoicePackFormat.ORIGINAL_YAML
 
@@ -186,6 +190,8 @@ data class VoicePack(
     }
 }
 
+enum class CatalogInstallState { AVAILABLE, RELATED, IDENTICAL }
+
 /** 在线目录条目：描述一个可下载的语音包。 */
 data class CatalogEntry(
     val id: String,
@@ -198,7 +204,19 @@ data class CatalogEntry(
     val sizeBytes: Long = 0L,
     val voiceCount: Int = 0,
 ) {
+    fun installState(packs: List<VoicePack>): CatalogInstallState {
+        val digest = sha256?.trim()
+        if (digest != null && SHA256_FORMAT.matches(digest) && packs.any { digest.equals(it.contentRevision, ignoreCase = true) }) {
+            return CatalogInstallState.IDENTICAL
+        }
+        // A directory ID or source URL associates a listing with a pack, but its ZIP can change.
+        return if (packs.any { it.id == id || it.sourceUrl == url }) CatalogInstallState.RELATED
+            else CatalogInstallState.AVAILABLE
+    }
+
     companion object {
+        private val SHA256_FORMAT = Regex("[0-9a-fA-F]{64}")
+
         fun fromJson(json: JSONObject): CatalogEntry? {
             val id = json.stringOrDefault("id").trim()
             val url = json.stringOrDefault("url").trim()

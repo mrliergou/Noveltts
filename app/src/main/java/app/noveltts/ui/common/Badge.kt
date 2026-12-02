@@ -15,10 +15,10 @@ fun Badge(text: String, highlight: Boolean = false) {
     Text(
         text = text,
         style = MaterialTheme.typography.labelSmall,
-        color = if (highlight) colors.primary else colors.onSurfaceVariant,
+        color = if (highlight) colors.onPrimaryContainer else colors.onSurfaceVariant,
         modifier = Modifier
             .background(
-                color = if (highlight) colors.primary.copy(alpha = 0.12f) else colors.surfaceVariant,
+                color = if (highlight) colors.primaryContainer else colors.surfaceContainerHigh,
                 shape = RoundedCornerShape(6.dp),
             )
             .padding(horizontal = 6.dp, vertical = 2.dp),

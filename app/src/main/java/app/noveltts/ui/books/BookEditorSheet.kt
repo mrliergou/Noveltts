@@ -15,6 +15,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import app.noveltts.data.config.BookLibraryJson
+import app.noveltts.data.voicepack.addVisibleVoices
+import app.noveltts.data.voicepack.removeVisibleVoices
 import app.noveltts.domain.BookCharacter
 import app.noveltts.domain.BookRoleProfile
 import app.noveltts.domain.BookVoiceMode
@@ -89,10 +91,11 @@ internal fun BookEditorSheet(kind: String, expected: BookRoleProfile, fingerprin
         currentCharacters.filter { it.id != original?.id && it.names.any { alias -> alias.contains(query.trim(), ignoreCase = true) } }
     }
     val selectedTarget = currentCharacters.firstOrNull { it.id == target && it.id != original?.id }
-    val poolCandidates = remember(state.voices, query) {
-        state.voices.filter { voice -> voice.usable && listOf(voice.displayName, voice.packName, voice.engineCode, voice.localeTag)
-            .any { it.contains(query.trim(), ignoreCase = true) } }
+    val poolFilters = rememberVoiceFilters()
+    val poolCandidates = remember(state.voices, query, poolFilters.value) {
+        state.voices.filter { it.usable && poolFilters.value.matches(it, query) }
     }
+    val poolAddition = remember(ids, poolCandidates) { addVisibleVoices(ids, poolCandidates, BookLibraryJson.MAX_POOL) }
     val voicesById = remember(state.voices) { state.voices.associateBy { it.systemName } }
     val title = when (kind) {
         "new" -> "新建书籍"
@@ -107,7 +110,7 @@ internal fun BookEditorSheet(kind: String, expected: BookRoleProfile, fingerprin
     val destructive = kind in setOf("deleteBook", "deleteCharacter", "merge", "recover")
     val canSave = !busy && nameError == null && aliasError == null &&
         (kind != "merge" || selectedTarget != null) && (kind != "character" || mode != BookVoiceMode.FIXED || voiceId.isNotBlank())
-    ModalBottomSheet(onDismissRequest = { requestDismiss() }, sheetState = sheet) {
+    AppModalBottomSheet(onDismissRequest = { requestDismiss() }, sheetState = sheet) {
         Column(Modifier.fillMaxWidth().fillMaxHeight(.92f).imePadding()) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
@@ -165,8 +168,20 @@ internal fun BookEditorSheet(kind: String, expected: BookRoleProfile, fingerprin
                         }
                     }
                     item(key = "pool-search") { SearchField(query, { query = it }, "搜索音色、语音包或语言") }
+                    item(key = "pool-filters") {
+                        VoiceFilterControls(state.voices, poolFilters, enabled = !busy)
+                        if (!busy) ManageSoundsButton(poolFilters.value.source) { viewModel.stopPreview() }
+                    }
+                    item(key = "pool-batch") {
+                        Text("${poolCandidates.size} 个匹配音色", style = MaterialTheme.typography.labelMedium)
+                        Row {
+                            TextButton({ pool = poolAddition.ids.joinToString("\n") }, enabled = !busy && !poolAddition.exceedsLimit && poolAddition.ids != ids) { Text("加入当前结果") }
+                            TextButton({ pool = removeVisibleVoices(ids, poolCandidates).joinToString("\n") }, enabled = !busy && poolCandidates.any { it.systemName in ids }) { Text("移除当前结果") }
+                        }
+                        if (poolAddition.exceedsLimit) Text("还可加入 ${(BookLibraryJson.MAX_POOL - ids.size).coerceAtLeast(0)} 个声音，请缩小筛选或逐项勾选。", style = MaterialTheme.typography.bodySmall)
+                    }
                     if (poolCandidates.isEmpty()) item(key = "pool-empty") {
-                        Text(if (state.usableVoices.isEmpty()) "暂无可用音色，请先导入语音包或配置许可证。" else "没有匹配的音色，请调整搜索。", color = Muted)
+                        Text(if (state.usableVoices.isEmpty()) "暂无可用音色，可在「管理声音」导入包、添加服务或配置许可证。" else "没有匹配的音色，请调整搜索或筛选。", color = Muted)
                     }
                     items(poolCandidates, key = { "available:${it.systemName}" }) { voice ->
                         val selected = voice.systemName in ids
@@ -180,6 +195,7 @@ internal fun BookEditorSheet(kind: String, expected: BookRoleProfile, fingerprin
                                 Column(Modifier.weight(1f)) {
                                     Text(voice.displayName, style = MaterialTheme.typography.bodyLarge)
                                     Text(voiceSubtitle(voice), style = MaterialTheme.typography.bodySmall, color = Muted)
+                                    Text(app.noveltts.data.voicepack.VoiceCosts.describe(voice).label, style = MaterialTheme.typography.labelSmall)
                                 }
                             }
                             TextButton({

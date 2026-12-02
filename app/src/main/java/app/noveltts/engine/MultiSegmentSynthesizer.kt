@@ -75,13 +75,13 @@ class MultiSegmentSynthesizer(
     private var spoolTimeoutMs: Long = DEFAULT_REQUEST_TIMEOUT_SEC * 1000L
 
     private val executor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "multitts-plan").apply { isDaemon = true }
+        Thread(runnable, "noveltts-plan").apply { isDaemon = true }
     }
 
     /** 预取线程：只在 lookahead 朗读时才创建，系统 TTS 与 HTTP 转发用不到。 */
     private val prefetchExecutor = lazy {
         Executors.newSingleThreadExecutor { runnable ->
-            Thread(runnable, "multitts-prefetch").apply { isDaemon = true }
+            Thread(runnable, "noveltts-prefetch").apply { isDaemon = true }
         }
     }
 
@@ -130,7 +130,7 @@ class MultiSegmentSynthesizer(
         val capturedOptions = options ?: engines?.requestOptions()
         val job = Job(segments.toList(), rate, pitch, volume, listener, onProgress, spoolDir,
             onPlayback, retryPolicy, silenceMs, spoolTimeoutMs, capturedOptions, cache?.enabled == true,
-            segments.map { it.voice }.distinctBy { it.systemName }.associate { voice -> voice.systemName to
+            segments.flatMap { listOfNotNull(it.voice, it.standbyVoice) }.distinctBy { it.systemName }.associate { voice -> voice.systemName to
                 if (engines != null && capturedOptions != null) engines.cacheRevision(voice, capturedOptions) else voice.contentRevision }, requestId,
             lookahead && spoolDir != null && segments.size > 1)
         jobs.add(job)
@@ -417,12 +417,16 @@ class MultiSegmentSynthesizer(
                     job.playback?.onPlaybackComplete(index)
                 }
                 is Prepared.Spooled -> {
+                    if (engines?.accountCurrent(prepared.voice) == false) {
+                        failJob(job, index, 401, "账号已变更，请重新开始朗读")
+                        return false
+                    }
                     announce(job, index, prepared.voice, prepared.fallbackReason)
-                    streamSpool(job, prepared.file)
+                    streamSpool(job, index, prepared)
                     if (stopped(job)) return false
                     job.playback?.onPlaybackComplete(index)
                     // 默认模式沿用旧时机：播放结束且未取消才写缓存。预取模式在合成完就写过了。
-                    if (!job.lookahead) storeInCache(job, prepared.request, prepared.file)
+                    if (!job.lookahead && !prepared.voice.requiresAccount) storeInCache(job, prepared.request, prepared.file)
                 }
             }
         } finally {
@@ -460,7 +464,7 @@ class MultiSegmentSynthesizer(
                 if (outcome.ok) {
                     // 预取模式下合成完就写缓存：暂停、跳段后回来能直接命中，也不占用段间的时间。
                     // 写失败只是少一次命中，不影响本次朗读。
-                    if (job.lookahead) storeInCache(job, request, outcome.file)
+                    if (job.lookahead && !voice.requiresAccount) storeInCache(job, request, outcome.file)
                     DiagnosticsLog.info(
                         Category.SPEECH,
                         "请求 ${job.requestId} · ${planned.segment.id} 就绪（候选 ${candidateIndex + 1}/${candidates.size}，第 ${attempt} 次尝试，${outcome.bytes} 字节）",
@@ -489,7 +493,7 @@ class MultiSegmentSynthesizer(
                 )
                 // 失败只返回、不在这里 failJob：预取时上一段可能还在播，由 play() 在轮到本段时再报。
                 if (isFatal(outcome.code)) return Prepared.Failed(lastCode, lastMessage)
-                if (job.retryPolicy.shouldRetry(outcome.code, attempt)) {
+                if (!voice.requiresAccount && job.retryPolicy.shouldRetry(outcome.code, attempt)) {
                     if (!pauseBeforeRetry(job, job.retryPolicy.retryDelayMillis(attempt))) return Prepared.Stopped
                     attempt += 1
                     continue
@@ -571,10 +575,18 @@ class MultiSegmentSynthesizer(
         return if (expired) SpoolOutcome(false, file, SynthesisError.SYNTHESIS_FAILED, "合成超时", outcome.bytes) else outcome
     }
 
-    private fun streamSpool(job: Job, file: File) {
-        FileInputStream(file).use { input ->
+    private fun streamSpool(job: Job, index: Int, prepared: Prepared.Spooled) {
+        var accountRevision = -1L
+        FileInputStream(prepared.file).use { input ->
             val buffer = ByteArray(SPOOL_CHUNK_BYTES)
             while (!job.cancelled.get() && !job.failed.get() && !closed.get()) {
+                if (prepared.voice.requiresAccount && accountRevision != app.noveltts.data.voicepack.VoicePackEvents.revision) {
+                    accountRevision = app.noveltts.data.voicepack.VoicePackEvents.revision
+                    if (engines?.accountCurrent(prepared.voice) == false) {
+                        failJob(job, index, 401, "账号已变更")
+                        return
+                    }
+                }
                 val read = input.read(buffer)
                 if (read <= 0) break
                 job.listener.onAudio(buffer, 0, read)
@@ -588,7 +600,7 @@ class MultiSegmentSynthesizer(
      */
     private fun cachedFor(job: Job, planned: PlannedSegment): Prepared.Cached? {
         val cache = this.cache ?: return null
-        if (!job.cacheEnabled) return null
+        if (!job.cacheEnabled || planned.voice.requiresAccount) return null
         val key = cacheKeyOf(buildRequest(job, planned, planned.voice), job)
         val lease = cache.acquireRead(key) ?: return null
         val length = lease.file.length()

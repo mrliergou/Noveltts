@@ -229,7 +229,11 @@ internal class EngineForwardBackend(context: Context, private val settings: Sett
             synth.synthesize(plan.segments, rate, pitch, volume, collector, options = config.options, requestId = context.id)
         }
         context.attach(handle)
-        return try { collector.await(context) }
+        return try { collector.await(context).also {
+            context.ensureActive()
+            val usableIds = voices().filter { it.usable }.mapTo(HashSet()) { it.systemName }
+            books.recordCompletedCandidates(snapshot.book, snapshot.text, usableIds)
+        } }
         catch (error: Exception) { handle.cancel(); throw error }
     }
     fun shutdown() { synth.shutdown() }

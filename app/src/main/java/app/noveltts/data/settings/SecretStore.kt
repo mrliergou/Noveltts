@@ -15,9 +15,9 @@ import javax.crypto.spec.GCMParameterSpec
  * 用 Android Keystore 保存少量敏感配置。密文格式为 iv + ciphertext，
  * 只以 Base64 写入 SharedPreferences，不把许可证暴露为普通偏好。
  */
-class SecretStore(context: Context) {
+class SecretStore(context: Context, preferencesName: String = PREFS) {
     private val preferences = context.applicationContext
-        .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        .getSharedPreferences(preferencesName, Context.MODE_PRIVATE)
 
     fun encryptedValue(key: String): String? = preferences.getString(key, null)
 
@@ -68,9 +68,9 @@ class SecretStore(context: Context) {
             }
     }
 
-    private fun secretKey(): SecretKey {
+    private fun secretKey(): SecretKey = synchronized(keyCreationLock) {
         val keyStore = KeyStore.getInstance(KEYSTORE).apply { load(null) }
-        (keyStore.getEntry(ALIAS, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
+        (keyStore.getEntry(ALIAS, null) as? KeyStore.SecretKeyEntry)?.let { return@synchronized it.secretKey }
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE)
         generator.init(
             KeyGenParameterSpec.Builder(
@@ -82,10 +82,11 @@ class SecretStore(context: Context) {
                 .setRandomizedEncryptionRequired(true)
                 .build(),
         )
-        return generator.generateKey()
+        generator.generateKey()
     }
 
     private companion object {
+        private val keyCreationLock = Any()
         private val decrypted = HashMap<String, String>()
         const val PREFS = "multitts.secrets"
         const val KEYSTORE = "AndroidKeyStore"

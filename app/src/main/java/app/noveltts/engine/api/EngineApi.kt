@@ -39,6 +39,8 @@ data class SynthesisRequest(
     /** Monotonic deadline shared by queueing, network, decode and the spool waiter. */
     val deadlineNanos: Long? = null,
     val timing: app.noveltts.engine.RequestTiming = app.noveltts.engine.RequestTiming(requestId, segmentId),
+    /** The foreground voice check publishes success only after inspecting the returned PCM. */
+    val voiceCheck: Boolean = false,
 )
 
 data class EngineRequestOptions(val edgeEndpoint: String, val timeoutSec: Int, val localEnginePackage: String)
@@ -94,6 +96,7 @@ object SynthesisError {
     const val RESOURCE_LIMIT = -9
     const val BUSY = -10
     const val NO_AUDIO = -11
+    const val SERVICE_ACCESS = -12
 }
 
 internal fun synthesisTimeoutMillis(textLength: Int, configuredMillis: Long): Long {

@@ -53,7 +53,16 @@ object RoleAliases {
     private val META = Regex("""[\\^$.|?*+()\[\]{}]""")
 
     fun encode(aliases: List<String>): String = aliases.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
-        .joinToString("|") { if (META.containsMatchIn(it)) Regex.escape(it) else it }
+        .joinToString("|") { if ('｜' in it || META.containsMatchIn(it)) Regex.escape(it) else it }
+
+    /** Only a plain list of aliases accepts the Chinese keyboard's vertical bar. */
+    fun wideAlternatives(input: String): List<String>? =
+        if ('｜' in input && '\\' !in input) decode(input.replace('｜', '|')) else null
+
+    fun matchingPattern(rule: RoleRule): String {
+        if (rule.matchScope != RoleMatchScope.AUTO || rule.matchMode != RoleMatchMode.REGEX_CONTAINS) return rule.pattern
+        return wideAlternatives(rule.pattern)?.let(::encode) ?: rule.pattern
+    }
 
     /** 旧式匹配范围的角色能否直接改用 AUTO：只管对话，且匹配词是纯称呼。 */
     fun canSwitchToAuto(rule: RoleRule): Boolean =
@@ -93,15 +102,16 @@ class SpeakerDecision(val roleIndex: Int, val attribution: Attribution)
 /**
  * 按段落判定每句引语的说话人。只使用用户建好的 AUTO 角色，不猜测新人物。
  *
- * 判定顺序：引出句式的前文 > 后文 > 前文提及 > 沿用上一人。引语内部出现的名字不算证据，
+ * 判定顺序：明确说话证据（前后冲突则放弃）> 不确定的动作/提及 > 沿用上一人。引语内部出现的名字不算证据，
  * 开头被称呼的角色还会被排除，避免把「易心，当初……」读成易心自己的声音。
  *
  * @param regexes 每个 AUTO 角色的称呼正则，无效正则传 null。
  */
 class SpeakerAttributor(
-    private val regexes: List<Regex?>,
+    regexes: List<Regex?>,
     private val policy: UnattributedPolicy,
 ) {
+    private val evidence = SpeakerEvidence(regexes)
     private var last = NONE
     private var other = NONE
     private var previousParagraphHadDialogue = false
@@ -117,7 +127,11 @@ class SpeakerAttributor(
             if (!unit.isDialogue) return@mapIndexed null
             val before = units.getOrNull(index - 1)?.takeUnless { it.isDialogue }?.text
             val after = units.getOrNull(index + 1)?.takeUnless { it.isDialogue }?.text
-            val decision = decide(unit.text, before, after, canInherit = previousParagraphHadDialogue || dialogueSeen)
+            val lead = if (before != null && units.getOrNull(index - 2)?.isDialogue == true)
+                bridge(before).second else before
+            val trailing = if (after != null && units.getOrNull(index + 2)?.isDialogue == true)
+                bridge(after).first else after
+            val decision = decide(unit.text, lead, trailing, canInherit = previousParagraphHadDialogue || dialogueSeen)
             dialogueSeen = true
             when {
                 decision.roleIndex != NONE -> remember(decision.roleIndex)
@@ -130,79 +144,59 @@ class SpeakerAttributor(
         return decisions
     }
 
+    /** Separate a trailing attribution from the next quote's colon-led introduction. */
+    private fun bridge(narration: String): Pair<String?, String> {
+        if (narration.trimEnd().lastOrNull() !in COLONS) return narration to narration
+        val split = narration.indexOfLast { it == '，' || it == ',' }
+        if (split < 0) return null to narration
+        val prefix = narration.substring(0, split)
+        val suffix = narration.substring(split + 1)
+        val prior = evidence.explicit(firstSentence(prefix), emptySet())
+        if (prior.conflict || prior.speakers.isEmpty()) return null to narration
+        val next = evidence.explicit(lastSentence(suffix), emptySet())
+        return prefix to if (next.speakers.isNotEmpty()) suffix else narration
+    }
+
     private fun decide(quote: String, before: String?, after: String?, canInherit: Boolean): SpeakerDecision {
-        val barred = vocativeAtHead(quote)
+        val barred = evidence.vocatives(quote)
         val lead = before?.trimEnd()
-        if (lead != null && lead.lastOrNull() in LEAD_IN_ENDINGS) {
-            leadInSpeaker(lastSentence(lead), barred)?.let { return it.decision(AttributionKind.LEAD_IN, Confidence.HIGH) }
+        val previous = lead?.let(::lastSentence)
+        val following = after?.let(::firstSentence)
+        // A completed narration sentence can describe the preceding quote, so it is only a weak lead.
+        val front = if (previous != null && lead.lastOrNull() !in SENTENCE_ENDS)
+            evidence.explicit(previous, barred) else SpeakerEvidence.Result()
+        val back = following?.let { evidence.explicit(it, barred) } ?: SpeakerEvidence.Result()
+        val speakers = front.speakers + back.speakers
+        if (front.conflict || back.conflict || speakers.size > 1) return SpeakerDecision(NONE, Attribution.UNKNOWN)
+        speakers.singleOrNull()?.let { speaker ->
+            val fromFront = speaker in front.speakers
+            return decision(speaker, if (fromFront) AttributionKind.LEAD_IN else AttributionKind.TRAILING,
+                Confidence.HIGH, if (fromFront) previous.orEmpty() else following.orEmpty())
         }
-        if (after != null) {
-            trailingSpeaker(firstSentence(after), barred)?.let { return it.decision(AttributionKind.TRAILING, Confidence.HIGH) }
+        if (previous != null && !front.blocksWeak && lead.lastOrNull() in LEAD_IN_ENDINGS) {
+            evidence.weak(previous, reverse = true, barred)?.let {
+                return decision(it, AttributionKind.LEAD_IN, Confidence.MEDIUM, previous)
+            }
         }
-        if (lead != null) {
-            leadInSpeaker(lastSentence(lead), barred)?.let { return it.decision(AttributionKind.NEARBY, Confidence.MEDIUM) }
+        if (following != null && !back.blocksWeak) {
+            evidence.weak(following, reverse = false, barred)?.let {
+                return decision(it, AttributionKind.TRAILING, Confidence.MEDIUM, following)
+            }
+        }
+        if (previous != null && !front.blocksWeak) {
+            evidence.weak(previous, reverse = true, barred)?.let {
+                return decision(it, AttributionKind.NEARBY, Confidence.MEDIUM, previous)
+            }
         }
         if (policy == UnattributedPolicy.INHERIT && canInherit && before == null && after == null && last != NONE) {
-            if (last != barred) return SpeakerDecision(last, Attribution(AttributionKind.CONTINUED, Confidence.MEDIUM))
-            if (other != NONE) return SpeakerDecision(other, Attribution(AttributionKind.CONTINUED, Confidence.LOW))
+            if (last !in barred) return SpeakerDecision(last, Attribution(AttributionKind.CONTINUED, Confidence.MEDIUM))
+            if (other != NONE && other !in barred) return SpeakerDecision(other, Attribution(AttributionKind.CONTINUED, Confidence.LOW))
         }
         return SpeakerDecision(NONE, Attribution.UNKNOWN)
     }
 
-    private class Pick(val roleIndex: Int, val evidence: String, val ambiguous: Boolean) {
-        fun decision(kind: AttributionKind, confidence: Confidence) = SpeakerDecision(
-            roleIndex,
-            Attribution(kind, if (ambiguous) Confidence.MEDIUM else confidence, evidence.take(Attribution.EVIDENCE_CHARS)),
-        )
-    }
-
-    private class Hit(val roleIndex: Int, val start: Int, val end: Int)
-
-    /** 从离引语最近的分句往前找，取该分句里最靠前的角色（主语）。 */
-    private fun leadInSpeaker(sentence: String, barred: Int): Pick? {
-        clauses(sentence).asReversed().forEach { clause ->
-            val hits = hits(clause).filter { it.roleIndex != barred }
-            if (hits.isNotEmpty()) return Pick(hits.first().roleIndex, sentence, hits.distinctRoles() > 1)
-        }
-        return null
-    }
-
-    /** 取引语后第一个提到角色的分句；「许山闻言一愣」这类写的是听者，不当作说话人。 */
-    private fun trailingSpeaker(sentence: String, barred: Int): Pick? {
-        clauses(sentence).forEach { clause ->
-            val all = hits(clause)
-            if (all.isEmpty()) return@forEach
-            val speakers = all.filter { hit ->
-                hit.roleIndex != barred && LISTENER_MARKERS.none { clause.startsWith(it, hit.end) }
-            }
-            // 只有「许山问」这样以说话动词收尾才算明确；「许山转身离开」只是动作，归给他但要提示核对。
-            val vague = speakers.distinctRoles() > 1 || clause.trim().lastOrNull() !in SPEECH_VERBS
-            return speakers.firstOrNull()?.let { Pick(it.roleIndex, sentence, vague) }
-        }
-        return null
-    }
-
-    private fun hits(text: String): List<Hit> = regexes.mapIndexedNotNull { index, regex ->
-        regex?.find(text)?.takeIf { it.value.isNotEmpty() }?.let { Hit(index, it.range.first, it.range.last + 1) }
-    }.sortedBy { it.start }
-
-    private fun List<Hit>.distinctRoles(): Int = mapTo(HashSet()) { it.roleIndex }.size
-
-    private fun vocativeAtHead(quote: String): Int {
-        val text = quote.trimStart()
-        var best = NONE
-        var bestLength = 0
-        regexes.forEachIndexed { index, regex ->
-            val match = regex?.find(text) ?: return@forEachIndexed
-            if (match.range.first == 0 && match.value.length > bestLength &&
-                text.getOrNull(match.value.length) in VOCATIVE_SEPARATORS
-            ) {
-                best = index
-                bestLength = match.value.length
-            }
-        }
-        return best
-    }
+    private fun decision(role: Int, kind: AttributionKind, confidence: Confidence, text: String) =
+        SpeakerDecision(role, Attribution(kind, confidence, text.take(Attribution.EVIDENCE_CHARS)))
 
     private fun remember(roleIndex: Int) {
         if (roleIndex != last) other = last
@@ -218,11 +212,8 @@ class SpeakerAttributor(
     companion object {
         private const val NONE = -1
         private val SENTENCE_ENDS = setOf('。', '！', '？', '!', '?', '；', ';', '…')
-        private val CLAUSE_BREAKS = charArrayOf('，', ',', '：', ':')
+        private val COLONS = setOf('：', ':')
         private val LEAD_IN_ENDINGS = setOf('：', ':', '，', ',')
-        private val VOCATIVE_SEPARATORS = setOf('，', ',', '！', '!', '？', '?', '：', ':')
-        private val SPEECH_VERBS = setOf('道', '说', '問', '问', '答', '喊', '叫', '笑', '叹', '嘆', '吼', '喝', '骂', '罵', '曰', '說')
-        private val LISTENER_MARKERS = listOf("闻言", "听了", "听罢", "听到", "听完", "听后", "聞言", "聽了", "聽罷", "聽到", "聽完", "聽後")
 
         /** 把正文切成段落，每段再切成旁白 / 引语单元；引号不跨段，未闭合的引语到段尾为止。 */
         fun paragraphs(text: String, quotePairs: Map<Char, Char>): List<List<SpeechUnit>> =
@@ -260,8 +251,5 @@ class SpeakerAttributor(
             val end = trimmed.indexOfFirst { it in SENTENCE_ENDS }
             return (if (end < 0) trimmed else trimmed.substring(0, end)).trim()
         }
-
-        private fun clauses(sentence: String): List<String> =
-            sentence.split(*CLAUSE_BREAKS).filter { it.isNotBlank() }
     }
 }

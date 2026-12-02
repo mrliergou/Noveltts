@@ -14,7 +14,7 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
+import app.noveltts.ui.common.AppModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -103,7 +103,7 @@ internal fun DataManagementSettings(state: MainUiState, viewModel: MainViewModel
     SectionTitle("备份导出")
     SectionCard {
         Text(
-            text = "导出书籍、人物绑定、声音池、全局角色、替换规则与设置。语音包与最近文本不在备份范围内。",
+            text = "导出书籍、人物绑定、声音池、全局角色、替换规则、在线服务预设与设置。语音包、在线服务 API Key 与最近文本不在备份范围内。",
             style = MaterialTheme.typography.labelSmall,
             color = Muted,
         )
@@ -290,14 +290,15 @@ private fun BackupRestoreSheet(
     var repair by remember { mutableStateOf(false) }
     var applyError by remember { mutableStateOf<String?>(null) }
     val damaged = state.rolesLoadError != null || state.replacementsLoadError != null || state.profilesLoadError != null ||
-        (preview.backup.bookLibrary != null && state.booksLoadError != null)
+        (preview.backup.bookLibrary != null && state.booksLoadError != null) ||
+        (preview.backup.onlineServices != null && state.packProblems.any { it.startsWith("在线服务配置无法读取") })
     androidx.compose.runtime.DisposableEffect(Unit) { onDispose { viewModel.stopPreview() } }
     var strategy by remember { mutableStateOf(RuleImportStrategy.SKIP) }
-    var applySettings by remember { mutableStateOf(preview.backup.settingsCount > 0) }
+    var applySettings by remember { mutableStateOf(preview.backup.settingsCount > 0 || preview.backup.onlineServices != null) }
     val missing = BackupManager.missingVoiceIds(preview, state.usableVoices.map { it.systemName }.toSet(), applySettings)
     var applyCredentials by remember { mutableStateOf(false) }
     val credentials = preview.backup.credentials
-    ModalBottomSheet(onDismissRequest = { if (!applying) onDismiss() }, sheetState = sheetState) {
+    AppModalBottomSheet(onDismissRequest = { if (!applying) onDismiss() }, sheetState = sheetState) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -332,6 +333,10 @@ private fun BackupRestoreSheet(
                 Text("书籍 ${library.books.size} 本 · 人物 ${library.books.sumOf { it.characters.size }} 个 · 同 ID 书籍 $conflicts 本")
                 Text("书籍按 ID 整本合并；同名不同 ID 会保留为不同书。还原不会替你切换当前书籍。", style = MaterialTheme.typography.bodySmall, color = Muted)
             } ?: Text("此备份不包含书籍，保留本机书籍与人物绑定。", color = Muted)
+            preview.backup.onlineServices?.let { services ->
+                Text("在线服务 ${services.size} 个 · 音色预设 ${services.sumOf { it.voices.size }} 个")
+                Text("勾选恢复设置后，服务按 ID 使用相同冲突策略；全部覆盖会替换服务列表。Key 不随备份迁移，新设备需重新填写。", style = MaterialTheme.typography.bodySmall, color = Muted)
+            }
             SectionTitle("冲突处理")
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 RuleImportStrategy.entries.forEach { option ->
@@ -359,7 +364,7 @@ private fun BackupRestoreSheet(
             }
             Text("阅读方案 ${preview.backup.profiles.size} 个", style = MaterialTheme.typography.labelMedium)
             VoiceRemappingFields(missing, preview.backup.voiceHints, state, viewModel, mapping, enabled = !applying) { id, voice -> mapping = mapping + (id to voice) }
-            if (missing.isNotEmpty()) ToggleSettingRow("保留未安装音色的引用，稍后安装语音包", keepMissing, { keepMissing = it }, enabled = !applying)
+            if (missing.isNotEmpty()) ToggleSettingRow("保留不可用音色引用，稍后安装语音包或连接在线服务", keepMissing, { keepMissing = it }, enabled = !applying)
             if (damaged) ToggleSettingRow("使用备份修复当前不可读的配置", repair, { repair = it }, enabled = !applying)
             applyError?.let { Text("还原失败：$it", color = Accent) }
             SectionTitle("可选内容")

@@ -60,12 +60,77 @@ class BookRolesRepository(private val directory: File) {
         val index = book.characters.indexOfFirst { it.id == cleaned.id }
         val characters = book.characters.toMutableList()
         if (index < 0) characters += cleaned else characters[index] = cleaned
-        book.copy(characters = characters).assignPending(usableIds)
+        val previousNames = book.characters.firstOrNull { it.id == cleaned.id }?.names
+            ?: expected.characters.firstOrNull { it.id == cleaned.id && book.candidates.any { candidate -> candidate.name == it.name } }?.names.orEmpty()
+        val removedNames = previousNames - cleaned.names.toSet()
+        book.copy(characters = characters, candidates = book.candidates.filterNot { it.name in cleaned.names || it.name in removedNames },
+            ignoredNames = ((book.ignoredNames + removedNames).distinct() - cleaned.names.toSet()).takeLast(BookLibraryJson.MAX_IGNORED_NAMES))
+            .assignPending(usableIds)
     }
 
     fun deleteCharacter(expected: BookRoleProfile, characterId: String): BookLibrary = edit(expected) { book ->
         check(book.characters.any { it.id == characterId }) { "人物已删除" }
-        book.copy(characters = book.characters.filterNot { it.id == characterId })
+        val names = book.characters.first { it.id == characterId }.names
+        book.copy(characters = book.characters.filterNot { it.id == characterId },
+            ignoredNames = (book.ignoredNames + names).distinct().takeLast(BookLibraryJson.MAX_IGNORED_NAMES))
+    }
+
+    fun setDiscovery(expected: BookRoleProfile, enabled: Boolean): BookLibrary = edit(expected) { it.copy(discoverCharacters = enabled) }
+    fun setAutoAdopt(expected: BookRoleProfile, enabled: Boolean): BookLibrary = edit(expected) { it.copy(autoAdoptCharacters = enabled) }
+    fun reassignPoolCharacters(expected: BookRoleProfile, usableIds: Set<String>): BookLibrary = edit(expected) { book ->
+        require(book.voicePool.any { it in usableIds }) { "当前声音池没有可用音色，请先在声音池中选择可用声音" }
+        book.reassignPoolCharacters(usableIds)
+    }
+    fun ignoreCandidate(expected: BookRoleProfile, name: String): BookLibrary = edit(expected) { book ->
+        check(book.candidates.any { it.name == name }) { "候选已变化，请刷新" }
+        book.copy(candidates = book.candidates.filterNot { it.name == name },
+            ignoredNames = (book.ignoredNames + name).distinct().takeLast(BookLibraryJson.MAX_IGNORED_NAMES))
+    }
+    fun resetIgnored(expected: BookRoleProfile): BookLibrary = edit(expected) { it.copy(ignoredNames = emptyList()) }
+
+    /** Evidence belongs to the frozen book, and is discarded if selection or manual edits changed. */
+    fun recordCandidates(expected: BookRoleProfile?, text: String, usableIds: Set<String> = emptySet()): BookLibrary? {
+        if (expected?.discoverCharacters != true) return null
+        val found = app.noveltts.domain.CharacterDiscovery.find(text)
+        if (found.isEmpty()) return null
+        return synchronized(CONFIGURATION_LOCK) {
+            val current = load()
+            val book = current.activeBook
+            if (book == null || book.id != expected.id || book.revision != expected.revision || !book.discoverCharacters) return@synchronized null
+            val owned = book.characters.flatMap { it.names }.toSet() + book.ignoredNames
+            val fresh = found.filterNot { it.name in owned }
+            if (fresh.isEmpty()) return@synchronized current
+            val updated = if (book.autoAdoptCharacters) {
+                val existingCharacters = book.characters.toMutableList()
+                val adoptedNames = HashSet<String>()
+                fresh.forEach { candidate ->
+                    if (existingCharacters.size < BookLibraryJson.MAX_CHARACTERS && adoptedNames.add(candidate.name)) {
+                        existingCharacters += BookCharacter(name = candidate.name, voiceMode = app.noveltts.domain.BookVoiceMode.POOL)
+                    }
+                }
+                book.copy(
+                    characters = existingCharacters,
+                    candidates = book.candidates.filterNot { it.name in adoptedNames },
+                ).assignPending(usableIds)
+            } else {
+                val candidates = book.candidates.associateByTo(linkedMapOf()) { it.name }
+                fresh.forEach { candidate ->
+                    val prior = candidates[candidate.name]
+                    if (prior != null || candidates.size < BookLibraryJson.MAX_CANDIDATES)
+                        candidates[candidate.name] = candidate.copy(evidence = (prior?.evidence.orEmpty() + candidate.evidence).distinct().take(3))
+                }
+                book.copy(candidates = candidates.values.toList())
+            }
+            if (updated == book) current else replace(current, updated)
+        }
+    }
+
+    /** Optional discovery must never turn successful speech into a playback error. */
+    fun recordCompletedCandidates(expected: BookRoleProfile?, text: String, usableIds: Set<String> = emptySet()): BookLibrary? = try {
+        recordCandidates(expected, text, usableIds)
+    } catch (_: Exception) {
+        app.noveltts.engine.DiagnosticsLog.warn(app.noveltts.engine.Category.STORAGE, "本次人物候选未保存，请在书籍页刷新配置")
+        null
     }
 
     fun mergeCharacters(expected: BookRoleProfile, sourceId: String, targetId: String): BookLibrary = edit(expected) { book ->

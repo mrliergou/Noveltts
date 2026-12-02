@@ -14,6 +14,15 @@ object OriginalPackParser {
     const val CONFIG_NAME = "config.yaml"
     const val ENGINES_NAME = "engines.yaml"
 
+    internal const val BAIDU_ORIGINAL = "vp-639b7e24aca392b8"
+    // Only mappings whose number AND speaker name matched the public Baidu catalog.
+    internal val baiduPer = mapOf(
+        "along_" to "4114", "tac_sub_m8" to "4115", "miduo" to "4103", "duxiaotai" to "4007",
+        "fduxiaoyue" to "20100", "4114_112" to "4114", "4115_112" to "4115", "4106_111" to "4106",
+        "4154_112" to "4154", "4117_112" to "4117", "4105_12" to "4105", "0_111" to "0",
+        "4103_112" to "4103", "20100_112" to "20100", "4132_112" to "4132", "4007_112" to "4007",
+    )
+
     fun isOriginalPack(directory: File): Boolean =
         File(directory, CONFIG_NAME).isFile && File(directory, ENGINES_NAME).isFile
 
@@ -46,13 +55,17 @@ object OriginalPackParser {
         val enginesBytes = PackInput.readFile(enginesFile)
         val parsed = PackYaml.parse(configBytes.toString(Charsets.UTF_8), enginesBytes.toString(Charsets.UTF_8))
 
+        val id = packId(configBytes, enginesBytes)
+        // This exact legacy manifest was checked against the anonymous endpoint. Its template is never evaluated.
+        val aispeech = id == "vp-d1d254256368d83e" && parsed.engines.singleOrNull()?.code == OnlinePack.AISPEECH
+        val baidu = id == BAIDU_ORIGINAL && parsed.engines.singleOrNull()?.code == OnlinePack.BAIDU
         val engines = parsed.engines.map { engine ->
             PackEngine(
                 code = engine.code,
                 name = engine.name,
                 type = engine.type,
                 note = engine.note,
-                supported = engine.supported,
+                supported = engine.supported || aispeech || baidu,
             )
         }
 
@@ -79,7 +92,8 @@ object OriginalPackParser {
         }
 
         return VoicePack(
-            id = packId(configBytes, enginesBytes),
+            id = id,
+            connection = when { aispeech -> OnlinePack.aispeech; baidu -> OnlinePack.baidu; else -> null },
             name = "${parsed.displayName} 语音包",
             version = "1.0.0",
             author = "原版语音包",

@@ -30,7 +30,7 @@ class MicrosoftEmbeddedEngine(
     private val settings: SettingsStore,
 ) {
     private val executor: ExecutorService = Executors.newCachedThreadPool { runnable ->
-        Thread(runnable, "multitts-embedded").apply { isDaemon = true }
+        Thread(runnable, "noveltts-embedded").apply { isDaemon = true }
     }
     private val closed = AtomicBoolean(false)
 

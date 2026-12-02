@@ -10,7 +10,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
+import app.noveltts.ui.common.AppModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -95,7 +95,7 @@ internal fun ReadingProfilesSection(state: MainUiState, viewModel: MainViewModel
         val missingGroups = current.missingRoleGroups + current.missingReplacementGroups
         val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true, confirmValueChange = { !busy })
         DisposableEffect(current.profile.id) { onDispose { viewModel.stopPreview() } }
-        ModalBottomSheet(onDismissRequest = { if (!busy) preview = null }, sheetState = sheet) {
+        AppModalBottomSheet(onDismissRequest = { if (!busy) preview = null }, sheetState = sheet) {
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("切换方案「${current.profile.name}」", style = MaterialTheme.typography.titleLarge)
                 Text("语速 ${current.profile.speed} · 音调 ${current.profile.pitch} · 音量 ${current.profile.volume}")

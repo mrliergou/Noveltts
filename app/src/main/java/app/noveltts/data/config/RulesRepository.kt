@@ -1,16 +1,11 @@
 package app.noveltts.data.config
 
-import app.noveltts.data.stringOrDefault
-
+import app.noveltts.data.config.RuleJsonCodec.DecodePolicy
 import android.content.Context
 import app.noveltts.domain.ReplacementRule
-import app.noveltts.domain.RoleMatchScope
-import app.noveltts.domain.ReplacementScope
-import app.noveltts.domain.RoleMatchMode
 import app.noveltts.domain.RoleRule
 import app.noveltts.domain.RuleGroup
 import app.noveltts.domain.RuleSet
-import app.noveltts.domain.VoiceSelectionMode
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -42,8 +37,8 @@ class RulesRepository(private val directory: File) {
     fun loadRoles(): RuleSet<RoleRule> = synchronized(LOCK) {
         val root = readRoot(ROLES_FILE) ?: return RuleSet()
         val schema = schemaOf(root, ROLES_FILE)
-        val groups = readGroups(root)
-        val rules = items(root, ROLES_FILE).mapIndexedNotNull { index, item -> decodeRole(item, index, schema) }
+        val groups = RuleJsonCodec.readGroups(root)
+        val rules = items(root, ROLES_FILE).mapIndexedNotNull { index, item -> RuleJsonCodec.decodeRole(item, index, schema, DecodePolicy.STORAGE) }
         val ordered = if (schema == 1) {
             // v1 无 sortIndex：按旧的匹配顺序（优先级降序，同级保持文件顺序）生成排名。
             rules.sortedByDescending { it.priority }.reindexed { rule, rank -> rule.copy(sortIndex = rank) }
@@ -83,9 +78,9 @@ class RulesRepository(private val directory: File) {
     fun loadReplacements(): RuleSet<ReplacementRule> = synchronized(LOCK) {
         val root = readRoot(REPLACEMENTS_FILE) ?: return RuleSet()
         val schema = schemaOf(root, REPLACEMENTS_FILE)
-        val groups = readGroups(root)
+        val groups = RuleJsonCodec.readGroups(root)
         val rules = items(root, REPLACEMENTS_FILE).mapIndexedNotNull { index, item ->
-            decodeReplacement(item, index, schema)
+            RuleJsonCodec.decodeReplacement(item, index, schema, DecodePolicy.STORAGE)
         }
         val ordered = if (schema == 1) {
             // v1 按 order 升序执行（稳定排序），迁移后用排名作为 sortIndex。
@@ -180,69 +175,6 @@ class RulesRepository(private val directory: File) {
         }
     }
 
-    // ---- 解码 ---------------------------------------------------------------
-
-    private fun decodeRole(item: JSONObject, index: Int, schema: Int): RoleRule? {
-        val pattern = item.stringOrDefault("pattern")
-        if (pattern.isBlank()) return null
-        val name = item.stringOrDefault("name").trim()
-        val legacyVoice = item.stringOrDefault("voiceId").takeIf { it.isNotBlank() }
-        val voiceIds = if (schema >= 2) item.optJSONArray("voiceIds")?.toStringList() else null
-        val priority = item.optInt("priority", 100)
-        return RoleRule(
-            id = item.stringOrDefault("id").ifBlank { name.ifBlank { "role-$index" } },
-            name = name.ifBlank { pattern },
-            pattern = pattern,
-            voiceIds = voiceIds ?: listOfNotNull(legacyVoice),
-            priority = priority,
-            onlyDialogue = item.optBoolean("onlyDialogue", true),
-            enabled = item.optBoolean("enabled", true),
-            groupId = if (schema >= 2) item.stringOrDefault("groupId") else RuleGroup.DEFAULT_ID,
-            matchMode = item.optEnum("matchMode", RoleMatchMode.REGEX_CONTAINS),
-            voiceSelectionMode = item.optEnum("voiceSelectionMode", VoiceSelectionMode.FIXED),
-            matchScope = item.optEnum("matchScope", RoleMatchScope.SEGMENT),
-            contextChars = item.optInt("contextChars", 200).coerceIn(1, 2000),
-            speechRate = item.optDouble("speechRate", 1.0).toFloat().takeIf { it.isFinite() }?.coerceIn(0.25f, 4f) ?: 1f,
-            speechPitch = item.optDouble("speechPitch", 1.0).toFloat().takeIf { it.isFinite() }?.coerceIn(0.25f, 4f) ?: 1f,
-            speechVolume = item.optDouble("speechVolume", 1.0).toFloat().takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 1f,
-            sortIndex = item.optInt("sortIndex", index),
-        )
-    }
-
-    private fun decodeReplacement(item: JSONObject, index: Int, schema: Int): ReplacementRule? {
-        val find = item.stringOrDefault("find")
-        if (find.isEmpty()) return null
-        return ReplacementRule(
-            id = item.stringOrDefault("id").ifBlank { "replacement-$index" },
-            name = item.stringOrDefault("name").ifBlank { find },
-            find = find,
-            replaceWith = item.stringOrDefault("replaceWith"),
-            isRegex = item.optBoolean("isRegex", false),
-            scope = item.optEnum("scope", ReplacementScope.ALL),
-            targetRoleId = item.stringOrDefault("targetRoleId"),
-            enabled = item.optBoolean("enabled", true),
-            order = item.optInt("order", 100),
-            sortIndex = item.optInt("sortIndex", index),
-            groupId = if (schema >= 2) item.stringOrDefault("groupId") else RuleGroup.DEFAULT_ID,
-        )
-    }
-
-    private fun readGroups(root: JSONObject): List<RuleGroup> {
-        val array = root.optJSONArray("groups") ?: return emptyList()
-        return (0 until array.length()).mapNotNull { index ->
-            val item = array.optJSONObject(index) ?: return@mapNotNull null
-            val id = item.stringOrDefault("id").takeIf { it.isNotBlank() } ?: return@mapNotNull null
-            RuleGroup(
-                id = id,
-                name = item.stringOrDefault("name").ifBlank {
-                    if (id == RuleGroup.DEFAULT_ID) RuleGroup.DEFAULT.name else id
-                },
-                enabled = item.optBoolean("enabled", true),
-                order = item.optInt("order", 100),
-            )
-        }
-    }
-
     // ---- 归一化：保证默认分组存在、分组 id 唯一、条目引用的分组都存在 -----------
 
     private fun normalizeGroups(groups: List<RuleGroup>): List<RuleGroup> {
@@ -298,62 +230,16 @@ class RulesRepository(private val directory: File) {
     // ---- 编码 ---------------------------------------------------------------
 
     private fun writeRoles(set: RuleSet<RoleRule>) =
-        writeAtomically(ROLES_FILE, encodeRoot(set.groups, set.items.map(::encodeRole)))
+        writeAtomically(ROLES_FILE, encodeRoot(set.groups, set.items.map(RuleJsonCodec::encodeRole)))
 
     private fun writeReplacements(set: RuleSet<ReplacementRule>) =
-        writeAtomically(REPLACEMENTS_FILE, encodeRoot(set.groups, set.items.map(::encodeReplacement)))
+        writeAtomically(REPLACEMENTS_FILE, encodeRoot(set.groups, set.items.map(RuleJsonCodec::encodeReplacement)))
 
     private fun encodeRoot(groups: List<RuleGroup>, items: List<JSONObject>) = JSONObject().apply {
         put("schema", SCHEMA)
-        put(
-            "groups",
-            JSONArray().apply {
-                groups.forEach { group ->
-                    put(
-                        JSONObject()
-                            .put("id", group.id)
-                            .put("name", group.name)
-                            .put("enabled", group.enabled)
-                            .put("order", group.order),
-                    )
-                }
-            },
-        )
+        put("groups", RuleJsonCodec.encodeGroups(groups))
         put("items", JSONArray().apply { items.forEach(::put) })
     }
-
-    private fun encodeRole(rule: RoleRule) = JSONObject()
-        .put("id", rule.id)
-        .put("name", rule.name)
-        .put("pattern", rule.pattern)
-        .put("voiceIds", JSONArray(rule.voiceIds))
-        // 仅为降级兼容保留：旧版本只认单值 voiceId。
-        .put("voiceId", rule.primaryVoiceId.orEmpty())
-        .put("priority", rule.priority)
-        .put("onlyDialogue", rule.onlyDialogue)
-        .put("enabled", rule.enabled)
-        .put("groupId", rule.groupId)
-        .put("matchMode", rule.matchMode.name)
-        .put("voiceSelectionMode", rule.voiceSelectionMode.name)
-        .put("matchScope", rule.matchScope.name)
-        .put("contextChars", rule.contextChars)
-        .put("speechRate", rule.speechRate)
-        .put("speechPitch", rule.speechPitch)
-        .put("speechVolume", rule.speechVolume)
-        .put("sortIndex", rule.sortIndex)
-
-    private fun encodeReplacement(rule: ReplacementRule) = JSONObject()
-        .put("id", rule.id)
-        .put("name", rule.name)
-        .put("find", rule.find)
-        .put("replaceWith", rule.replaceWith)
-        .put("isRegex", rule.isRegex)
-        .put("scope", rule.scope.name)
-        .put("targetRoleId", rule.targetRoleId)
-        .put("enabled", rule.enabled)
-        .put("order", rule.order)
-        .put("sortIndex", rule.sortIndex)
-        .put("groupId", rule.groupId)
 
     // ---- 文件 IO ------------------------------------------------------------
 
@@ -435,9 +321,3 @@ class RulesRepository(private val directory: File) {
 
 private inline fun <T> List<T>.reindexed(transform: (T, Int) -> T): List<T> =
     mapIndexed { index, item -> transform(item, index) }
-
-private fun JSONArray.toStringList(): List<String> =
-    (0 until length()).mapNotNull { stringOrDefault(it).takeIf { value -> value.isNotBlank() } }
-
-private inline fun <reified T : Enum<T>> JSONObject.optEnum(key: String, default: T): T =
-    enumValues<T>().firstOrNull { it.name == stringOrDefault(key) } ?: default

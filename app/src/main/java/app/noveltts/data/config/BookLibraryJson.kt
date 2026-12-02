@@ -2,6 +2,7 @@ package app.noveltts.data.config
 
 import app.noveltts.data.JsonInput
 import app.noveltts.domain.BookCharacter
+import app.noveltts.domain.BookCharacterCandidate
 import app.noveltts.domain.BookLibrary
 import app.noveltts.domain.BookRoleProfile
 import app.noveltts.domain.BookVoiceMode
@@ -16,6 +17,8 @@ object BookLibraryJson {
     const val MAX_TOTAL_CHARACTERS = 5000
     const val MAX_POOL = 64
     const val MAX_ALIASES = 16
+    const val MAX_CANDIDATES = 100
+    const val MAX_IGNORED_NAMES = 1000
     private val idPattern = Regex("[A-Za-z0-9_-]{1,100}")
 
     fun validate(library: BookLibrary) {
@@ -43,6 +46,15 @@ object BookLibraryJson {
                 require(character.voiceMode != BookVoiceMode.FIXED || character.voiceId.isNotEmpty()) { "请指定人物音色" }
                 require(character.voiceMode != BookVoiceMode.DEFAULT || character.voiceId.isEmpty()) { "默认音色模式不能包含固定绑定" }
             }
+            require(book.candidates.size <= MAX_CANDIDATES && book.candidates.map { it.name }.distinct().size == book.candidates.size) { "候选人物过多或重复" }
+            require(book.ignoredNames.size <= MAX_IGNORED_NAMES && book.ignoredNames.distinct() == book.ignoredNames) { "忽略称呼过多或重复" }
+            book.ignoredNames.forEach { label(it, 60, "忽略称呼") }
+            book.candidates.forEach { candidate ->
+                label(candidate.name, 60, "候选人物名")
+                require(candidate.name !in names && candidate.name !in book.ignoredNames) { "候选与已有人物或忽略称呼冲突" }
+                require(candidate.evidence.size in 1..3 && candidate.evidence.distinct() == candidate.evidence &&
+                    candidate.evidence.all { it.matches(Regex("[a-f0-9]{64}")) }) { "候选证据摘要无效" }
+            }
         }
     }
 
@@ -55,7 +67,11 @@ object BookLibraryJson {
                         book.characters.forEach { character -> put(JSONObject().put("id", character.id)
                             .put("name", character.name).put("aliases", JSONArray(character.aliases))
                             .put("voiceId", character.voiceId).put("voiceMode", character.voiceMode.name)) }
-                    }))
+                    }).put("discoverCharacters", book.discoverCharacters)
+                    .put("autoAdoptCharacters", book.autoAdoptCharacters)
+                    .put("candidates", JSONArray().apply { book.candidates.forEach { candidate ->
+                        put(JSONObject().put("name", candidate.name).put("evidence", JSONArray(candidate.evidence)))
+                    } }).put("ignoredNames", JSONArray(book.ignoredNames)))
             } }).toString().also { require(it.toByteArray(Charsets.UTF_8).size <= MAX_BYTES) { "书籍配置超过 2 MB" } }
     }
 
@@ -75,7 +91,16 @@ object BookLibraryJson {
                     BookCharacter(string(character, "id"), string(character, "name"),
                         strings(character.getJSONArray("aliases"), MAX_ALIASES), string(character, "voiceId"),
                         BookVoiceMode.valueOf(string(character, "voiceMode")))
-                }, string(book, "revision"))
+                }, string(book, "revision"),
+                if (book.has("discoverCharacters")) book.get("discoverCharacters").also { require(it is Boolean) { "发现开关必须是布尔值" } } as Boolean else false,
+                if (book.has("candidates")) book.getJSONArray("candidates").let { candidates ->
+                    require(candidates.length() <= MAX_CANDIDATES) { "候选人物过多" }
+                    (0 until candidates.length()).map { i -> candidates.getJSONObject(i).let {
+                        BookCharacterCandidate(string(it, "name"), strings(it.getJSONArray("evidence"), 3))
+                    } }
+                } else emptyList(),
+                if (book.has("ignoredNames")) strings(book.getJSONArray("ignoredNames"), MAX_IGNORED_NAMES) else emptyList(),
+                if (book.has("autoAdoptCharacters")) book.get("autoAdoptCharacters").also { require(it is Boolean) { "自动加入开关必须是布尔值" } } as Boolean else false)
         }, string(root, "activeBookId"), string(root, "revision")).also(::validate)
     }
 

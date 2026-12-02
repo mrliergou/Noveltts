@@ -28,6 +28,7 @@ import androidx.compose.ui.unit.dp
  */
 enum class AppIcon {
     TEXT,        // 工作台 / 文本
+    BOOK,        // 书籍角色
     FOLDER,      // 语音包
     PERSON,      // 角色规则
     SWAP,        // 替换规则
@@ -97,6 +98,25 @@ private fun DrawScope.drawGlyph(icon: AppIcon, c: Color) {
             stroke(c, 4f, 10.5f, 20f, 10.5f)
             stroke(c, 4f, 14.5f, 15f, 14.5f)
             stroke(c, 4f, 18f, 11f, 18f)
+        }
+
+        AppIcon.BOOK -> {
+            path(
+                c,
+                Path().apply {
+                    moveTo(5.5f, 4.5f)
+                    lineTo(17.5f, 4.5f)
+                    quadraticTo(19f, 4.5f, 19f, 6f)
+                    lineTo(19f, 19.5f)
+                    lineTo(7f, 19.5f)
+                    quadraticTo(5f, 19.5f, 5f, 17.5f)
+                    lineTo(5f, 6.5f)
+                    quadraticTo(5f, 4.5f, 5.5f, 4.5f)
+                },
+            )
+            stroke(c, 8.5f, 4.5f, 8.5f, 19.5f)
+            stroke(c, 11.5f, 9f, 16f, 9f)
+            stroke(c, 11.5f, 12.5f, 15f, 12.5f)
         }
 
         AppIcon.FOLDER -> path(

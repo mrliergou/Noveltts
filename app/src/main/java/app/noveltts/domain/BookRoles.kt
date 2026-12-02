@@ -4,6 +4,8 @@ import java.util.UUID
 
 enum class BookVoiceMode { POOL, FIXED, DEFAULT }
 
+data class BookCharacterCandidate(val name: String, val evidence: List<String> = emptyList())
+
 data class BookCharacter(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
@@ -20,6 +22,10 @@ data class BookRoleProfile(
     val voicePool: List<String> = emptyList(),
     val characters: List<BookCharacter> = emptyList(),
     val revision: String = UUID.randomUUID().toString(),
+    val discoverCharacters: Boolean = false,
+    val candidates: List<BookCharacterCandidate> = emptyList(),
+    val ignoredNames: List<String> = emptyList(),
+    val autoAdoptCharacters: Boolean = false,
 ) {
     fun roleId(characterId: String): String = "book:$id:$characterId"
 
@@ -39,17 +45,19 @@ data class BookRoleProfile(
         return if (assigned == characters) this else copy(characters = assigned)
     }
 
-    /** The synthetic group is always enabled and never saved in the legacy rules file. */
+    /** Explicitly re-bind all POOL characters using the current usable voice pool; keeps FIXED and DEFAULT untouched. */
+    fun reassignPoolCharacters(usableIds: Set<String>): BookRoleProfile {
+        val available = voicePool.filter { it in usableIds }
+        if (available.isEmpty()) return this
+        val cleared = characters.map { character ->
+            if (character.voiceMode == BookVoiceMode.POOL) character.copy(voiceId = "") else character
+        }
+        return copy(characters = cleared).assignPending(usableIds)
+    }
+
+    /** Selected book owns dialogue role matching exclusively; global roles are isolated while a book is active. */
     fun withRules(global: RuleSet<RoleRule>, dialogueId: String?): RuleSet<RoleRule> {
         val groupId = "book:$id"
-        val ownedNames = characters.flatMap { it.names }.toSet()
-        val inherited = global.items.mapNotNull { role ->
-            val aliases = if (role.matchScope == RoleMatchScope.AUTO) RoleAliases.decode(role.pattern) else null
-            if (aliases == null || aliases.none { it in ownedNames }) role else {
-                val remaining = aliases.filterNot { it in ownedNames }
-                if (remaining.isEmpty()) null else role.copy(pattern = RoleAliases.encode(remaining))
-            }
-        }
         val local = characters.mapIndexed { index, character ->
             val voice = character.voiceId.takeIf { character.voiceMode != BookVoiceMode.DEFAULT && it.isNotBlank() }
                 ?: dialogueId.orEmpty()
@@ -57,7 +65,7 @@ data class BookRoleProfile(
                 pattern = RoleAliases.encode(character.names), voiceIds = listOf(voice),
                 priority = Int.MAX_VALUE, groupId = groupId, sortIndex = index, matchScope = RoleMatchScope.AUTO)
         }
-        return RuleSet(listOf(RuleGroup(groupId, name, order = Int.MIN_VALUE)) + global.groups, local + inherited)
+        return RuleSet(listOf(RuleGroup(groupId, name, order = Int.MIN_VALUE)), local)
     }
 }
 

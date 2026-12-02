@@ -18,6 +18,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import app.noveltts.data.voicepack.CatalogInstallState
 import app.noveltts.data.voicepack.CatalogEntry
 import app.noveltts.ui.common.AppIcon
 import app.noveltts.ui.common.AppIconGlyph
@@ -28,7 +29,7 @@ import app.noveltts.ui.theme.Muted
 @Composable
 fun CatalogRow(
     entry: CatalogEntry,
-    installed: Boolean,
+    installState: CatalogInstallState,
     busy: Boolean,
     enabled: Boolean,
     onDownload: () -> Unit,
@@ -45,7 +46,11 @@ fun CatalogRow(
             Column(modifier = Modifier.weight(1f)) {
                 Text(text = "${entry.name}  v${entry.version}", fontWeight = FontWeight.SemiBold, color = Ink)
                 val meta = buildString {
-                    if (entry.voiceCount > 0) append("${entry.voiceCount} 个音色")
+                    if (installState == CatalogInstallState.RELATED) append("已有相关安装")
+                    if (entry.voiceCount > 0) {
+                        if (isNotEmpty()) append(" · ")
+                        append("${entry.voiceCount} 个音色")
+                    }
                     if (entry.sizeBytes > 0) {
                         if (isNotEmpty()) append(" · ")
                         append(formatSize(entry.sizeBytes))
@@ -64,7 +69,7 @@ fun CatalogRow(
             }
             when {
                 busy -> CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                installed -> Row(verticalAlignment = Alignment.CenterVertically) {
+                installState == CatalogInstallState.IDENTICAL -> Row(verticalAlignment = Alignment.CenterVertically) {
                     AppIconGlyph(AppIcon.CHECK, size = 16.dp, tint = Muted)
                     Spacer(Modifier.width(4.dp))
                     Text(text = "已安装", style = MaterialTheme.typography.labelMedium, color = Muted)
@@ -72,7 +77,7 @@ fun CatalogRow(
                 else -> TextButton(onClick = onDownload, enabled = enabled) {
                     AppIconGlyph(AppIcon.DOWNLOAD, size = 16.dp)
                     Spacer(Modifier.width(4.dp))
-                    Text("下载")
+                    Text(if (installState == CatalogInstallState.RELATED) "核对更新" else "下载")
                 }
             }
         }

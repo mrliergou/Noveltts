@@ -1,0 +1,172 @@
+package app.noveltts.data.voicepack
+
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import org.yaml.snakeyaml.LoaderOptions
+import org.yaml.snakeyaml.Yaml
+import org.yaml.snakeyaml.constructor.SafeConstructor
+import java.util.Locale
+
+/** Validated, declarative connection. Credentials are attached by the user to this origin. */
+data class OnlineConnection(
+    val origin: String,
+    val auth: String,
+    val path: String,
+    val method: String = "POST",
+    val fields: Map<String, Any> = emptyMap(),
+    val format: String = "wav",
+    val catalog: SpeakerCatalogSpec? = null,
+    val device: DeviceAuthSpec? = null,
+    val inverseRate: Boolean = false,
+    val model: String? = null,
+    val timeoutSec: Int? = null,
+)
+
+data class DeviceAuthSpec(val devicePath: String, val tokenPath: String, val clientId: String, val scope: String)
+
+data class SpeakerCatalogSpec(val path: String, val items: String, val fields: Map<String, String>)
+
+object OnlinePack {
+    const val FILE = "online.yaml"
+    const val HTTP = "http-audio"
+    const val AZURE = "azure-speech"
+    const val AISPEECH = "http_aispeech"
+    const val BAIDU = "bdotts"
+    const val MIMO = "mimo-tts"
+    val baidu = OnlineConnection("https://tsn.baidu.com", "baidu-token", "/text2audio")
+    val aispeech = OnlineConnection("https://dds.dui.ai", "none", "/runtime/v1/synthesize", "GET",
+        mapOf("text" to "{text}", "voiceId" to "{providerVoiceId}", "speed" to "{rate}",
+            "volume" to 100, "audioType" to "mp3", "mp3Quality" to "high", "sampleRate" to 16000),
+        "mp3", inverseRate = true)
+
+    fun parse(text: String): VoicePack {
+        val options = LoaderOptions().apply {
+            isAllowDuplicateKeys = false
+            maxAliasesForCollections = 0
+            nestingDepthLimit = 16
+        }
+        val root = try { Yaml(SafeConstructor(options)).load<Any?>(text).obj() }
+        catch (e: org.yaml.snakeyaml.error.YAMLException) { throw IllegalArgumentException("online.yaml 语法或类型无效") }
+        root.only("schemaVersion", "packId", "revision", "provider", "name", "voices", "connection")
+        require(root["schemaVersion"] == 1) { "需要 schemaVersion 1" }
+        val id = root.str("packId")
+        require(VoicePack.isValidId(id) && !id.matches(Regex("vp-[0-9a-f]{16}"))) { "packId 非法或与旧格式保留 ID 冲突" }
+        val rev = root["revision"] as? Int
+        require(rev != null && rev > 0) { "revision 必须是正整数" }
+        val provider = root.str("provider")
+        val connection = when (provider) {
+            HTTP -> http(root["connection"].obj())
+            AISPEECH -> aispeech.also { require("connection" !in root) { "思必驰使用内置服务地址" } }
+            BAIDU -> baidu.also { require("connection" !in root) { "百度使用内置服务地址" } }
+            AZURE -> {
+                val cfg = if ("connection" in root) root["connection"].obj() else emptyMap<String, Any>()
+                cfg.only("region")
+                val region = if ("region" in cfg) cfg.str("region") else "eastasia"
+                require(region.matches(Regex("[a-z][a-z0-9]{1,31}"))) { "Azure 区域无效" }
+                OnlineConnection("https://$region.tts.speech.microsoft.com", "azure-key", "/cognitiveservices/v1",
+                    catalog = SpeakerCatalogSpec("/cognitiveservices/voices/list", "",
+                        mapOf("id" to "ShortName", "name" to "LocalName", "locale" to "Locale", "styles" to "StyleList")))
+            }
+            "edgetts" -> null.also { require("connection" !in root) { "Edge 使用应用配置" } }
+            else -> throw IllegalArgumentException("未接入的在线提供商")
+        }
+        val names = HashSet<String>()
+        val entries = root["voices"] as? List<*> ?: error("需要 voices 列表")
+        require(entries.size in 1..5000) { "需要 1 至 5000 个发音人" }
+        val voices = entries.map { row ->
+            val v = row.obj()
+            v.only("code", "providerVoiceId", "name", "locale", "defaults", "styles")
+            val code = v.str("code")
+            require(VoicePack.isValidId(code) && names.add(code)) { "音色 code 非法或重复" }
+            val remote = v.str("providerVoiceId")
+            if (provider == BAIDU) require(remote.matches(Regex("0|[1-9][0-9]{0,8}"))) { "百度发音人需要数字 per" }
+            val locale = v.str("locale")
+            Locale.Builder().setLanguageTag(locale)
+            val defaults = if ("defaults" in v) v["defaults"].obj() else emptyMap<String, Any>()
+            defaults.only("rate", "pitch", "volume", "style")
+            val styles = if ("styles" in v) {
+                require(provider == AZURE) { "此服务未实现风格参数" }
+                checkedStyles(v["styles"] as? List<*> ?: error("styles 需要列表"))
+            } else emptyList()
+            val style = if ("style" in defaults) defaults.str("style").also { require(it in styles) { "风格需要出现在发音人能力列表" } } else null
+            fun multiplier(key: String, range: ClosedFloatingPointRange<Float>): Float {
+                if (key !in defaults) return 1f
+                val value = (defaults[key] as? Number)?.toFloat()
+                require(value != null && value in range) { "$key 超出范围" }
+                return value
+            }
+            PackVoice(id = "$provider:$code", name = v.str("name"), locale = locale, engineCode = provider,
+                code = code, param = remote, voiceName = remote, requiresNetwork = true, isOnline = true,
+                speed = multiplier("rate", 0.25f..4f), pitch = multiplier("pitch", 0.25f..2f),
+                volume = multiplier("volume", 0f..1f), styles = styles, style = style)
+        }
+        return VoicePack(id = id, name = if ("name" in root) root.str("name") else id,
+            version = rev.toString(), format = VoicePackFormat.ONLINE_YAML, voices = voices,
+            engines = listOf(PackEngine(provider, provider, "online", supported = true)), connection = connection)
+    }
+
+    internal fun checkedStyles(items: List<*>): List<String> {
+        require(items.size <= 128) { "风格过多" }
+        return items.map {
+            require(it is String && it.matches(Regex("[A-Za-z0-9_-]{1,64}"))) { "风格标识无效" }
+            it
+        }.distinct()
+    }
+
+    private fun http(cfg: Map<*, *>): OnlineConnection {
+        cfg.only("origin", "auth", "synthesis", "catalog", "device")
+        val origin = cfg.str("origin").toHttpUrl()
+        require(origin.isHttps && origin.username.isEmpty() && origin.password.isEmpty() &&
+            origin.encodedPath == "/" && origin.query == null && origin.fragment == null) { "需要 HTTPS 服务来源" }
+        val auth = cfg.str("auth")
+        require(auth in setOf("none", "bearer", "device-code")) { "不支持的认证方式" }
+        require(("device" in cfg) == (auth == "device-code")) { "device-code 需要专用授权配置" }
+        val device = cfg["device"]?.obj()?.let {
+            it.only("devicePath", "tokenPath", "clientId", "scope")
+            DeviceAuthSpec(path(it.str("devicePath")), path(it.str("tokenPath")), it.str("clientId"), it.str("scope"))
+        }
+        val synth = cfg["synthesis"].obj()
+        synth.only("path", "method", "query", "json", "response")
+        val method = synth.str("method")
+        require(method == "GET" || method == "POST") { "需要 GET 或 POST" }
+        val fieldKey = if (method == "GET") "query" else "json"
+        require((if (method == "GET") "json" else "query") !in synth) { "请求方法与字段不匹配" }
+        val fields = synth[fieldKey].obj().map { (k, v) ->
+            require(k is String && k.matches(Regex("[A-Za-z0-9_.-]{1,96}"))) { "无效的请求字段名" }
+            require(!k.matches(Regex("authorization|cookie|password|secret|client_secret|api[-_]?key|access[-_]?token|refresh[-_]?token|subscription[-_]?key", RegexOption.IGNORE_CASE))) {
+                "凭据不能放在请求字段中"
+            }
+            require(v is String || v is Boolean || (v is Number && v.toDouble().isFinite())) { "参数只接受标量" }
+            if (v is String && ('{' in v || '}' in v)) {
+                require(v in setOf("{text}", "{providerVoiceId}", "{rate}", "{pitch}", "{volume}")) { "未知占位符" }
+            }
+            k to v
+        }.toMap()
+        require("{text}" in fields.values && "{providerVoiceId}" in fields.values) { "缺少正文或发音人占位符" }
+        val response = synth["response"].obj()
+        response.only("format")
+        val format = response.str("format")
+        require(format in setOf("wav", "mp3")) { "需要 WAV 或 MP3" }
+        val catalog = cfg["catalog"]?.obj()?.let { cat ->
+            cat.only("path", "items", "fields")
+            val mapping = cat["fields"].obj()
+            mapping.only("id", "name", "locale")
+            SpeakerCatalogSpec(path(cat.str("path")), cat["items"] as? String ?: "",
+                listOf("id", "name", "locale").associateWith { mapping.str(it) })
+        }
+        return OnlineConnection(origin.toString().removeSuffix("/"), auth, path(synth.str("path")), method,
+            fields, format, catalog, device)
+    }
+
+    private fun path(value: String): String {
+        require(value.matches(Regex("/[a-zA-Z0-9_./~-]*")) && "//" !in value &&
+            value.split('/').none { it == "." || it == ".." }) { "需要同来源绝对路径" }
+        return value
+    }
+    private fun Any?.obj(): Map<*, *> = this as? Map<*, *> ?: throw IllegalArgumentException("需要映射")
+    private fun Map<*, *>.str(key: String): String = (this[key] as? String)?.takeIf {
+        it.isNotBlank() && it.length <= 512 && it.none { ch -> ch.isISOControl() }
+    } ?: throw IllegalArgumentException("字段 $key 需要非空字符串")
+    private fun Map<*, *>.only(vararg keys: String) {
+        require(this.keys.all { it in keys }) { "在线清单包含未知字段" }
+    }
+}

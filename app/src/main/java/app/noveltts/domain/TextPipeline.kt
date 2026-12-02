@@ -341,7 +341,7 @@ object TextPipeline {
         private fun compile(rule: RoleRule, issues: MutableList<PipelineIssue>): Regex? {
             val source = when {
                 // AUTO 只在旁白里找称呼，前缀/后缀/整段这些片段级模式对它没有意义。
-                rule.matchScope == RoleMatchScope.AUTO && rule.matchMode != RoleMatchMode.LITERAL_EXACT -> rule.pattern
+                rule.matchScope == RoleMatchScope.AUTO && rule.matchMode != RoleMatchMode.LITERAL_EXACT -> RoleAliases.matchingPattern(rule)
                 rule.matchMode == RoleMatchMode.REGEX_SUFFIX -> "(?:${rule.pattern})\\z"
                 rule.matchMode == RoleMatchMode.LITERAL_EXACT -> Regex.escape(rule.pattern)
                 else -> rule.pattern

@@ -26,7 +26,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
+import app.noveltts.ui.common.AppModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Slider
@@ -72,6 +72,10 @@ import app.noveltts.ui.common.AppIconGlyph
 import app.noveltts.ui.common.Badge
 import app.noveltts.ui.common.ConfirmDialog
 import app.noveltts.ui.common.VoiceField
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
+import app.noveltts.ui.common.FilterChipRow
+import app.noveltts.ui.rules.RolePatternField
 import app.noveltts.ui.rules.RuleVoicePickerSheet
 import app.noveltts.ui.theme.Ink
 import app.noveltts.ui.theme.Muted
@@ -119,10 +123,14 @@ private val VOLUME_RANGE = 0f..1f
 private const val CUSTOM_SHEET_HEIGHT = 0.92f
 private const val BUILT_IN_SHEET_HEIGHT = 0.7f
 
+// The alias list trims its entries when saving. Keep significant spaces in regex mode.
+private fun editableAliases(pattern: String): List<String>? =
+    RoleAliases.decode(pattern)?.takeIf { names -> names.all { it == it.trim() } }
+
 /** Show decoded aliases without exposing their regex storage format. */
 internal fun roleMatchLabel(rule: RoleRule): String {
     val aliases = if (rule.matchMode == RoleMatchMode.LITERAL_EXACT) listOf(rule.pattern)
-        else RoleAliases.decode(rule.pattern)
+        else RoleAliases.decode(RoleAliases.matchingPattern(rule))
     return aliases?.joinToString("、", prefix = "匹配") { "「$it」" } ?: "正则「${rule.pattern}」"
 }
 
@@ -167,11 +175,18 @@ internal fun RoleConfigSheet(
         }
     }
     val isCustom = builtIn == null
-    // 称呼列表只对「称呼并列」的表达式开放；真正的正则与「文本相等」规则留给高级规则编辑。
+    // 称呼列表仅编辑能无损转换的字面量；AUTO 正则可在面板内直接编辑。
     val aliasesInitial = remember {
-        existing?.let { if (it.matchMode == RoleMatchMode.LITERAL_EXACT) null else RoleAliases.decode(it.pattern) }
+        existing?.let { if (it.matchMode == RoleMatchMode.LITERAL_EXACT) null else editableAliases(RoleAliases.matchingPattern(it)) }
     }
     val aliasEditable = existing == null || aliasesInitial != null
+    val canWriteRegex = isCustom && (existing == null ||
+        (existing.matchScope == RoleMatchScope.AUTO && existing.matchMode == RoleMatchMode.REGEX_CONTAINS))
+    var regexMode by rememberSaveable { mutableStateOf(canWriteRegex && (existing == null || !aliasEditable)) }
+    var regexField by rememberSaveable(stateSaver = TextFieldValue.Saver) {
+        val text = existing?.pattern.orEmpty()
+        mutableStateOf(TextFieldValue(text, TextRange(text.length)))
+    }
 
     val initialVoiceIds = remember {
         builtInInitial?.let { listOf(it.voiceId) }?.filter { it.isNotBlank() }
@@ -195,13 +210,14 @@ internal fun RoleConfigSheet(
     val draftId by rememberSaveable { mutableStateOf(existing?.id ?: UUID.randomUUID().toString()) }
     var saving by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    var managingVoices by remember { mutableStateOf(false) }
+    var patternError by rememberSaveable { mutableStateOf<String?>(null) }
+    var managingVoices by rememberSaveable { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
     var confirmClose by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     // Keep unsaved inputs when dismissing or rotating the sheet.
     val dirty = (name != existing?.name.orEmpty() ||
-        aliases != aliasesInitial.orEmpty() || aliasInput.isNotBlank() ||
+        (if (regexMode) regexField.text != existing?.pattern.orEmpty() else aliases != aliasesInitial.orEmpty() || aliasInput.isNotBlank()) ||
         voiceIds != initialVoiceIds || rate != initialRate || pitch != initialPitch || volume != initialVolume ||
         matchScope != initialScope || enabled != (existing?.enabled ?: true))
 
@@ -213,12 +229,22 @@ internal fun RoleConfigSheet(
     val rulesEditable = state.rolesLoadError == null
     val canSave = !saving && (!isCustom || (rulesEditable && name.isNotBlank() && voiceIds.isNotEmpty()))
 
+    fun enteredAliases(): List<String> {
+        val input = aliasInput.trim()
+        if (input.isEmpty()) return emptyList()
+        return if (matchScope == RoleMatchScope.AUTO) RoleAliases.wideAlternatives(input) ?: listOf(input) else listOf(input)
+    }
+
     suspend fun saveCustom(): String? {
         val trimmedName = name.trim()
         // 输入框里还没点「添加」的称呼一并算上，避免保存时悄悄丢掉。
-        val finalAliases = (aliases + aliasInput.trim()).filter { it.isNotBlank() }.distinct()
+        val finalAliases = (aliases + enteredAliases()).distinct()
         val pattern = when {
-            existing != null && (!aliasEditable || finalAliases == aliasesInitial) -> existing.pattern
+            regexMode -> regexField.text.trim().let { raw ->
+                if (raw.isEmpty() && existing == null) RoleAliases.encode(listOf(trimmedName)) else raw
+            }
+            existing != null && finalAliases == aliasesInitial -> existing.pattern
+            !canWriteRegex && existing != null && !aliasEditable -> existing.pattern
             else -> RoleAliases.encode(finalAliases.ifEmpty { listOf(trimmedName) })
         }
         val base = existing ?: RoleRule(id = draftId, name = trimmedName, pattern = pattern, voiceIds = voiceIds)
@@ -279,9 +305,8 @@ internal fun RoleConfigSheet(
         skipPartiallyExpanded = true,
         confirmValueChange = confirmSheetChange,
     )
-    ModalBottomSheet(onDismissRequest = requestDismiss, sheetState = sheetState) {
-        // 高度钉死（同 RuleEditorSheet）：面板高度不再跟着内容走，否则内容高度与面板位置互相影响，
-        // 面板会在两个高度之间来回抖。内容多少只影响中间滚动区。
+    AppModalBottomSheet(onDismissRequest = requestDismiss, sheetState = sheetState) {
+        // 固定编辑区占比，让内容只在中部滚动；拖动时的安全区与锚点稳定性由共用弹层处理。
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -315,10 +340,50 @@ internal fun RoleConfigSheet(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    if (aliasEditable) {
+                    if (canWriteRegex) {
+                        FilterChipRow(
+                            options = listOf(true to "正则表达式", false to "称呼列表"),
+                            selected = regexMode,
+                            onSelect = { useRegex ->
+                                if (useRegex != regexMode) {
+                                    if (useRegex) {
+                                        val text = RoleAliases.encode(aliases + enteredAliases())
+                                        regexField = TextFieldValue(text, TextRange(text.length))
+                                        regexMode = true
+                                        error = null
+                                    } else {
+                                        val text = regexField.text.trim()
+                                        val names = if (text.isEmpty()) emptyList()
+                                            else RoleAliases.wideAlternatives(text)?.map { it.trim() } ?: editableAliases(text)
+                                        if (names == null) patternError = "此表达式需在正则模式编辑。要切换称呼列表，请先改为普通称呼。"
+                                        else {
+                                            aliases = names
+                                            aliasInput = ""
+                                            regexMode = false
+                                            patternError = null
+                                            error = null
+                                        }
+                                    }
+                                }
+                            },
+                        )
+                    }
+                    if (regexMode) {
+                        RolePatternField(
+                            value = regexField,
+                            onValueChange = { next ->
+                                if (next.text != regexField.text) {
+                                    error = null
+                                    patternError = null
+                                }
+                                regexField = next
+                            },
+                            hint = if (existing == null) "例如 家老|学堂家老，留空使用角色名称" else "例如 家老|学堂家老",
+                            error = patternError,
+                        )
+                    } else if (aliasEditable || canWriteRegex) {
                         val addAlias = {
-                            val alias = aliasInput.trim()
-                            if (alias.isNotEmpty() && alias !in aliases) aliases = aliases + alias
+                            aliases = (aliases + enteredAliases()).distinct()
                             aliasInput = ""
                         }
                         // 已有角色至少留一个称呼；新建时可以不填，保存时用角色名称。

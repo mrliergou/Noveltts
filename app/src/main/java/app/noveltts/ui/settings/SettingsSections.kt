@@ -71,7 +71,7 @@ private data class SettingsEntry(
 
 /** 设置首页直接切换主题，其他选项按入口进入详情。 */
 @Composable
-internal fun SettingsIndexPage(state: MainUiState, onThemeMode: (ThemeMode) -> Unit, onOpen: (SettingsDetailPage) -> Unit) {
+internal fun SettingsIndexPage(state: MainUiState, onThemeMode: (ThemeMode) -> Unit, onOpenServices: () -> Unit, onOpen: (SettingsDetailPage) -> Unit) {
     val entries = listOf(
         SettingsEntry(
             page = SettingsDetailPage.READING,
@@ -137,6 +137,9 @@ internal fun SettingsIndexPage(state: MainUiState, onThemeMode: (ThemeMode) -> U
                     onClick = { onOpen(entry.page) },
                 )
             }
+        }
+        SectionCard {
+            SettingsEntryRow(icon = AppIcon.GLOBE, title = "在线服务", subtitle = "MiMo · 连接账号、自动载入音色与参数", onClick = onOpenServices)
         }
     }
 }
@@ -347,10 +350,15 @@ internal fun ReadingBehaviorSettings(state: MainUiState, viewModel: MainViewMode
             subtitle = "整段只有标点时不送去合成。",
         )
         VoiceField(
-            label = "系统默认音色",
+            label = "系统 TTS 兜底音色（优先跟随工作台旁白）",
             voiceId = state.systemVoiceId,
             voices = state.usableVoices,
             onSelect = viewModel::selectSystemVoice,
+        )
+        Text(
+            text = "应用内、系统 TTS 与 HTTP 的旁白统一优先使用工作台「旁白」音色；仅当工作台旁白不可用时使用此处兜底。",
+            style = MaterialTheme.typography.labelSmall,
+            color = Muted,
         )
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(text = "没写是谁说的对话", color = Ink)
@@ -628,7 +636,7 @@ internal fun SystemIntegrationSettings(
     SectionTitle("系统集成")
     SectionCard {
         Text(
-            text = "系统音色名格式：multitts:<包 ID>:<引擎>:<音色>，在系统语音设置里选择 NovelTTS 后生效。",
+            text = "在系统文字转语音设置中选择 NovelTTS 作为首选引擎后，阅读器等应用即可直接调用本应用的音色与角色配置。",
             style = MaterialTheme.typography.labelSmall,
             color = Muted,
         )

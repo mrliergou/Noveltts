@@ -16,7 +16,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
+import app.noveltts.ui.common.AppModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -35,22 +35,13 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import app.noveltts.data.voicepack.VoiceDescriptor
+import app.noveltts.data.voicepack.sourceKey
+import app.noveltts.data.voicepack.voiceSources
+import app.noveltts.data.voicepack.matchesVoiceQuery
 import app.noveltts.ui.theme.Accent
 import app.noveltts.ui.theme.Ink
 import app.noveltts.ui.theme.Muted
 import kotlinx.coroutines.launch
-
-internal enum class VoiceFilter(val label: String) {
-    ALL("全部"),
-    ONLINE("在线"),
-    OFFLINE("离线"),
-    FAVORITES("收藏"),
-}
-
-/** 记住上次的筛选条件：弹窗关闭后重开仍是同一筛选，避免每次都回到「全部」。 */
-internal object VoicePickerMemory {
-    var filter: VoiceFilter = VoiceFilter.ALL
-}
 
 /**
  * 音色选择底部弹窗：可搜索、可按在线/离线筛选，按语音包分组（吸顶组头）。
@@ -72,33 +63,19 @@ fun VoicePickerSheet(
     previewVoiceId: String? = null,
     previewStatus: String = "",
     previewError: String? = null,
+    sharedFilters: Boolean = true,
 ) {
     DisposableEffect(Unit) { onDispose { onStopPreview?.invoke() } }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
     var query by rememberSaveable { mutableStateOf("") }
-    var localeFilter by rememberSaveable { mutableStateOf("") }
-    var genderFilter by rememberSaveable { mutableStateOf(-2) }
-    var filter by rememberSaveable { mutableStateOf(VoicePickerMemory.filter) }
-
-    val visible = remember(voices, query, filter, localeFilter, genderFilter) {
-        voices.filter { voice ->
-            val matchesFilter = when (filter) {
-                VoiceFilter.ALL -> true
-                VoiceFilter.ONLINE -> voice.isOnline
-                VoiceFilter.OFFLINE -> voice.isOffline
-                VoiceFilter.FAVORITES -> voice.favorite
-            }
-            matchesFilter && voice.matchesQuery(query) &&
-                (localeFilter.isEmpty() || voice.localeTag == localeFilter) &&
-                (genderFilter == -2 || if (genderFilter == -1) voice.gender !in 1..2 else voice.gender == genderFilter)
-        }
-    }
+    val filters = rememberVoiceFilters(sharedFilters)
+    val visible = remember(voices, query, filters.value) { voices.filter { filters.value.matches(it, query) } }
     // 按语音包分组：组顺序取音色原始出现顺序，组内「当前」置顶、可用优先、再按名称。
     val groups: List<Pair<String, List<VoiceDescriptor>>> = remember(visible, selectedId) {
-        visible.map { it.packName }.distinct().map { pack ->
+        visible.map { it.sourceKey }.distinct().map { pack ->
             pack to visible
-                .filter { it.packName == pack }
+                .filter { it.sourceKey == pack }
                 .sortedWith(
                     compareByDescending<VoiceDescriptor> { it.systemName == selectedId }
                         .thenByDescending { it.usable }
@@ -107,11 +84,12 @@ fun VoicePickerSheet(
                 )
         }
     }
+    val sources = remember(voices) { voiceSources(voices) }
     val hideThenDismiss: () -> Unit = {
         scope.launch { sheetState.hide() }.invokeOnCompletion { onDismiss() }
     }
 
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
+    AppModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         // 整个弹窗只用一个滚动容器：小屏/横屏时头部 + 列表总高超出可用空间也能滚动。
         LazyColumn(
             modifier = Modifier.fillMaxWidth(),
@@ -137,20 +115,8 @@ fun VoicePickerSheet(
                 SearchField(value = query, onValueChange = { query = it }, placeholder = "搜索音色、语音包或引擎")
             }
             item(key = "filter") {
-                FilterChipRow(
-                    options = VoiceFilter.entries.map { it to it.label },
-                    selected = filter,
-                    onSelect = {
-                        filter = it
-                        VoicePickerMemory.filter = it
-                    },
-                )
-            }
-            item(key = "locale-filter") {
-                FilterChipRow(options = listOf("" to "全部语言") + voices.map { it.localeTag }.distinct().sorted().map { it to it }, selected = localeFilter, onSelect = { localeFilter = it })
-            }
-            item(key = "gender-filter") {
-                FilterChipRow(options = listOf(-2 to "全部性别", 1 to "男声", 2 to "女声", -1 to "未知"), selected = genderFilter, onSelect = { genderFilter = it })
+                VoiceFilterControls(voices, filters, scopeLabel = if (sharedFilters) null else "当前限定范围")
+                ManageSoundsButton(filters.value.source) { onStopPreview?.invoke() }
             }
             item(key = "count") {
                 // 试听状态并进计数行：单独一行的话，试听开始/结束时整个列表会上下错一行。
@@ -167,7 +133,7 @@ fun VoicePickerSheet(
                 item(key = "empty") {
                     EmptyState(
                         if (voices.isEmpty()) {
-                            "还没有可用音色，请先在「语音包」导入。"
+                            "还没有可用音色，点击「管理声音」导入语音包或添加在线服务。"
                         } else {
                             "没有匹配的音色，换个关键词或筛选条件试试。"
                         },
@@ -176,7 +142,8 @@ fun VoicePickerSheet(
             } else {
                 groups.forEach { (pack, packVoices) ->
                     stickyHeader(key = "pack:$pack") {
-                        PackHeader(name = pack, count = packVoices.size)
+                        val source = sources.first { it.key == pack }
+                        PackHeader(name = source.label(sources.count { it.name == source.name } > 1), count = packVoices.size)
                     }
                     items(packVoices, key = { "voice:${it.systemName}" }) { voice ->
                         VoiceOptionCard(
@@ -267,6 +234,7 @@ internal fun VoiceOptionCard(
             }
             Spacer(Modifier.height(2.dp))
             Text(text = voiceSubtitle(voice), style = MaterialTheme.typography.labelSmall, color = Muted)
+            VoiceCostSummary(app.noveltts.data.voicepack.VoiceCosts.describe(voice))
             voice.unusableReason?.takeIf { it.isNotBlank() }?.let { reason ->
                 Spacer(Modifier.height(2.dp))
                 Text(text = reason, style = MaterialTheme.typography.labelSmall, color = Accent)
@@ -276,8 +244,5 @@ internal fun VoiceOptionCard(
 }
 
 internal fun VoiceDescriptor.matchesQuery(query: String): Boolean {
-    val needle = query.trim()
-    if (needle.isEmpty()) return true
-    return listOf(displayName, packName, engineCode, voiceCode, systemName, localeTag, when (gender) { 2 -> "女 female"; 1 -> "男 male"; else -> "未知" })
-        .any { it.contains(needle, ignoreCase = true) }
+    return matchesVoiceQuery(query)
 }

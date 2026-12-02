@@ -11,8 +11,9 @@ import java.nio.file.AtomicMoveNotSupportedException
 
 /** Stable voice IDs survive package removal; null sound settings inherit the package. */
 data class VoiceOverride(val alias: String? = null, val favorite: Boolean = false, val enabled: Boolean = true,
-    val rate: Float? = null, val pitch: Float? = null, val volume: Float? = null) {
+    val rate: Float? = null, val pitch: Float? = null, val volume: Float? = null, val style: String? = null) {
     fun validate() {
+        require(style == null || style.matches(Regex("[A-Za-z0-9_-]{0,64}"))) { "风格标识无效" }
         require(alias == null || alias.length <= 120) { "音色别名最长 120 字符" }
         require(rate == null || rate.isFinite() && rate in 0.25f..4f) { "语速范围为 0.25–4" }
         require(pitch == null || pitch.isFinite() && pitch in 0.25f..2f) { "音调范围为 0.25–2" }
@@ -23,7 +24,8 @@ data class VoiceOverride(val alias: String? = null, val favorite: Boolean = fals
         favorite = favorite, userEnabled = enabled, usable = voice.usable && enabled,
         unusableReason = if (!enabled) "音色已停用，引用仍保留；启用后恢复" else voice.unusableReason,
         defaultSpeed = rate ?: voice.defaultSpeed, defaultPitch = pitch ?: voice.defaultPitch,
-        defaultVolume = volume ?: voice.defaultVolume)
+        defaultVolume = volume ?: voice.defaultVolume,
+        style = when { style == null -> voice.style; style.isEmpty() -> null; style in voice.styles -> style; else -> voice.style })
 }
 
 class VoiceOverrides(private val directory: File) {
@@ -79,7 +81,7 @@ class VoiceOverrides(private val directory: File) {
                 require(id.startsWith("multitts:") && id.length <= 512) { "音色 ID 无效" }
                 value.validate()
                 entries.put(id, JSONObject().put("alias", value.alias).put("favorite", value.favorite).put("enabled", value.enabled)
-                    .put("rate", value.rate).put("pitch", value.pitch).put("volume", value.volume))
+                    .put("rate", value.rate).put("pitch", value.pitch).put("volume", value.volume).put("style", value.style))
             }
             return JSONObject().put("schema", 1).put("entries", entries).toString()
         }
@@ -94,7 +96,7 @@ class VoiceOverrides(private val directory: File) {
                 require(id.startsWith("multitts:") && id.length <= 512) { "音色 ID 无效" }
                 val obj = entries.getJSONObject(id)
                 fun value(key: String) = if (obj.isNull(key)) null else obj.getDouble(key).toFloat()
-                VoiceOverride(if (obj.isNull("alias")) null else obj.getString("alias"), obj.getBoolean("favorite"), obj.getBoolean("enabled"), value("rate"), value("pitch"), value("volume")).also { it.validate() }
+                VoiceOverride(if (obj.isNull("alias")) null else obj.getString("alias"), obj.getBoolean("favorite"), obj.getBoolean("enabled"), value("rate"), value("pitch"), value("volume"), if (obj.isNull("style")) null else obj.getString("style")).also { it.validate() }
             }
         }
     }

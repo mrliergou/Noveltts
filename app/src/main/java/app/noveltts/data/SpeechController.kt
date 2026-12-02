@@ -33,7 +33,7 @@ class SpeechController(
         textToSpeech = if (enginePackage.isNullOrBlank()) {
             TextToSpeech(appContext, onInit)
         } else {
-            // 指定引擎时用于预览复刻版自己，而不必先把它设成系统默认引擎。
+            // 指定引擎时用于直接预览本应用自身，而不必先把它设成系统默认引擎。
             TextToSpeech(appContext, onInit, enginePackage)
         }
     }
@@ -111,7 +111,7 @@ class SpeechController(
             cleanText,
             TextToSpeech.QUEUE_FLUSH,
             parameters,
-            "multitts-${System.currentTimeMillis()}",
+            "noveltts-${System.currentTimeMillis()}",
         )
         if (result == TextToSpeech.ERROR) {
             update(state.copy(isSpeaking = false, statusMessage = "请求未能发送，请检查系统语音引擎"))

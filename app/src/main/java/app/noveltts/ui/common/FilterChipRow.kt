@@ -18,6 +18,7 @@ fun <T> FilterChipRow(
     selected: T,
     onSelect: (T) -> Unit,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
 ) {
     Row(
         modifier = modifier
@@ -30,6 +31,7 @@ fun <T> FilterChipRow(
                 selected = value == selected,
                 onClick = { onSelect(value) },
                 label = { Text(label) },
+                enabled = enabled,
             )
         }
     }

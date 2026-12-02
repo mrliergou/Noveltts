@@ -25,6 +25,7 @@ import kotlinx.coroutines.sync.withLock
 import app.noveltts.audio.BgmPlayer
 import app.noveltts.data.backup.BackupCredentials
 import app.noveltts.data.backup.BackupManager
+import app.noveltts.data.backup.BackupSettings
 import app.noveltts.data.backup.BackupRestorePreview
 import app.noveltts.data.cache.AudioCache
 import app.noveltts.data.cache.CacheManager
@@ -52,6 +53,7 @@ import app.noveltts.data.config.nextRuleGroupOrder
 import app.noveltts.data.settings.SettingsStore
 import app.noveltts.ui.theme.ThemeMode
 import app.noveltts.data.voicepack.CatalogEntry
+import app.noveltts.data.voicepack.PackUpdateCancelled
 import app.noveltts.data.voicepack.VoiceDescriptor
 import app.noveltts.data.voicepack.VoicePack
 import app.noveltts.data.voicepack.VoicePackCatalog
@@ -97,6 +99,7 @@ import java.util.UUID
 enum class AppSection(val label: String) {
     WORKBENCH("工作台"),
     PACKS("语音包"),
+    ONLINE_SERVICES("在线服务"),
     BOOKS("书籍角色"),
     ROLES("全局角色"),
     REPLACEMENTS("替换"),
@@ -104,8 +107,42 @@ enum class AppSection(val label: String) {
 }
 
 internal const val PACK_BUSY_IMPORT = "import"
-data class PackUpdatePreview(val name: String, val previousVersion: String, val nextVersion: String,
-    val linkedRoles: Int, val linkedDefaults: Int)
+data class PackUpdatePreview(
+    val name: String,
+    val previousVersion: String,
+    val nextVersion: String,
+    val linkedRoles: Int?,
+    val linkedCharacters: Int?,
+    val linkedPools: Int?,
+    val linkedProfiles: Int?,
+    val linkedDefaults: Int,
+) {
+    companion object {
+        fun from(
+            candidate: VoicePack,
+            previous: VoicePack,
+            roles: List<RoleRule>?,
+            books: BookLibrary?,
+            profiles: List<ReadingProfile>?,
+            defaults: List<String>,
+        ): PackUpdatePreview {
+            val prefix = "multitts:${previous.id}:"
+            fun belongsToPack(voiceId: String) = voiceId.startsWith(prefix)
+            return PackUpdatePreview(
+                name = candidate.name,
+                previousVersion = previous.version,
+                nextVersion = candidate.version,
+                linkedRoles = roles?.count { it.voiceIds.any(::belongsToPack) },
+                linkedCharacters = books?.books?.sumOf { book -> book.characters.count { belongsToPack(it.voiceId) } },
+                linkedPools = books?.books?.count { book -> book.voicePool.any(::belongsToPack) },
+                linkedProfiles = profiles?.count { profile ->
+                    listOf(profile.narratorVoice, profile.dialogueVoice, profile.systemVoice).any(::belongsToPack)
+                },
+                linkedDefaults = defaults.count(::belongsToPack),
+            )
+        }
+    }
+}
 
 data class PreviewSegment(
     val text: String,
@@ -120,15 +157,22 @@ data class PreviewSegment(
 )
 
 data class MainUiState(
+    val startupLoading: Boolean = false,
+    val startupError: String? = null,
+    val readingSaveError: String? = null,
     val section: AppSection = AppSection.WORKBENCH,
     val text: String = "",
     val speed: Int = 50,
     val volume: Int = 50,
     val pitch: Int = 25,
+    val packSpeedMultiplier: Float = 1f,
+    val onlineServiceSpeedMultiplier: Float = 1f,
     val builtInRoles: BuiltInRoleSettings = BuiltInRoleSettings(),
     val globalControlsExpanded: Boolean = true,
     val systemVoiceId: String = "",
     val voices: List<VoiceDescriptor> = emptyList(),
+    val voiceCatalogLoaded: Boolean = false,
+    val voiceSourceKeys: Set<String> = emptySet(),
     val packs: List<VoicePack> = emptyList(),
     val packProblems: List<String> = emptyList(),
     val pendingPackUpdate: PackUpdatePreview? = null,
@@ -225,25 +269,30 @@ data class MainUiState(
 }
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
-    private val preferences = application.getSharedPreferences("multitts", android.content.Context.MODE_PRIVATE)
-    private val readingPreferences = app.noveltts.data.settings.contentPreferences(application, "multitts.reading", listOf("readingSnapshot"))
-    private val textPreferences = app.noveltts.data.settings.contentPreferences(application, "multitts.text", listOf(KEY_LAST_TEXT))
+    private val preferences by lazy { application.getSharedPreferences("multitts", android.content.Context.MODE_PRIVATE) }
+    private val readingPreferences by lazy { app.noveltts.data.settings.contentPreferences(application, "multitts.reading", listOf("readingSnapshot")) }
+    private val textPreferences by lazy { app.noveltts.data.settings.contentPreferences(application, "multitts.text", listOf(KEY_LAST_TEXT)) }
     private val initialLoad = kotlinx.coroutines.CompletableDeferred<Unit>()
+    private var startupJob: Job? = null
+    private var baseLoaded = false
+    private val textEdited = AtomicBoolean(false)
+    @Volatile private var hasReadingSnapshot = false
     private var textSaveJob: Job? = null
-    private val settings = SettingsStore(application)
-    private val packStore = VoicePackStore(application)
-    private val registry = VoiceRegistry(application, packStore)
-    private val voiceOverrides = app.noveltts.data.voicepack.VoiceOverrides(application)
-    private val rulesRepository = RulesRepository(application)
-    private val bookRepository = BookRolesRepository(application)
-    private val engines = EngineManager(application, settings)
-    private val synthesizer = MultiSegmentSynthesizer(
+    private val settings by lazy { SettingsStore(application) }
+    private val packStore by lazy { VoicePackStore(application) }
+    private val registry by lazy { VoiceRegistry(application, packStore) }
+    private val voiceOverrides by lazy { app.noveltts.data.voicepack.VoiceOverrides(application) }
+    private val rulesRepository by lazy { RulesRepository(application) }
+    private val bookRepository by lazy { BookRolesRepository(application) }
+    private val engines by lazy { EngineManager(application, settings) }
+    private val synthesizerDelegate = lazy { MultiSegmentSynthesizer(
         engines = engines,
         spoolDir = File(application.cacheDir, "spool"),
         cacheDir = File(application.cacheDir, AudioCache.DIR_NAME),
         cacheMaxMb = settings.cacheMaxMb,
         cacheEnabled = settings.cacheEnabled,
-    )
+    ) }
+    private val synthesizer by synthesizerDelegate
     private val trackLock = Any()
     private class PackDecision { val ready = java.util.concurrent.CountDownLatch(1); @Volatile var accepted = false }
     private val packDecision = java.util.concurrent.atomic.AtomicReference<PackDecision?>(null)
@@ -263,7 +312,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     @Volatile private var readingIndex = 0
     private data class ReadingSession(val state: MainUiState, val segments: List<PlannedSegment>, val restoredIndex: Int = 0)
     @Volatile private var readingSession: ReadingSession? = null
-    @Volatile private var readingHadError = rulesRepository.withConfigurationLock { preferences.getBoolean("readingError", false) }
+    @Volatile private var readingHadError = false
     @Volatile private var activePlaybackSettings: MainUiState? = null
 
     /** 背景音乐播放器；懒建，没用过背景音乐就不创建线程与 MediaPlayer。 */
@@ -278,8 +327,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     /** Legado HTTP 转发服务；只在设置里启用时才真正监听端口。 */
 
 
-    private val _uiState = MutableStateFlow(loadBaseState())
+    private val _uiState = MutableStateFlow(MainUiState(startupLoading = true))
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
+    private val readingWrites = app.noveltts.data.config.ReadingWriteQueue { error ->
+        _uiState.update { it.copy(readingSaveError = "续读进度未保存：${error.message}") }
+    }
 
     init {
         viewModelScope.launch { app.noveltts.engine.EngineHealth.state.collect { health -> _uiState.update { it.copy(engineHealth = health) } } }
@@ -287,8 +339,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ForwardController.state.collect { runtime ->
                 _uiState.update { it.copy(forwardRunning = runtime.running, forwardApplying = runtime.applying,
                     forwardError = runtime.error, forwardActiveRequests = runtime.activeRequests,
-                    forwardQueuedRequests = runtime.queuedRequests, forwardEnabled = settings.forwardEnabled,
-                    forwardPort = settings.forwardPort, forwardBind = settings.forwardBind, forwardToken = settings.forwardToken) }
+                    forwardQueuedRequests = runtime.queuedRequests) }
             }
         }
         refreshAll()
@@ -330,6 +381,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteBook(operationId: String, expected: BookRoleProfile) = changeBooks(operationId) { bookRepository.delete(expected) }
+    fun setBookDiscovery(expected: BookRoleProfile, enabled: Boolean) = changeBooks(UUID.randomUUID().toString()) {
+        bookRepository.setDiscovery(expected, enabled)
+    }
+    fun setBookAutoAdopt(expected: BookRoleProfile, enabled: Boolean) = changeBooks(UUID.randomUUID().toString()) {
+        bookRepository.setAutoAdopt(expected, enabled)
+    }
+    fun reassignBookPoolCharacters(expected: BookRoleProfile) = changeBooks(UUID.randomUUID().toString()) {
+        rulesRepository.withConfigurationLock { bookRepository.reassignPoolCharacters(expected, usableBookVoices()) }
+    }
+    fun ignoreBookCandidate(expected: BookRoleProfile, name: String) = changeBooks(UUID.randomUUID().toString()) {
+        bookRepository.ignoreCandidate(expected, name)
+    }
+    fun resetIgnoredBookNames(expected: BookRoleProfile) = changeBooks(UUID.randomUUID().toString()) {
+        bookRepository.resetIgnored(expected)
+    }
     fun deleteBookCharacter(operationId: String, expected: BookRoleProfile, id: String) = changeBooks(operationId) {
         bookRepository.deleteCharacter(expected, id)
     }
@@ -348,9 +414,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateText(value: String) {
+        textEdited.set(true)
         _uiState.update { it.copy(text = value) }
         textSaveJob?.cancel()
         textSaveJob = viewModelScope.launch {
+            initialLoad.await()
             delay(300)
             withContext(Dispatchers.IO) { textPreferences.edit().putString(KEY_LAST_TEXT, value).apply() }
         }
@@ -367,6 +435,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updatePitch(value: Int) = updateSlider(KEY_PITCH, value) { state, progress ->
         state.copy(pitch = progress)
+    }
+
+    fun updatePackSpeedMultiplier(value: Float) {
+        val safe = (kotlin.math.round(value.coerceIn(SettingsStore.SOURCE_SPEED_RANGE) * 20f) / 20f)
+        settings.packSpeedMultiplier = safe
+        _uiState.update { it.copy(packSpeedMultiplier = safe) }
+        refreshAll()
+    }
+
+    fun updateOnlineServiceSpeedMultiplier(value: Float) {
+        val safe = (kotlin.math.round(value.coerceIn(SettingsStore.SOURCE_SPEED_RANGE) * 20f) / 20f)
+        settings.onlineServiceSpeedMultiplier = safe
+        _uiState.update { it.copy(onlineServiceSpeedMultiplier = safe) }
+        refreshAll()
     }
 
     fun selectNarrator(voiceId: String) = selectBuiltInVoice(BuiltInRole.NARRATOR, voiceId)
@@ -527,8 +609,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearRecentText() {
+        textEdited.set(true)
         textSaveJob?.cancel()
-        textPreferences.edit().remove(KEY_LAST_TEXT).apply()
+        textSaveJob = viewModelScope.launch(Dispatchers.IO) {
+            initialLoad.await()
+            textPreferences.edit().remove(KEY_LAST_TEXT).apply()
+        }
         _uiState.update { it.copy(text = "") }
         refreshPreview()
     }
@@ -590,12 +676,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 segmentIndex = index, isPreview = true, playbackState = state)
         }
     }
+    internal suspend fun checkPackVoice(voice: VoiceDescriptor): app.noveltts.engine.VoiceCheckResult =
+        withContext(Dispatchers.IO) {
+            fun current() = (voice.serviceId != null || packStore.matchesRevision(voice.packId, voice.contentRevision)) && engines.accountCurrent(voice)
+            if (!app.noveltts.engine.PackVoiceCheck.eligible(voice) || !current())
+                return@withContext app.noveltts.engine.VoiceCheckResult(null, "包或账号已变更，请重新打开")
+            val options = engines.requestOptions()
+            val timeoutMs = options.timeoutSec.coerceIn(10, 300) * 1000L
+            val request = app.noveltts.engine.api.SynthesisRequest(app.noveltts.engine.PackVoiceCheck.TEXT, voice.systemName,
+                options = options, deadlineNanos = System.nanoTime() + timeoutMs * 1_000_000L, voiceCheck = true)
+            // Retest a previous denial without re-enabling a user-disabled voice or playing cached audio.
+            val result = app.noveltts.engine.PackVoiceCheck.test(timeoutMs) { listener ->
+                engines.speak(voice.copy(usable = true), request, listener)
+            }
+            if (!current()) return@withContext app.noveltts.engine.VoiceCheckResult(null, "包或账号已变更，请重新打开")
+            result.status?.let { status ->
+                if (app.noveltts.data.voicepack.OnlineVoiceAccess.record(voice, status))
+                    app.noveltts.data.voicepack.VoicePackEvents.notifyChanged(getApplication())
+            }
+            result
+        }
+
     /** 用固定示例句试听单个音色；倍率用于按某个角色的设置试听。 */
     fun previewVoice(voice: VoiceDescriptor, rate: Float = 1f, pitch: Float = 1f, volume: Float = 1f) {
         if (!voice.usable) return
         val multipliers = RolePlaybackSettings(voice.systemName, rate, pitch, volume).normalized()
         val segment = PipelineSegment(
-            text = "你好，我是${voice.displayName}。这是一段试听，用来确认这个声音是否合适。",
+            text = if (voice.isOnline) "春天到了，我们一起去公园散步。" else "你好，我是${voice.displayName}。这是一段试听，用来确认这个声音是否合适。",
             isDialogue = false,
             voiceId = voice.systemName,
             roleName = null,
@@ -799,6 +906,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun finishPlayback(generation: Long, preview: Boolean, error: String?) { viewModelScope.launch(Dispatchers.Main.immediate) {
         if (generation != playbackGeneration.get()) return@launch
+        val completedReading = readingSession?.state.takeIf { !preview && error == null }
         releaseTrack(); playbackHandle = null
         if (audioPolicyDelegate.isInitialized()) audioPolicy.stop()
         playbackLease?.close(); playbackLease = null
@@ -807,7 +915,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             readingHadError = error != null
             if (error == null) clearReadingSnapshot() else saveReadingIndex()
         }
-        val resumable = readingSession != null || readingPreferences.contains("readingSnapshot")
+        val resumable = readingSession != null || hasReadingSnapshot
         _uiState.update { (if (preview) it.withReadingProgress() else it).copy(isSpeaking = false, isPreview = false, previewVoiceId = null,
             isPaused = resumable, playingSegmentIndex = null, playbackError = resumable && readingHadError, previewError = if (preview) error else null,
             statusMessage = error?.let {
@@ -817,6 +925,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 ?: if (preview && resumable) "试听结束，点击继续从第 ${readingIndex + 1} 段恢复"
                 else if (preview) "试听完成" else "朗读完成") }
         refreshCacheUsage()
+        if (completedReading?.bookLibrary?.activeBook?.discoverCharacters == true) {
+            viewModelScope.launch(Dispatchers.IO) {
+                val usableIds = usableBookVoices()
+                bookRepository.recordCompletedCandidates(completedReading.bookLibrary.activeBook, completedReading.text, usableIds)
+                rulesRepository.withConfigurationLock {
+                    runCatching { bookRepository.load() }.onSuccess { library -> _uiState.update { it.copy(bookLibrary = library) } }
+                }
+            }
+        }
     } }
 
     fun stop() {
@@ -828,7 +945,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(previewError = null) }
         if (!_uiState.value.isPreview) return
         stopPlayback(updateState = true)
-        val resumable = readingSession != null || readingPreferences.contains("readingSnapshot")
+        val resumable = readingSession != null || hasReadingSnapshot
         _uiState.update { it.withReadingProgress().copy(isPaused = resumable,
             isPreview = false, previewVoiceId = null, playbackError = resumable && readingHadError,
             statusMessage = if (resumable) "试听已停止，可继续原来的朗读" else "试听已停止") }
@@ -862,16 +979,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         playSegments(session.segments.drop(readingIndex), status = "正在切换片段…", playbackState = session.state, startIndex = readingIndex)
     }
     private fun withReadingSession(action: (ReadingSession) -> Unit) {
+        if (!initialLoad.isCompleted) return
         val cached = readingSession
-        val savedIndex = rulesRepository.withConfigurationLock {
-            if (cached != null) readingIndex else preferences.getInt("readingIndex", 0)
-        }
+        val savedIndex = readingIndex
         stopPreview()
         stopPlayback(updateState = false)
         val generation = playbackGeneration.get()
         _uiState.update { it.copy(isSpeaking = true, isPreview = false, isPaused = false, statusMessage = "正在恢复朗读计划…") }
         viewModelScope.launch {
-            val result = withContext(Dispatchers.Default) { runCatching {
+            val result = withContext(Dispatchers.IO) { runCatching {
+                readingWrites.awaitIdle()
                 val session = cached ?: restoreReadingSnapshot()
                 val currentVoices = _uiState.value.voices
                 session.copy(segments = app.noveltts.data.config.ReadingSnapshot.decode(
@@ -881,7 +998,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (generation != playbackGeneration.get()) return@launch
             val session = result.getOrNull()
             if (session == null) {
-                _uiState.update { it.copy(isSpeaking = false, isPaused = readingPreferences.contains("readingSnapshot"),
+                _uiState.update { it.copy(isSpeaking = false, isPaused = hasReadingSnapshot,
                     statusMessage = "无法恢复朗读：${result.exceptionOrNull()?.message ?: "没有保存的进度"}") }
                 return@launch
             }
@@ -910,18 +1027,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (index == readingIndex) planned.copy(voice = alternative,
                     segment = planned.segment.copy(voiceId = alternative.systemName, fallbackReason = "用户选择备用音色")) else planned })
             readingSession = updated
-            rulesRepository.withConfigurationLock {
+            val overrideIndex = readingIndex
+            readingWrites.update { rulesRepository.withConfigurationLock {
                 val root = JSONObject(readingPreferences.getString("readingSnapshot", "{}").orEmpty())
                 val overrides = root.optJSONObject("overrides") ?: JSONObject()
-                overrides.put(readingIndex.toString(), alternative.systemName)
+                overrides.put(overrideIndex.toString(), alternative.systemName)
                 root.put("overrides", overrides)
-                readingPreferences.edit().putString("readingSnapshot", root.toString()).apply()
-            }
+                check(readingPreferences.edit().putString("readingSnapshot", root.toString()).commit()) { "备用音色保存失败" }
+            } }
             playSegments(updated.segments.drop(readingIndex), status = "正在使用备用音色…", playbackState = updated.state, startIndex = readingIndex)
         }
     }
     private fun saveReadingSnapshot(state: MainUiState, segments: List<PlannedSegment>) {
         val snapshotId = UUID.randomUUID().toString()
+        hasReadingSnapshot = true
+        readingWrites.replace {
         val root = JSONObject().put("readingId", snapshotId).put("text", state.text)
             .put("roles", RulesImport.exportRoles(state.roleSet)).put("replacements", RulesImport.exportReplacements(state.replacementSet))
             .put("narrator", state.narratorVoiceId).put("dialogue", state.dialogueVoiceId)
@@ -935,17 +1055,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .put("cacheEnabled", state.cacheEnabled).put("cacheMaxMb", state.cacheMaxMb)
             .put("edgeEndpoint", state.edgeEndpoint).put("localEngine", state.localTtsEnginePackage)
             .put("segments", app.noveltts.data.config.ReadingSnapshot.encode(segments))
-        readingPreferences.edit().putString("readingSnapshot", root.toString()).apply()
-        preferences.edit().putString("readingId", snapshotId).putInt("readingIndex", 0).putInt("readingTotal", segments.size).apply()
+        rulesRepository.withConfigurationLock {
+            check(readingPreferences.edit().putString("readingSnapshot", root.toString()).commit()) { "朗读快照保存失败" }
+            check(preferences.edit().putString("readingId", snapshotId).putInt("readingIndex", 0)
+                .putInt("readingTotal", segments.size).putBoolean("readingError", false).commit()) { "朗读进度保存失败" }
+        }
+        _uiState.update { it.copy(readingSaveError = null) }
+        }
     }
-    private fun saveReadingIndex() { rulesRepository.withConfigurationLock {
-        preferences.edit().putInt("readingIndex", readingIndex).putBoolean("readingError", readingHadError).apply()
-    } }
+    private fun saveReadingIndex() {
+        val index = readingIndex
+        val error = readingHadError
+        readingWrites.progress(index, error) { rulesRepository.withConfigurationLock {
+            check(preferences.edit().putInt("readingIndex", index).putBoolean("readingError", error).commit()) { "朗读进度保存失败" }
+            _uiState.update { it.copy(readingSaveError = null) }
+        } }
+    }
     private fun clearReadingSnapshot() {
         readingSession = null
         readingHadError = false
-        readingPreferences.edit().remove("readingSnapshot").apply()
-        preferences.edit().remove("readingId").remove("readingIndex").remove("readingTotal").remove("readingError").apply()
+        hasReadingSnapshot = false
+        readingWrites.clear { rulesRepository.withConfigurationLock {
+            check(readingPreferences.edit().remove("readingSnapshot").commit()) { "朗读快照清理失败" }
+            check(preferences.edit().remove("readingId").remove("readingIndex").remove("readingTotal").remove("readingError").commit()) { "朗读进度清理失败" }
+            _uiState.update { it.copy(readingSaveError = null) }
+        } }
     }
     private fun restoreReadingSnapshot(): ReadingSession {
         val root = JSONObject(readingPreferences.getString("readingSnapshot", null) ?: error("没有保存的朗读快照"))
@@ -984,14 +1118,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshAll() {
         if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
-            viewModelScope.launch(Dispatchers.IO) {
+            if (!initialLoad.isCompleted && startupJob?.isActive == true) return
+            if (!initialLoad.isCompleted) _uiState.update { it.copy(startupLoading = true, startupError = null) }
+            startupJob = viewModelScope.launch(Dispatchers.IO) {
                 try { refreshAll() }
-                catch (error: Exception) { _uiState.update { it.copy(statusMessage = "配置读取失败：${error.message}") } }
-                finally { initialLoad.complete(Unit) }
+                catch (error: kotlinx.coroutines.CancellationException) { throw error }
+                catch (error: Exception) { _uiState.update { it.copy(startupLoading = false,
+                    startupError = if (!initialLoad.isCompleted) "配置读取失败：${error.message}" else null,
+                    statusMessage = "配置读取失败：${error.message}") } }
             }
             return
         }
         rulesRepository.withConfigurationLock {
+        if (!baseLoaded) {
+            val base = loadBaseState()
+            readingHadError = base.playbackError
+            hasReadingSnapshot = base.isPaused
+            readingIndex = base.currentSegmentIndex.coerceAtLeast(0)
+            _uiState.update { current -> base.copy(startupLoading = true, section = current.section,
+                text = if (textEdited.get()) current.text else base.text,
+                engineHealth = current.engineHealth, forwardRunning = current.forwardRunning,
+                forwardApplying = current.forwardApplying, forwardError = current.forwardError,
+                forwardActiveRequests = current.forwardActiveRequests, forwardQueuedRequests = current.forwardQueuedRequests) }
+            // Cache directories and engine adapters also belong to background initialization.
+            synthesizer
+            baseLoaded = true
+        }
         val packs = packStore.installed()
         val voices = registry.voices(settings.hasLicense(), settings.localTtsEnginePackage)
         val narrator = voices.firstOrNull {
@@ -1011,7 +1163,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 recoveryWarning = app.noveltts.data.backup.ConfigurationRecovery.lastError,
                 packs = packs,
-                packProblems = packStore.problems(),
+                packProblems = packStore.problems() + listOfNotNull(registry.serviceProblem),
                 voiceOverrides = runCatching { voiceOverrides.load() }.getOrDefault(emptyMap()),
                 voiceOverridesError = runCatching { voiceOverrides.load() }.exceptionOrNull()?.message,
                 keepAwake = settings.keepAwake,
@@ -1023,6 +1175,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 booksLoadError = books.exceptionOrNull()?.message,
                 activeProfileId = preferences.getString("activeProfileId", "").orEmpty(),
                 voices = voices,
+                voiceCatalogLoaded = true,
+                voiceSourceKeys = registry.sourceKeys,
                 roles = roles.getOrNull()?.items ?: it.roles,
                 roleGroups = roles.getOrNull()?.groups ?: it.roleGroups,
                 rolesLoadError = roles.exceptionOrNull()?.message,
@@ -1056,10 +1210,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 catalogUrl = preferences.getString(KEY_CATALOG_URL, "").orEmpty(),
             )
         }
-        refreshPreview()
         refreshForwardServer()
         }
+        _uiState.update { it.copy(startupLoading = false, startupError = null) }
         initialLoad.complete(Unit)
+        refreshPreview()
     }
 
     /** 保存角色规则；[newGroup] 非空时与规则一起落盘，避免"先建组再保存"两次写入。 */
@@ -1211,7 +1366,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             finishPackOperation(
                 result = result,
                 success = { pack ->
-                    "已导入「${pack.name}」，共 ${pack.voices.size} 个音色"
+                    installedPackSummary(pack)
                 },
                 failure = { error -> "导入失败：${error.message ?: error.javaClass.simpleName}" },
             )
@@ -1271,7 +1426,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             finishPackOperation(
                 result = result,
-                success = { pack -> "已安装「${pack.name}」，共 ${pack.voices.size} 个音色" },
+                success = ::installedPackSummary,
                 failure = { error -> "下载失败：${error.message ?: error.javaClass.simpleName}" },
             )
         }
@@ -1308,21 +1463,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             finishPackOperation(
                 result = result,
-                success = { pack -> "已安装「${pack.name}」，共 ${pack.voices.size} 个音色" },
+                success = ::installedPackSummary,
                 failure = { error -> "安装失败：${error.message ?: error.javaClass.simpleName}" },
             )
         }
     }
 
     private fun approvePackUpdate(candidate: VoicePack, previous: VoicePack): Boolean {
-        val current = _uiState.value
-        val ids = current.voices.filter { it.packId == previous.id }.map { it.systemName }.toSet()
+        val preview = rulesRepository.withConfigurationLock {
+            PackUpdatePreview.from(
+                candidate, previous,
+                roles = loadRules { rulesRepository.loadRoles() }.getOrNull()?.items,
+                books = runCatching { bookRepository.load() }.getOrNull(),
+                profiles = runCatching { ReadingProfiles.decode(preferences.getString(ReadingProfiles.KEY, null)) }.getOrNull(),
+                defaults = listOf(settings.narratorVoice, settings.dialogueVoice, settings.systemVoice),
+            )
+        }
         val decision = PackDecision()
         check(packDecision.compareAndSet(null, decision)) { "已有等待确认的语音包更新" }
-        _uiState.update { it.copy(pendingPackUpdate = PackUpdatePreview(candidate.name, previous.version, candidate.version,
-            current.roles.count { role -> role.voiceIds.any { it in ids } },
-            listOf(current.narratorVoiceId, current.dialogueVoiceId, current.systemVoiceId).count { it in ids })) }
-        return try { decision.ready.await(5, java.util.concurrent.TimeUnit.MINUTES) && decision.accepted }
+        _uiState.update { it.copy(pendingPackUpdate = preview) }
+        return try {
+            check(decision.ready.await(5, java.util.concurrent.TimeUnit.MINUTES)) { "更新确认已超时，请重新导入" }
+            decision.accepted
+        }
         finally { packDecision.compareAndSet(decision, null); _uiState.update { it.copy(pendingPackUpdate = null) } }
     }
     fun confirmPackUpdate(accepted: Boolean) {
@@ -1351,9 +1514,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         stopPlayback(updateState = false)
         bgmPlayer?.release()
         bgmPlayer = null
-        synthesizer.shutdown()
+        if (synthesizerDelegate.isInitialized()) synthesizer.shutdown()
+        readingWrites.close()
         if (audioPolicyDelegate.isInitialized()) audioPolicy.release()
         super.onCleared()
+    }
+
+    private fun installedPackSummary(pack: VoicePack): String {
+        val connected = pack.engines.filter { it.supported }.map { it.code }.toSet()
+        val count = if (pack.format == app.noveltts.data.voicepack.VoicePackFormat.LEGACY_JSON) 0 else pack.voices.count { it.engineCode in connected }
+        return "已导入「${pack.name}」，声明 ${pack.voices.size} 个，后端已接入 $count 个"
     }
 
     private fun finishPackOperation(
@@ -1365,12 +1535,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             VoicePackEvents.notifyChanged(getApplication())
             refreshAll()
         }
-        result.onFailure { Log.w(TAG, "pack operation failed", it) }
+        val status = result.fold(success) { error ->
+            if (error is PackUpdateCancelled) error.message.orEmpty()
+            else {
+                Log.w(TAG, "pack operation failed", error)
+                failure(error)
+            }
+        }
         _uiState.update {
             it.copy(
                 packBusyId = null,
                 packProgress = -1,
-                packStatus = result.fold(success, failure),
+                packStatus = status,
             )
         }
     }
@@ -1380,6 +1556,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun refreshPreview() {
+        if (!initialLoad.isCompleted) return
         if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
             viewModelScope.launch { refreshPreview() }
             return
@@ -1842,13 +2019,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun backupJson(includeSensitive: Boolean): String = rulesRepository.withConfigurationLock { BackupManager.exportJson(
         roleSet = rulesRepository.loadRoles(),
         replacementSet = rulesRepository.loadReplacements(),
-        settings = settingsSnapshot(),
+        settings = BackupSettings.snapshot(settings),
         appVersion = getApplication<Application>().let { app ->
             app.packageManager.getPackageInfo(app.packageName, 0).versionName.orEmpty()
         },
         voiceOverrides = voiceOverrides.load(),
         profiles = ReadingProfiles.decode(preferences.getString(ReadingProfiles.KEY, null)),
         bookLibrary = bookRepository.load(),
+        onlineServices = app.noveltts.data.online.OnlineServiceStore(getApplication<Application>()).load(),
         voiceHints = _uiState.value.voices.associate { it.systemName to it.displayName },
         credentials = if (includeSensitive) {
             BackupCredentials(settings.license(), settings.forwardToken)
@@ -1869,9 +2047,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     append(" 条、替换 ")
                     append(state.replacements.size)
                     append(" 条、设置 ")
-                    append(settingsSnapshot().size)
+                    append(BackupSettings.snapshot(settings).size)
                     append(" 项")
                     append("、书籍 "); append(state.bookLibrary.books.size); append(" 本")
+                    append("、在线服务预设（不含 API Key）")
                     append(if (includeSensitive) "（包含许可证与访问令牌）" else "（不含许可证与访问令牌）")
                 }
             }
@@ -1891,6 +2070,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     currentReplacements = state.replacements,
                     bookRevision = runCatching { bookRepository.load().revision }.getOrNull(),
                     bookFingerprint = bookRepository.recoveryFingerprint(),
+                    serviceFingerprint = app.noveltts.data.online.OnlineServiceStore(getApplication<Application>()).fingerprint(),
                 ) }
             }
         }
@@ -1953,6 +2133,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             rulesRepository.restoreAll(roles, replacements)
             if (applySettings) {
+                mapped.backup.onlineServices?.let { incoming ->
+                    app.noveltts.data.online.OnlineServiceStore(getApplication<Application>()).restore(
+                        incoming, strategy, mapped.serviceFingerprint, repairCorrupt)
+                }
                 applyBackupSettings(mapped.backup.settings)
                 mapped.backup.voiceOverrides?.let { incoming ->
                     val current = if (repairCorrupt) runCatching { voiceOverrides.load() }.getOrDefault(emptyMap()) else voiceOverrides.load()
@@ -1986,7 +2170,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val restoreApp = getApplication<Application>()
         val shared = File(restoreApp.applicationInfo.dataDir, "shared_prefs")
         app.noveltts.data.backup.ConfigurationRecovery.transaction(restoreApp).run(
-            rulesRepository.transactionFiles() + bookRepository.files() + voiceOverrides.files() + listOf(File(shared, "multitts.xml"), File(shared, "multitts.xml.bak"),
+            rulesRepository.transactionFiles() + bookRepository.files() + voiceOverrides.files() +
+                app.noveltts.data.online.OnlineServiceStore(restoreApp).files() + listOf(File(shared, "multitts.xml"), File(shared, "multitts.xml.bak"),
                 File(shared, "multitts.secrets.xml"), File(shared, "multitts.secrets.xml.bak")),
             rollbackMemory = { settings.commitValues(settingsBefore, replace = true); settings.restoreCredentialSnapshot(credentialsBefore) },
             apply = apply)
@@ -2112,55 +2297,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { render(it, value) }
     }
 
-    /** 导出/还原设置时的白名单快照；bgmUri 是设备本地授权，不迁移。 */
-    private fun settingsSnapshot(): Map<String, Any?> = mapOf(
-        "punctuationFilter" to settings.punctuationFilter,
-        "keepAwake" to settings.keepAwake,
-        "narratorVoice" to settings.narratorVoice,
-        "dialogueVoice" to settings.dialogueVoice,
-        "systemVoice" to settings.systemVoice,
-        "edgeEndpoint" to settings.edgeEndpoint,
-        "compatibilityProxy" to settings.compatibilityProxy,
-        "themeMode" to settings.themeMode,
-        "unattributedDialogue" to settings.unattributedDialogue,
-        "maxRetryCount" to settings.maxRetryCount,
-        "requestTimeoutSec" to settings.requestTimeoutSec,
-        "maxSegmentChars" to settings.maxSegmentChars,
-        "silenceBetweenSegmentsMs" to settings.silenceBetweenSegmentsMs,
-        "cacheEnabled" to settings.cacheEnabled,
-        "cacheMaxMb" to settings.cacheMaxMb,
-        "bgmEnabled" to settings.bgmEnabled,
-        "bgmVolume" to settings.bgmVolume,
-        "bgmLoop" to settings.bgmLoop,
-        "bgmDuck" to settings.bgmDuck,
-        "forwardEnabled" to settings.forwardEnabled,
-        "forwardPort" to settings.forwardPort,
-        "forwardBind" to settings.forwardBind,
-    ) + SettingsStore.builtInMultiplierValues(settings.builtInRoles())
-
     private fun applyBackupSettings(values: Map<String, Any>) {
-        val ranges = mapOf("maxRetryCount" to SettingsStore.RETRY_COUNT_RANGE, "requestTimeoutSec" to SettingsStore.REQUEST_TIMEOUT_RANGE,
-            "maxSegmentChars" to SettingsStore.SEGMENT_CHARS_RANGE, "silenceBetweenSegmentsMs" to SettingsStore.SILENCE_RANGE,
-            "cacheMaxMb" to SettingsStore.CACHE_MAX_MB_RANGE, "bgmVolume" to SettingsStore.BGM_VOLUME_RANGE,
-            "forwardPort" to SettingsStore.FORWARD_PORT_RANGE)
-        val normalized = values.mapValues { (key, value) ->
-            val range = ranges[key]
-            val multiplierRange = SettingsStore.BUILT_IN_MULTIPLIER_RANGES[key]
-            when {
-                multiplierRange != null && value is Number -> RolePlaybackSettings.multiplier(value.toFloat(), multiplierRange)
-                range != null && value is Number -> value.toInt().coerceIn(range)
-                key == "forwardBind" -> if (value == SettingsStore.FORWARD_BIND_ALL) value else SettingsStore.FORWARD_BIND_LOOPBACK
-                key == "edgeEndpoint" && (value as? String).isNullOrBlank() -> SettingsStore.DEFAULT_EDGE_ENDPOINT
-                key == "themeMode" && value !is String ->
-                    SettingsStore.DEFAULT_THEME_MODE
-                key == "themeMode" ->
-                    (value as String).uppercase().takeIf { it in SettingsStore.THEME_MODES }
-                        ?: SettingsStore.DEFAULT_THEME_MODE
-                key == "unattributedDialogue" -> UnattributedPolicy.fromStorage(value as? String).name
-                else -> value
-            }
-        }
-        settings.commitValues(normalized)
+        settings.commitValues(BackupSettings.normalize(values))
         _uiState.update { it.copy(themeMode = ThemeMode.fromStorage(settings.themeMode)) }
     }
     private fun readBackupText(uri: Uri): String {
@@ -2241,6 +2379,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         speed = preferences.getInt(KEY_SPEED, 50),
         volume = preferences.getInt(KEY_VOLUME, 50),
         pitch = preferences.getInt(KEY_PITCH, 25),
+        packSpeedMultiplier = settings.packSpeedMultiplier,
+        onlineServiceSpeedMultiplier = settings.onlineServiceSpeedMultiplier,
         keepAwake = settings.keepAwake,
         builtInRoles = settings.builtInRoles(),
         globalControlsExpanded = preferences.getBoolean(KEY_GLOBAL_CONTROLS_EXPANDED, true),

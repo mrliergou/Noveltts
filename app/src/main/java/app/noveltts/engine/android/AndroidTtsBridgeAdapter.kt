@@ -48,7 +48,7 @@ class AndroidTtsBridgeAdapter(
 
     private val spoolDir = File(appContext.cacheDir, "android-tts").apply { mkdirs() }
     private val executor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "multitts-android-tts").apply { isDaemon = true }
+        Thread(runnable, "noveltts-android-tts").apply { isDaemon = true }
     }
     private val closed = AtomicBoolean(false)
     private val pending = ConcurrentHashMap<String, PendingUtterance>()

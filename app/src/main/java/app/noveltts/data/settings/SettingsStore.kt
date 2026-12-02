@@ -308,6 +308,30 @@ class SettingsStore(context: Context) {
      * 语音包里的引擎代码写成 "android-<包名>" 时，合成会委托给该本地引擎。
      * 本应用自身的包名会被拒绝，避免合成递归回自己。
      */
+    /** 语音包整体语速倍率（0.5–2.0），与在线服务独立调节，三入口生效。 */
+    var packSpeedMultiplier: Float
+        get() = synchronized(CONFIGURATION_LOCK) {
+            runCatching { preferences.getFloat(KEY_PACK_SPEED_MULTIPLIER, 1f) }.getOrDefault(1f)
+                .takeIf { it.isFinite() }?.coerceIn(SOURCE_SPEED_RANGE) ?: 1f
+        }
+        set(value) = synchronized(CONFIGURATION_LOCK) {
+            val safe = if (value.isFinite()) value.coerceIn(SOURCE_SPEED_RANGE) else 1f
+            preferences.edit().putFloat(KEY_PACK_SPEED_MULTIPLIER, safe).apply()
+            app.noveltts.data.voicepack.VoicePackEvents.invalidate()
+        }
+
+    /** 在线服务整体语速倍率（0.5–2.0），与语音包独立调节，三入口生效。 */
+    var onlineServiceSpeedMultiplier: Float
+        get() = synchronized(CONFIGURATION_LOCK) {
+            runCatching { preferences.getFloat(KEY_ONLINE_SERVICE_SPEED_MULTIPLIER, 1f) }.getOrDefault(1f)
+                .takeIf { it.isFinite() }?.coerceIn(SOURCE_SPEED_RANGE) ?: 1f
+        }
+        set(value) = synchronized(CONFIGURATION_LOCK) {
+            val safe = if (value.isFinite()) value.coerceIn(SOURCE_SPEED_RANGE) else 1f
+            preferences.edit().putFloat(KEY_ONLINE_SERVICE_SPEED_MULTIPLIER, safe).apply()
+            app.noveltts.data.voicepack.VoicePackEvents.invalidate()
+        }
+
     var localTtsEnginePackage: String
         get() = synchronized(CONFIGURATION_LOCK) {
             preferences.getString(KEY_LOCAL_TTS_ENGINE_PACKAGE, "").orEmpty().trim()
@@ -473,7 +497,11 @@ class SettingsStore(context: Context) {
                 builtInRoleValues(role, roles[role]).filterKeys { it != keys.voice }.toList()
             }.toMap()
 
+        val SOURCE_SPEED_RANGE = 0.5f..2f
+
         private const val KEY_PUNCTUATION_FILTER = "punctuationFilter"
+        private const val KEY_PACK_SPEED_MULTIPLIER = "packSpeedMultiplier"
+        private const val KEY_ONLINE_SERVICE_SPEED_MULTIPLIER = "onlineServiceSpeedMultiplier"
     private const val KEY_THEME_MODE = "themeMode"
         private const val KEY_UNATTRIBUTED_DIALOGUE = "unattributedDialogue"
         private const val KEY_NARRATOR = "narratorVoice"

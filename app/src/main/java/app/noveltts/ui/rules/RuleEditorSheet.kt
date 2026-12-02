@@ -22,7 +22,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
+import app.noveltts.ui.common.AppModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -40,6 +40,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import app.noveltts.data.config.RuleDrafts
@@ -132,7 +134,7 @@ internal fun RuleEditorSheet(
             if (value == SheetValue.Hidden && saving) false
             else if (value == SheetValue.Hidden && dirty) { confirmClose = true; false } else true
         })
-    ModalBottomSheet(onDismissRequest = requestDismiss, sheetState = sheetState) {
+    AppModalBottomSheet(onDismissRequest = requestDismiss, sheetState = sheetState) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -189,7 +191,11 @@ private fun RoleEditor(
 ) {
     val existing = target.rule
     var name by rememberSaveable { mutableStateOf(target.fields["name"] ?: existing?.name.orEmpty()) }
-    var pattern by rememberSaveable { mutableStateOf(target.fields["pattern"] ?: existing?.pattern.orEmpty()) }
+    var patternField by rememberSaveable(stateSaver = TextFieldValue.Saver) {
+        val text = target.fields["pattern"] ?: existing?.pattern.orEmpty()
+        mutableStateOf(TextFieldValue(text, TextRange(text.length)))
+    }
+    val pattern = patternField.text
     var matchMode by rememberSaveable { mutableStateOf(existing?.matchMode ?: RoleMatchMode.REGEX_CONTAINS) }
     var groupId by rememberSaveable { mutableStateOf(existing?.groupId ?: target.groupId) }
     var newGroupName by rememberSaveable { mutableStateOf(target.draftGroupName) }
@@ -201,7 +207,7 @@ private fun RoleEditor(
     var onlyDialogue by rememberSaveable { mutableStateOf(existing?.onlyDialogue ?: true) }
     var enabled by rememberSaveable { mutableStateOf(existing?.enabled ?: true) }
     var advanced by rememberSaveable { mutableStateOf(false) }
-    var picking by remember { mutableStateOf(false) }
+    var picking by rememberSaveable { mutableStateOf(false) }
     var testInput by rememberSaveable { mutableStateOf("") }
     var testOutput by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
@@ -276,16 +282,10 @@ private fun RoleEditor(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
-            OutlinedTextField(
-                value = pattern,
-                onValueChange = { pattern = it },
-                label = { Text(if (matchMode == RoleMatchMode.LITERAL_EXACT) "匹配文本" else "匹配表达式（正则）") },
-                supportingText = {
-                    Text(regexError ?: "例如 林黛玉|黛玉；匹配范围由下方模式决定", color = if (regexError != null) Accent else Muted)
-                },
-                isError = regexError != null,
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
+            RolePatternField(
+                value = patternField, onValueChange = { patternField = it },
+                regex = matchMode != RoleMatchMode.LITERAL_EXACT, error = regexError,
+                hint = if (matchMode == RoleMatchMode.LITERAL_EXACT) "输入一个完整称呼" else "例如 家老|学堂家老",
             )
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 val auto = matchScope == RoleMatchScope.AUTO
@@ -384,7 +384,7 @@ private fun RoleEditor(
                 RoleMatchScope.NEXT_NARRATION.name to "后一句旁白")) { matchScope = RoleMatchScope.valueOf(it) }
             if (matchScope == RoleMatchScope.AUTO) Text(
                 text = if (matchMode == RoleMatchMode.LITERAL_EXACT) "只判断对话；将匹配文本作为一个完整称呼"
-                    else "只判断对话；匹配内容填角色的称呼，多个称呼用 | 分隔",
+                    else "只判断对话。多个普通称呼可用半角 | 或全角 ｜ 分隔",
                 style = MaterialTheme.typography.labelSmall,
                 color = Muted,
             )

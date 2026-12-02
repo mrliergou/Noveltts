@@ -39,12 +39,14 @@ fun BookRolesPage(state: MainUiState, viewModel: MainViewModel) {
     val scope = rememberCoroutineScope()
     val book = state.bookLibrary.activeBook
     var query by rememberSaveable(book?.id) { mutableStateOf("") }
+    var confirmReassign by remember { mutableStateOf(false) }
     val editable = state.booksLoadError == null && !state.bookBusy
     val characters = remember(book?.characters, query) {
         book?.characters.orEmpty().filter { person -> person.names.any { it.contains(query.trim(), ignoreCase = true) } }
     }
     fun open(kind: String, source: BookRoleProfile, character: BookCharacter? = null) {
-        baseline = BookLibraryJson.encode(BookLibrary(listOf(source.copy(characters = listOfNotNull(character)))))
+        baseline = BookLibraryJson.encode(BookLibrary(listOf(source.copy(characters = listOfNotNull(character),
+            candidates = emptyList(), ignoredNames = emptyList()))))
         editor = kind
     }
     fun checkRecovery() {
@@ -104,15 +106,80 @@ fun BookRolesPage(state: MainUiState, viewModel: MainViewModel) {
             }
         }
         if (book != null && state.booksLoadError == null) {
+            item(key = "rule-boundary") {
+                val narratorName = state.voices.firstOrNull { it.systemName == state.builtInRoles.narrator.voiceId }?.displayName ?: "未选（兜底）"
+                val dialogueName = state.voices.firstOrNull { it.systemName == state.builtInRoles.dialogue.voiceId }?.displayName ?: "跟随旁白"
+                SectionCard {
+                    Text("当前生效规则（互不覆盖）", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        "旁白：$narratorName · 默认对话：$dialogueName · 仅使用本书人物（抽屉全局角色已自动隔离，三入口一致生效）。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Muted,
+                    )
+                }
+            }
+            item(key = "discovery") {
+                SectionCard {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("发现候选人物", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                if (book.autoAdoptCharacters) "本书朗读完成后自动识别明确说话人，直接加入人物列表并从声音池分配声音。"
+                                else "本书朗读完成后收集明确说话的姓名到「待确认」；确认后加入人物并分配声音。",
+                                style = MaterialTheme.typography.bodySmall, color = Muted,
+                            )
+                        }
+                        Switch(book.discoverCharacters, { viewModel.setBookDiscovery(book, it) }, enabled = editable)
+                    }
+                    if (book.discoverCharacters) {
+                        HorizontalDivider()
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("自动加入人物并配音", style = MaterialTheme.typography.bodyMedium)
+                                Text("开启后免手工确认，新人物直接进入下方人物表并领取声音池音色；误识别删除后自动忽略。",
+                                    style = MaterialTheme.typography.bodySmall, color = Muted)
+                            }
+                            Switch(book.autoAdoptCharacters, { viewModel.setBookAutoAdopt(book, it) }, enabled = editable)
+                        }
+                    }
+                    Text("纯本地处理。外部阅读器换书时，请先切换当前书籍。", style = MaterialTheme.typography.bodySmall, color = Muted)
+                    if (book.ignoredNames.isNotEmpty()) TextButton({ viewModel.resetIgnoredBookNames(book) }, enabled = editable) {
+                        Text("重新发现已忽略称呼（${book.ignoredNames.size}）")
+                    }
+                }
+            }
+            if (book.candidates.isNotEmpty()) {
+                item(key = "candidate-heading") { Text("待确认 · ${book.candidates.size}", style = MaterialTheme.typography.titleMedium) }
+                items(book.candidates, key = { "candidate:${it.name}" }) { candidate ->
+                    SectionCard {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(candidate.name, style = MaterialTheme.typography.titleMedium)
+                                Text("${candidate.evidence.size} 条不同引语线索 · 尚未配音", style = MaterialTheme.typography.bodySmall, color = Muted)
+                            }
+                            TextButton({ viewModel.ignoreBookCandidate(book, candidate.name) }, enabled = editable) { Text("忽略") }
+                            OutlinedButton({ open("character", book, BookCharacter(name = candidate.name)) }, enabled = editable) { Text("确认 / 编辑") }
+                        }
+                    }
+                }
+            }
             item(key = "pool") {
                 SectionCard {
                     val available = book.voicePool.count { id -> state.usableVoices.any { it.systemName == id } }
+                    val poolBoundCount = book.characters.count { it.voiceMode == BookVoiceMode.POOL }
                     Text("声音池 · ${book.voicePool.size} 个声音", style = MaterialTheme.typography.titleMedium)
                     Text(if (available == 0) "尚无可分配声音，未绑定人物先用默认对话音色。"
                         else "$available 个可用 · 新人物自动固定分配，已绑定人物保持原声。",
                         style = MaterialTheme.typography.bodySmall, color = Muted)
-                    OutlinedButton({ open("pool", book) }, enabled = editable) {
-                        Text(if (book.voicePool.isEmpty()) "选择声音" else "管理声音池")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton({ open("pool", book) }, enabled = editable) {
+                            Text(if (book.voicePool.isEmpty()) "选择声音" else "管理声音池")
+                        }
+                        if (available > 0 && poolBoundCount > 0) {
+                            TextButton({ confirmReassign = true }, enabled = editable) {
+                                Text("按池重配人物")
+                            }
+                        }
                     }
                 }
             }
@@ -164,6 +231,20 @@ fun BookRolesPage(state: MainUiState, viewModel: MainViewModel) {
         } else if (state.booksLoadError == null) item(key = "global-help") {
             Text("新建或选择一本书，即可为这本书单独保存人物与声音。未选书时继续使用全局角色。", color = Muted)
         }
+    }
+    if (confirmReassign && book != null) {
+        AlertDialog(
+            onDismissRequest = { confirmReassign = false },
+            title = { Text("按当前声音池重配人物？") },
+            text = { Text("将为本书所有「声音池分配」人物重新分配当前声音池中的可用音色；手动指定的固定人物不受影响。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmReassign = false
+                    viewModel.reassignBookPoolCharacters(book)
+                }) { Text("重新分配") }
+            },
+            dismissButton = { TextButton(onClick = { confirmReassign = false }) { Text("取消") } },
+        )
     }
     if (showBooks) BookPickerDialog(state.bookLibrary, editable, onSelect = {
         showBooks = false

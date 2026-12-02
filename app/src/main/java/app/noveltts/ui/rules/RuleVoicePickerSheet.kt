@@ -16,7 +16,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
+import app.noveltts.ui.common.AppModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -35,6 +35,12 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import app.noveltts.data.voicepack.VoiceDescriptor
+import app.noveltts.data.voicepack.addVisibleVoices
+import app.noveltts.data.voicepack.removeVisibleVoices
+import app.noveltts.ui.common.VoiceFilterControls
+import app.noveltts.ui.common.rememberVoiceFilters
+import app.noveltts.ui.common.ManageSoundsButton
+import app.noveltts.ui.common.VoiceCostSummary
 import app.noveltts.ui.common.AppIcon
 import app.noveltts.ui.common.AppIconGlyph
 import app.noveltts.ui.common.Badge
@@ -63,7 +69,10 @@ internal fun RuleVoicePickerSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
     var query by rememberSaveable { mutableStateOf("") }
-    var draft by remember { mutableStateOf(selectedIds) }
+    var savedDraft by rememberSaveable { mutableStateOf(selectedIds.joinToString("\n")) }
+    val draft = remember(savedDraft) { savedDraft.lines().filter { it.isNotBlank() } }
+    val filters = rememberVoiceFilters()
+    var showSelected by rememberSaveable { mutableStateOf(false) }
     val hideThenDismiss: () -> Unit = {
         scope.launch { sheetState.hide() }.invokeOnCompletion { onDismiss() }
     }
@@ -75,9 +84,9 @@ internal fun RuleVoicePickerSheet(
                 .thenBy { it.displayName },
         )
     }
-    val visible = remember(ordered, query) { ordered.filter { it.matchesRuleQuery(query) } }
+    val visible = remember(ordered, query, filters.value) { ordered.filter { filters.value.matches(it, query) } }
 
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
+    AppModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         LazyColumn(
             modifier = Modifier.fillMaxWidth(),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 16.dp),
@@ -102,9 +111,27 @@ internal fun RuleVoicePickerSheet(
             item(key = "search") {
                 SearchField(value = query, onValueChange = { query = it }, placeholder = "搜索音色、语音包或引擎")
             }
+            item(key = "filters") {
+                VoiceFilterControls(voices, filters)
+                ManageSoundsButton(filters.value.source) { onStopPreview?.invoke() }
+            }
+            item(key = "selection-actions") {
+                Row {
+                    TextButton({ savedDraft = addVisibleVoices(draft, visible).ids.joinToString("\n") }, enabled = visible.any { it.usable && it.systemName !in draft }) { Text("加入当前结果") }
+                    TextButton({ savedDraft = removeVisibleVoices(draft, visible).joinToString("\n") }, enabled = visible.any { it.systemName in draft }) { Text("移除当前结果") }
+                }
+                TextButton({ showSelected = !showSelected }) { Text(if (showSelected) "收起已选" else "查看全部已选（${draft.size}）") }
+            }
+            if (showSelected) items(draft, key = { "selected:$it" }) { id ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    val voice = voices.firstOrNull { it.systemName == id }
+                    Text("${draft.indexOf(id) + 1}. ${voice?.displayName ?: "原音色暂不可用"}", modifier = Modifier.weight(1f))
+                    TextButton({ savedDraft = (draft - id).joinToString("\n") }) { Text("移除") }
+                }
+            }
             item(key = "count") {
                 Text(
-                    text = "已选 " + draft.size + " / " + voices.size + " 个音色，勾选顺序即轮转顺序",
+                    text = "匹配 ${visible.size} 个 · 已选 ${draft.size} 个，勾选顺序即轮转顺序",
                     style = MaterialTheme.typography.labelSmall,
                     color = Muted,
                 )
@@ -112,7 +139,7 @@ internal fun RuleVoicePickerSheet(
             if (visible.isEmpty()) {
                 item(key = "empty") {
                     Text(
-                        text = if (voices.isEmpty()) "还没有可用音色，请先在「语音包」导入。" else "没有匹配的音色。",
+                        text = if (voices.isEmpty()) "还没有可用音色，点击「管理声音」导入包或添加在线服务。" else "没有匹配的音色。",
                         style = MaterialTheme.typography.bodySmall,
                         color = Muted,
                     )
@@ -131,7 +158,7 @@ internal fun RuleVoicePickerSheet(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clickable(enabled = selectable) {
-                            draft = if (order >= 0) draft - voice.systemName else draft + voice.systemName
+                            savedDraft = (if (order >= 0) draft - voice.systemName else draft + voice.systemName).joinToString("\n")
                         },
                 ) {
                     Row(
@@ -162,6 +189,7 @@ internal fun RuleVoicePickerSheet(
                                 Spacer(Modifier.height(2.dp))
                                 Text(text = reason, style = MaterialTheme.typography.labelSmall, color = Accent)
                             }
+                            VoiceCostSummary(app.noveltts.data.voicepack.VoiceCosts.describe(voice))
                         }
                         if (onPreview != null && voice.usable) {
                             TextButton(onClick = { onPreview(voice) }) {
@@ -196,11 +224,4 @@ internal fun RuleVoicePickerSheet(
             }
         }
     }
-}
-
-private fun VoiceDescriptor.matchesRuleQuery(query: String): Boolean {
-    val needle = query.trim()
-    if (needle.isEmpty()) return true
-    return listOf(displayName, packName, engineCode, voiceCode, systemName)
-        .any { it.contains(needle, ignoreCase = true) }
 }

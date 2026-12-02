@@ -15,6 +15,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -37,8 +38,9 @@ fun VoiceField(
     previewStatus: String = "",
     previewError: String? = null,
     enabled: Boolean = true,
+    sharedFilters: Boolean = true,
 ) {
-    var showPicker by remember { mutableStateOf(false) }
+    var showPicker by rememberSaveable { mutableStateOf(false) }
     val selected = voices.firstOrNull { it.systemName == voiceId }
 
     Surface(
@@ -73,7 +75,7 @@ fun VoiceField(
             }
             TextButton(
                 onClick = { showPicker = true },
-                enabled = enabled && voices.any { it.usable },
+                enabled = enabled,
             ) {
                 Text("选择")
                 Spacer(Modifier.width(2.dp))
@@ -94,6 +96,7 @@ fun VoiceField(
             previewVoiceId = previewVoiceId,
             previewStatus = previewStatus,
             previewError = previewError,
+            sharedFilters = sharedFilters,
         )
     }
 }

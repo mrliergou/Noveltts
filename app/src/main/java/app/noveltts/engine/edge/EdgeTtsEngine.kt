@@ -41,7 +41,7 @@ class EdgeTtsEngine(
 ) {
     private val cacheDir = File(context.applicationContext.cacheDir, "edge-tts").apply { mkdirs() }
     private val executor: ExecutorService = Executors.newCachedThreadPool { runnable ->
-        Thread(runnable, "multitts-edge").apply { isDaemon = true }
+        Thread(runnable, "noveltts-edge").apply { isDaemon = true }
     }
     private val client = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
@@ -312,7 +312,7 @@ class EdgeTtsEngine(
         val pitch = signed(pitchHz) + "Hz"
         return "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' " +
             "xml:lang='${escapeXml(descriptor.localeTag)}'>" +
-            "<voice name='${escapeXml(descriptor.voiceCode)}'>" +
+            "<voice name='${escapeXml(descriptor.providerVoiceId)}'>" +
             "<prosody pitch='$pitch' rate='$rate' volume='+0%'>" +
             escapeXml(request.text) +
             "</prosody></voice></speak>"

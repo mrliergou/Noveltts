@@ -51,7 +51,7 @@ class SystemProxyEngine(
     private val cacheDir = File(appContext.cacheDir, "proxy-tts")
 
     private val control = Handler(Looper.getMainLooper())
-    private val workerThread = HandlerThread("multitts-proxy", android.os.Process.THREAD_PRIORITY_AUDIO)
+    private val workerThread = HandlerThread("noveltts-proxy", android.os.Process.THREAD_PRIORITY_AUDIO)
     private val worker: Handler
 
     @Volatile
@@ -139,7 +139,7 @@ class SystemProxyEngine(
             request = request,
             listener = listener,
             file = File(cacheDir, "utt-$index.wav"),
-            utteranceId = "multitts-$index",
+            utteranceId = "noveltts-$index",
         )
         val handle = object : SynthesisHandle {
             override fun cancel() {

@@ -14,6 +14,8 @@ import java.security.MessageDigest
 import java.util.UUID
 import java.util.zip.ZipInputStream
 
+internal class PackUpdateCancelled : IOException("已取消更新，旧语音包保持不变")
+
 /** 计算文件 SHA-256（小写十六进制）。 */
 internal fun File.sha256(): String = inputStream().use { stream ->
     val digest = MessageDigest.getInstance("SHA-256")
@@ -62,12 +64,30 @@ class VoicePackStore(context: Context) {
 
     fun find(id: String): VoicePack? = installed().firstOrNull { it.id == id }
 
+    internal fun matchesRevision(id: String, expected: String): Boolean {
+        if (!VoicePack.isValidId(id)) return false
+        return synchronized(INSTALL_LOCK) {
+            val dir = directoryOf(id)
+            if (!dir.isDirectory) return@synchronized false
+            val revision = readMetadata(dir)?.optString("contentRevision").orEmpty()
+            (revision.ifBlank { readPack(dir).contentRevision }) == expected
+        }
+    }
+
     fun directoryOf(id: String): File = File(root, id)
 
     fun delete(id: String): Boolean {
         if (!VoicePack.isValidId(id)) return false
         return synchronized(INSTALL_LOCK) {
-            File(root, id).deleteRecursively().also { if (it) VoicePackEvents.invalidate() }
+            val directory = File(root, id)
+            val connection = runCatching { readPack(directory).connection }.getOrNull()
+            directory.deleteRecursively().also { removed ->
+                if (removed) {
+                    if (connection != null && connection.auth != "none") OnlineAccounts(appContext).save(id, connection, null)
+                    OnlineVoiceAccess.clear(id)
+                    VoicePackEvents.invalidate()
+                }
+            }
         }
     }
 
@@ -105,11 +125,21 @@ class VoicePackStore(context: Context) {
             val target = File(root, pack.id)
             val existed = target.isDirectory
             val previous = if (existed) runCatching { readPack(target) }.getOrNull() else null
+            if (previous != null && (pack.format == VoicePackFormat.ONLINE_YAML || previous.format == VoicePackFormat.ONLINE_YAML)) {
+                require(previous.format == pack.format) { "包 ID 已被另一种格式使用，请选择新的 packId" }
+                require(pack.engines.single().code == previous.engines.single().code &&
+                    pack.connection?.origin == previous.connection?.origin && pack.connection?.auth == previous.connection?.auth &&
+                    pack.connection?.device == previous.connection?.device) {
+                    "提供商、来源或授权方式已变化，请使用新的 packId"
+                }
+                require(pack.version.toInt() > previous.version.toInt() ||
+                    (pack.version == previous.version && actual == previous.contentRevision)) { "内容变化时请递增 revision" }
+            }
             val previousStamp = target.lastModified()
             val previousMetadata = if (existed) runCatching { readMetadata(target)?.toString() }.getOrNull() else null
             if (existed && approveUpdate != null && !approveUpdate(pack,
                     previous ?: VoicePack(pack.id, pack.name, version = "损坏/未知")))
-                throw IOException("已取消更新，旧语音包保持不变")
+                throw PackUpdateCancelled()
             synchronized(INSTALL_LOCK) {
                 val current = if (target.isDirectory) runCatching { readPack(target) }.getOrNull() else null
                 if (target.isDirectory != existed || target.lastModified() != previousStamp ||
@@ -129,7 +159,10 @@ class VoicePackStore(context: Context) {
                 DiagnosticsLog.info(Category.PACK, "音色包导入成功：${pack.name}", "包 ${pack.id} · 格式 ${pack.format} · ${pack.voices.size} 个音色")
                 Log.i(TAG, "installed ${pack.format} pack ${pack.id} (${pack.voices.size} voices)")
                 return pack
-            }        } catch (error: Exception) {
+            }
+        } catch (cancelled: PackUpdateCancelled) {
+            throw cancelled
+        } catch (error: Exception) {
             DiagnosticsLog.error(Category.PACK, "音色包导入失败", error.message?.take(200))
             throw error
         } finally {
@@ -138,23 +171,31 @@ class VoicePackStore(context: Context) {
     }
 
     private fun detect(payload: File, sourceUrl: String?): VoicePack = when {
+        File(payload, OnlinePack.FILE).isFile -> {
+            require(!File(payload, LEGACY_MANIFEST).exists() && !File(payload, OriginalPackParser.CONFIG_NAME).exists() &&
+                !File(payload, OriginalPackParser.ENGINES_NAME).exists()) { "online.yaml 必须是唯一包清单" }
+            OnlinePack.parse(PackInput.readFile(File(payload, OnlinePack.FILE)).toString(Charsets.UTF_8))
+        }
         OriginalPackParser.isOriginalPack(payload) ->
             OriginalPackParser.parse(payload, sourceUrl)
         File(payload, LEGACY_MANIFEST).isFile ->
-            VoicePack.fromJson(PackInput.readJson(File(payload, LEGACY_MANIFEST)))
-        else -> throw IOException("语音包缺少 config.yaml + engines.yaml 或 pack.json")
+            VoicePack.fromJson(PackInput.readJson(File(payload, LEGACY_MANIFEST))).copy(format = VoicePackFormat.LEGACY_JSON)
+        else -> throw IOException("缺少 online.yaml、原版双清单或 pack.json")
     }
 
     private fun readPack(dir: File): VoicePack {
         val metadata = readMetadata(dir)
         val pack = when {
+            File(dir, OnlinePack.FILE).isFile -> OnlinePack.parse(PackInput.readFile(File(dir, OnlinePack.FILE)).toString(Charsets.UTF_8)).also {
+                require(it.id == metadata?.stringOrDefault("id") || metadata == null) { "包身份与安装记录不一致" }
+            }
             OriginalPackParser.isOriginalPack(dir) -> OriginalPackParser.parse(
                 directory = dir,
                 sourceUrl = metadata?.stringOrDefault("sourceUrl")?.takeIf { it.isNotBlank() },
                 installedAt = metadata?.optLong("installedAt", dir.lastModified()) ?: dir.lastModified(),
             )
             File(dir, LEGACY_MANIFEST).isFile ->
-                VoicePack.fromJson(PackInput.readJson(File(dir, LEGACY_MANIFEST)))
+                VoicePack.fromJson(PackInput.readJson(File(dir, LEGACY_MANIFEST))).copy(format = VoicePackFormat.LEGACY_JSON)
             else -> throw IOException("缺少可识别的语音包清单")
         }
         return pack.copy(

@@ -32,6 +32,8 @@ import app.noveltts.engine.api.SynthesisListener
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 /**
  * NovelTTS 的 Android TextToSpeechService。
@@ -62,6 +64,8 @@ class MultiTtsService : TextToSpeechService() {
         registry.voices(settings.hasLicense(), settings.localTtsEnginePackage)
     }) }
     private val stopGeneration = AtomicLong()
+    private var creating = true
+    private val catalogScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
 
     @Volatile
     private var active: SynthesisCallbackPump? = null
@@ -84,8 +88,7 @@ class MultiTtsService : TextToSpeechService() {
     override fun onCreate() {
         app.noveltts.data.backup.ConfigurationRecovery.recover(this)
         super.onCreate()
-        DiagnosticsLog.attachStore(filesDir)
-        DiagnosticsLog.restoreRecent()
+        creating = false
         val filter = IntentFilter(VoicePackEvents.ACTION_CHANGED)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(refreshReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
@@ -96,12 +99,17 @@ class MultiTtsService : TextToSpeechService() {
             @Suppress("UnspecifiedRegisterReceiverFlag")
             registerReceiver(stopPlaybackReceiver, IntentFilter(PlaybackSession.ACTION_STOP_SYNTHESIS), VoicePackEvents.INTERNAL_PERMISSION, null)
         }
-        runCatching { refreshVoices() }.onFailure {
-            DiagnosticsLog.error(Category.ENGINE, "系统音色扫描失败", it.message)
+        catalogScope.launch {
+            DiagnosticsLog.attachStore(filesDir)
+            DiagnosticsLog.restoreRecent()
+            runCatching { refreshVoices() }.onFailure {
+                DiagnosticsLog.error(Category.ENGINE, "系统音色扫描失败", it.message)
+            }
         }
     }
 
     override fun onDestroy() {
+        catalogScope.cancel()
         runCatching { unregisterReceiver(refreshReceiver) }
         runCatching { unregisterReceiver(stopPlaybackReceiver) }
         stopGeneration.incrementAndGet()
@@ -115,7 +123,8 @@ class MultiTtsService : TextToSpeechService() {
 
     override fun onGetLanguage(): Array<String> {
         val voices = refreshVoices()
-        val locale = voices.firstOrNull { it.name == loadedVoiceName }?.locale
+        val locale = voices.firstOrNull { it.name == settings.narratorVoice }?.locale
+            ?: voices.firstOrNull { it.name == loadedVoiceName }?.locale
             ?: voices.firstOrNull { it.name == settings.systemVoice }?.locale
             ?: voices.firstOrNull { it.locale.language == "zh" }?.locale
             ?: voices.firstOrNull()?.locale ?: Locale.SIMPLIFIED_CHINESE
@@ -126,7 +135,9 @@ class MultiTtsService : TextToSpeechService() {
         matchLanguage(lang, country, variant)
 
     override fun onLoadLanguage(lang: String?, country: String?, variant: String?): Int =
-        matchLanguage(lang, country, variant)
+        // TextToSpeechService.onCreate calls this on main and ignores its result, before binding.
+        // Client queries still wait for a real, complete catalog on their Binder/synthesis thread.
+        if (creating) TextToSpeech.LANG_NOT_SUPPORTED else matchLanguage(lang, country, variant)
 
     override fun onGetVoices(): List<Voice> = refreshVoices()
 
@@ -139,10 +150,10 @@ class MultiTtsService : TextToSpeechService() {
 
     override fun onGetDefaultVoiceNameFor(lang: String?, country: String?, variant: String?): String {
         val voices = refreshVoices()
-        val configured = settings.systemVoice.takeIf { id -> voices.any {
-            it.name == id && matches(it.locale, lang, country, variant)
-        } }
-        return configured
+        // System TTS default voice follows the workbench narrator voice first, falling back to legacy systemVoice.
+        val preferred = listOf(settings.narratorVoice, settings.systemVoice)
+            .firstOrNull { id -> id.isNotBlank() && voices.any { it.name == id && matches(it.locale, lang, country, variant) } }
+        return preferred
             ?: voices.firstOrNull { matches(it.locale, lang, country, variant) }?.name
             ?: voices.firstOrNull()?.name
             ?: ""
@@ -162,9 +173,12 @@ class MultiTtsService : TextToSpeechService() {
         active = session
         if (generation != stopGeneration.get()) session.stop()
         var lease: AutoCloseable? = null
+        var completedBook: app.noveltts.domain.BookRoleProfile? = null
+        var delivered = false
+        var failed = false
         try {
             try {
-                lease = prepareRequest(request, session, generation)
+                lease = prepareRequest(request, session, generation) { completedBook = it }
             } catch (error: Exception) {
                 DiagnosticsLog.error(Category.SPEECH, "系统合成请求失败", error.message)
                 if (generation == stopGeneration.get()) session.fail()
@@ -173,10 +187,14 @@ class MultiTtsService : TextToSpeechService() {
                 override val maxBufferSize get() = callback.maxBufferSize
                 override fun start(sampleRate: Int, format: Int, channels: Int) = callback.start(sampleRate, format, channels)
                 override fun audio(bytes: ByteArray, offset: Int, length: Int) = callback.audioAvailable(bytes, offset, length)
-                override fun error(code: Int) { callback.error(code) }
-                override fun done() { callback.done() }
+                override fun error(code: Int) { failed = true; callback.error(code) }
+                override fun done() { delivered = callback.done() == TextToSpeech.SUCCESS }
                 override fun hasFinished() = callback.hasFinished()
             })
+            if (delivered && !failed && generation == stopGeneration.get()) {
+                val usableIds = descriptors().filter { it.usable }.mapTo(HashSet()) { it.systemName }
+                books.recordCompletedCandidates(completedBook, request.charSequenceText?.toString().orEmpty(), usableIds)
+            }
         } catch (error: Exception) {
             session.fail()
             if (generation == stopGeneration.get()) safeError(callback)
@@ -187,7 +205,8 @@ class MultiTtsService : TextToSpeechService() {
         }
     }
 
-    private fun prepareRequest(request: SynthesisRequest, session: SynthesisCallbackPump, generation: Long): AutoCloseable? {
+    private fun prepareRequest(request: SynthesisRequest, session: SynthesisCallbackPump, generation: Long,
+        onPrepared: (app.noveltts.domain.BookRoleProfile?) -> Unit): AutoCloseable? {
         val text = request.charSequenceText?.toString().orEmpty()
         if (text.isBlank()) { session.onComplete(); return null }
         val requestId = java.util.UUID.randomUUID().toString().take(8)
@@ -201,8 +220,8 @@ class MultiTtsService : TextToSpeechService() {
             val config = settings.synthesisSnapshot()
             val descriptors = descriptors()
             check(descriptors.any { it.usable }) { "没有可用音色" }
-            val narrator = descriptors.firstOrNull { it.systemName == request.voiceName && it.usable }
-                ?: descriptors.firstOrNull { it.systemName == config.narratorVoice && it.usable }
+            val narrator = descriptors.firstOrNull { it.systemName == config.narratorVoice && it.usable }
+                ?: descriptors.firstOrNull { it.systemName == request.voiceName && it.usable }
                 ?: descriptors.firstOrNull { it.systemName == config.systemVoice && it.usable }
                 ?: descriptors.firstOrNull { it.usable && it.localeTag.startsWith("zh") }
                 ?: descriptors.firstOrNull { it.usable }
@@ -217,6 +236,7 @@ class MultiTtsService : TextToSpeechService() {
         val plan = snapshot.build()
         if (generation != stopGeneration.get()) { session.stop(); return null }
         if (plan.segments.isEmpty()) { session.onComplete(); return null }
+        onPrepared(snapshot.book)
         synthesizer.configure(RetryPolicy(config.maxRetryCount + 1), config.silenceBetweenSegmentsMs, config.options.timeoutSec)
         synthesizer.configureCache(config.cacheEnabled, config.cacheMaxMb)
         val lease = PlaybackSession.open(this, plan.segments.any { it.voice.isOnline || it.standbyVoice?.isOnline == true }) {

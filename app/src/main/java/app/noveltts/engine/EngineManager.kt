@@ -38,12 +38,16 @@ class EngineManager(
     /** 当前注册的引擎代码，按注册顺序；诊断与调试用。 */
     fun engineCodes(): List<String> = registered.map { it.engineCode }
 
+    private val onlineAccounts by lazy { app.noveltts.data.voicepack.OnlineAccounts(appContext) }
+    fun accountCurrent(voice: VoiceDescriptor) = voice.connection?.auth.let { it == null || it == "none" || onlineAccounts.current(voice) }
+
     fun requestOptions(): EngineRequestOptions = settings.synthesisSnapshot().options
 
     fun cacheRevision(voice: VoiceDescriptor, options: EngineRequestOptions): String {
         val adapter = when (voice.engineCode) {
             "edgetts" -> "edge:${app.noveltts.engine.edge.EdgeGec.SEC_MS_GEC_VERSION}:frames2:${options.edgeEndpoint}"
             "microsoft" -> "embedded:1.37.0:pcm2"
+            "http-audio", "azure-speech", "http_aispeech", "bdotts", "mimo-tts" -> "online:pcm1:${voice.engineCode}:${voice.style.orEmpty()}"
             else -> {
                 val installed = runCatching { appContext.packageManager.getPackageInfo(options.localEnginePackage, 0) }.getOrNull()
                 @Suppress("DEPRECATION")
@@ -163,4 +167,9 @@ private fun defaultEngineAdapters(
 ): List<EngineAdapter> = buildList {
     add(EdgeTtsEngineAdapter(context, settings))
     add(MicrosoftEmbeddedEngineAdapter(settings))
+    add(app.noveltts.engine.online.OnlineEngineAdapter(context, app.noveltts.data.voicepack.OnlinePack.MIMO))
+    add(app.noveltts.engine.online.OnlineEngineAdapter(context, app.noveltts.data.voicepack.OnlinePack.BAIDU))
+    add(app.noveltts.engine.online.OnlineEngineAdapter(context, app.noveltts.data.voicepack.OnlinePack.HTTP))
+    add(app.noveltts.engine.online.OnlineEngineAdapter(context, app.noveltts.data.voicepack.OnlinePack.AZURE))
+    add(app.noveltts.engine.online.OnlineEngineAdapter(context, app.noveltts.data.voicepack.OnlinePack.AISPEECH))
 }
