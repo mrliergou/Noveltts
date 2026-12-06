@@ -48,7 +48,7 @@ import app.noveltts.data.voicepack.VoicePackFormat
 import app.noveltts.data.voicepack.VoiceCosts
 import app.noveltts.data.voicepack.VoiceCostInfo
 import app.noveltts.ui.common.VoiceCostSummary
-import app.noveltts.ui.MainUiState
+import app.noveltts.ui.PacksUiState
 import app.noveltts.ui.MainViewModel
 import app.noveltts.ui.common.AppIcon
 import app.noveltts.ui.common.AppIconGlyph
@@ -61,7 +61,7 @@ import app.noveltts.ui.theme.Ink
 import app.noveltts.ui.theme.Muted
 
 @Composable
-fun PacksPage(state: MainUiState, viewModel: MainViewModel, onImport: () -> Unit, initialPackId: String? = null) {
+fun PacksPage(state: PacksUiState, viewModel: MainViewModel, onImport: () -> Unit, initialPackId: String? = null) {
     var resetOverrides by rememberSaveable { mutableStateOf(false) }
     var pendingRemoval by remember { mutableStateOf<VoicePack?>(null) }
     var onlinePackId by rememberSaveable { mutableStateOf<String?>(null) }

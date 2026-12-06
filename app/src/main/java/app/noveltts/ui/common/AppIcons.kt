@@ -22,7 +22,7 @@ import androidx.compose.ui.unit.dp
 /**
  * 项目自绘的单色线性图标集（24dp 网格、1.8dp 笔画）。
  *
- * 设计依据见 `docs/UI_EFFECT_ATLAS.md` 的「图标规划」：整套图标保持同一笔画风格，
+ * 当前界面契约见 `docs/ARCHITECTURE.md` 的「界面与播放交互契约」：整套图标保持同一笔画风格，
  * 不使用 emoji、Unicode 字符或临时手绘 SVG；不引入额外图标依赖。
  * 通用语义（菜单/关闭）由 [MenuCloseIcon] 承担，因为它需要状态动画。
  */
@@ -36,6 +36,7 @@ enum class AppIcon {
     TERMINAL,    // 诊断日志
     EXTERNAL,    // 跳转系统界面
     PLAY,        // 开始朗读 / 试听
+    PAUSE,       // 暂停朗读
     STOP,        // 停止朗读
     SEARCH,      // 搜索
     CLOSE,       // 关闭 / 清除
@@ -45,6 +46,7 @@ enum class AppIcon {
     EDIT,        // 编辑
     DELETE,      // 删除
     ADD,         // 新建 / 添加
+    REMOVE,      // 减小数值
     CHEVRON_DOWN,
     CHEVRON_UP,
     CHEVRON_RIGHT, // 可进入下一级的行尾指示
@@ -207,6 +209,11 @@ private fun DrawScope.drawGlyph(icon: AppIcon, c: Color) {
             },
         )
 
+        AppIcon.PAUSE -> {
+            stroke(c, 8f, 5f, 8f, 19f)
+            stroke(c, 16f, 5f, 16f, 19f)
+        }
+
         AppIcon.STOP -> drawRoundRect(
             color = c,
             topLeft = Offset(6f, 6f),
@@ -281,6 +288,8 @@ private fun DrawScope.drawGlyph(icon: AppIcon, c: Color) {
             stroke(c, 12f, 5f, 12f, 19f)
             stroke(c, 5f, 12f, 19f, 12f)
         }
+
+        AppIcon.REMOVE -> stroke(c, 5f, 12f, 19f, 12f)
 
         AppIcon.CHEVRON_DOWN -> path(
             c,

@@ -31,7 +31,7 @@ import app.noveltts.domain.RoleAliases
 import app.noveltts.domain.RoleRule
 import app.noveltts.domain.RuleGroup
 import app.noveltts.domain.VoiceSelectionMode
-import app.noveltts.ui.MainUiState
+import app.noveltts.ui.RulesUiState
 import app.noveltts.ui.MainViewModel
 import app.noveltts.ui.common.AppIcon
 import app.noveltts.ui.common.AppIconGlyph
@@ -57,7 +57,7 @@ private data class RoleGroupDialogState(val group: RuleGroup?)
 private const val DEFAULT_GROUP_FALLBACK = "default"
 
 @Composable
-fun RolesPage(state: MainUiState, viewModel: MainViewModel) {
+fun RolesPage(state: RulesUiState, viewModel: MainViewModel) {
     val editable = state.rolesLoadError == null
     var query by rememberSaveable { mutableStateOf("") }
     var filter by rememberSaveable { mutableStateOf(RulesFilter.ALL) }
@@ -113,8 +113,9 @@ fun RolesPage(state: MainUiState, viewModel: MainViewModel) {
     }
 
     RulesPageScaffold(
-        title = "角色规则",
-        description = "长按条目拖拽排序；组内按优先级从大到小匹配引号内的对话。",
+        title = "全局角色",
+        description = "所有书籍均可使用；本书同名人物优先。当前书籍：${state.bookLibrary.activeBook?.name ?: "未选择"}。" +
+            "从本书加入的角色独立保存，后续修改不互相同步。旧式规则按优先级、分组及条目顺序填补自动归属未命中的片段。",
         listState = listState,
         dragController = controller,
         loadError = state.rolesLoadError,

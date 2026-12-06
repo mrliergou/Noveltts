@@ -253,7 +253,7 @@ private fun RoleEditor(
 
     Column(modifier = Modifier.fillMaxWidth()) {
         Text(
-            text = if (existing == null) "新增角色规则" else "编辑角色规则",
+            text = if (target.expected == null) "新增全局角色" else "编辑全局角色",
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.SemiBold,
             color = Ink,
@@ -266,6 +266,10 @@ private fun RoleEditor(
                 .padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            if (target.expected == null && existing?.id?.startsWith("shared:") == true) {
+                Text("从本书人物复制，保存后所有书籍可用，本书人物优先。两边独立修改；未绑定声音时请先选择音色。",
+                    style = MaterialTheme.typography.bodySmall, color = Muted)
+            }
             OutlinedTextField(
                 value = name,
                 onValueChange = { name = it.take(60) },
@@ -417,7 +421,7 @@ private fun RoleEditor(
             OutlinedTextField(
                 value = testInput,
                 onValueChange = { testInput = it },
-                label = { Text("测试文本（当前草稿，可包含引号和旁白）") },
+                label = { Text("全局规则测试（不含本书人物）") },
                 minLines = 2,
                 modifier = Modifier.fillMaxWidth(),
             )

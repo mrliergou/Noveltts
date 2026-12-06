@@ -65,7 +65,7 @@ import app.noveltts.domain.RoleMatchScope
 import app.noveltts.domain.RolePlaybackSettings
 import app.noveltts.domain.RoleRule
 import app.noveltts.domain.RuleValidation
-import app.noveltts.ui.MainUiState
+import app.noveltts.ui.WorkbenchUiState
 import app.noveltts.ui.MainViewModel
 import app.noveltts.ui.common.AppIcon
 import app.noveltts.ui.common.AppIconGlyph
@@ -153,7 +153,7 @@ private val RoleMatchScope.legacyLabel: String
 @Composable
 internal fun RoleConfigSheet(
     target: RoleSheetTarget,
-    state: MainUiState,
+    state: WorkbenchUiState,
     viewModel: MainViewModel,
     onDismiss: () -> Unit,
     onOpenAdvanced: (RoleRule) -> Unit,

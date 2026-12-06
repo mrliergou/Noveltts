@@ -19,7 +19,7 @@ import app.noveltts.MainActivity
 /**
  * 朗读期间的前台服务：保活 + 唤醒锁 + （联网任务时）WiFi 锁。
  *
- * 与系统绑定的 [MultiTtsService] 分开，避免 TTS 服务本身被系统置为前台而影响
+ * 与系统绑定的 [NovelTtsService] 分开，避免 TTS 服务本身被系统置为前台而影响
  * 其他调用方的绑定语义。生命周期由 [PlaybackSession] 的引用计数驱动。
  */
 class PlaybackForegroundService : Service() {

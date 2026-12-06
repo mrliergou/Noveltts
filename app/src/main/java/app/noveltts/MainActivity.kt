@@ -30,6 +30,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        volumeControlStream = android.media.AudioManager.STREAM_MUSIC
         app.noveltts.data.backup.ConfigurationRecovery.recover(this)
         Log.i(TAG, "onCreate action=${intent?.action}")
         openRequest = savedInstanceState?.getString("pendingOpen")
@@ -48,12 +49,13 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val state by viewModel.uiState.collectAsStateWithLifecycle()
-            NovelTtsTheme(themeMode = state.themeMode) {
+            NovelTtsTheme(themeMode = state.themeMode, themeColor = state.themeColor) {
                 NovelTtsScreen(
                     viewModel = viewModel,
                     onOpenSystemSpeechSettings = ::openSystemSpeechSettings,
                     onOpenConsumed = { openRequest = null },
                     openSectionOnStart = openSection(openRequest),
+                    openGlobalRolesOnStart = openRequest == "roles",
                     openLogsOnStart = openRequest == OPEN_LOGS,
                     openIntegrationOnStart = openRequest == "integration",
                     openSettingsDetailOnStart = when (openRequest) {
@@ -120,8 +122,7 @@ class MainActivity : ComponentActivity() {
     private fun openSection(value: String?): AppSection? = when (value) {
         OPEN_WORKBENCH -> AppSection.WORKBENCH
         OPEN_VOICE_PACKS, "packs" -> AppSection.PACKS
-        "roles" -> AppSection.ROLES
-        "books" -> AppSection.BOOKS
+        "roles", "books" -> AppSection.BOOKS
         "replacements" -> AppSection.REPLACEMENTS
         "settings", "integration", "external", "reading", "data", "synthesis", "bgm" -> AppSection.SETTINGS
         else -> null

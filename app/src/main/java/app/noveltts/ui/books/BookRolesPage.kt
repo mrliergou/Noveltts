@@ -18,16 +18,43 @@ import app.noveltts.domain.BookCharacter
 import app.noveltts.domain.BookLibrary
 import app.noveltts.domain.BookRoleProfile
 import app.noveltts.domain.BookVoiceMode
-import app.noveltts.ui.MainUiState
+import app.noveltts.ui.BooksUiState
+import app.noveltts.ui.RulesUiState
 import app.noveltts.ui.MainViewModel
 import app.noveltts.ui.common.*
 import app.noveltts.ui.theme.Muted
+import app.noveltts.ui.rules.RolesPage
 import kotlinx.coroutines.launch
 
 /** Each editor captures the original book/version, even when the active book later changes. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun BookRolesPage(state: BooksUiState, rules: RulesUiState, viewModel: MainViewModel) {
+    Column(Modifier.fillMaxSize()) {
+        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
+            listOf("本书人物", "全局角色").forEachIndexed { index, label ->
+                SegmentedButton(
+                    selected = state.globalRolesTab == (index == 1),
+                    onClick = { viewModel.selectRoleTab(index == 1) },
+                    shape = SegmentedButtonDefaults.itemShape(index, 2),
+                    colors = SegmentedButtonDefaults.colors(
+                        activeContainerColor = MaterialTheme.colorScheme.primary,
+                        activeContentColor = MaterialTheme.colorScheme.onPrimary,
+                    ),
+                    label = { Text(label) },
+                )
+            }
+        }
+        HorizontalDivider()
+        Box(Modifier.weight(1f)) {
+            if (state.globalRolesTab) RolesPage(rules, viewModel) else BookCharactersPage(state, viewModel)
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun BookRolesPage(state: MainUiState, viewModel: MainViewModel) {
+private fun BookCharactersPage(state: BooksUiState, viewModel: MainViewModel) {
     var editor by rememberSaveable { mutableStateOf("") }
     var baseline by rememberSaveable { mutableStateOf("") }
     var recoveryFingerprint by rememberSaveable { mutableStateOf("") }
@@ -69,7 +96,7 @@ fun BookRolesPage(state: MainUiState, viewModel: MainViewModel) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text("当前朗读书籍", style = MaterialTheme.typography.labelMedium, color = Muted)
-                        Text(book?.name ?: "全局角色模式", style = MaterialTheme.typography.titleLarge)
+                        Text(book?.name ?: "未选择书籍", style = MaterialTheme.typography.titleLarge)
                     }
                     Box {
                         IconButton({ showManagement = true }, enabled = !state.bookBusy && !recoveryChecking) {
@@ -110,9 +137,9 @@ fun BookRolesPage(state: MainUiState, viewModel: MainViewModel) {
                 val narratorName = state.voices.firstOrNull { it.systemName == state.builtInRoles.narrator.voiceId }?.displayName ?: "未选（兜底）"
                 val dialogueName = state.voices.firstOrNull { it.systemName == state.builtInRoles.dialogue.voiceId }?.displayName ?: "跟随旁白"
                 SectionCard {
-                    Text("当前生效规则（互不覆盖）", style = MaterialTheme.typography.titleSmall)
+                    Text("本书人物优先，全局角色跨书可用", style = MaterialTheme.typography.titleSmall)
                     Text(
-                        "旁白：$narratorName · 默认对话：$dialogueName · 仅使用本书人物（抽屉全局角色已自动隔离，三入口一致生效）。",
+                        "旁白：$narratorName · 默认对话：$dialogueName。姓名或别名冲突时优先本书人物，其他已启用全局角色继续参与。",
                         style = MaterialTheme.typography.bodySmall,
                         color = Muted,
                     )
@@ -190,6 +217,7 @@ fun BookRolesPage(state: MainUiState, viewModel: MainViewModel) {
                         Button({ open("character", book) }, enabled = editable) { Text("添加人物") }
                     }
                     if (book.characters.isNotEmpty()) SearchField(query, { query = it }, "搜索人物或别名")
+                    Text("人物更多菜单可选择「加入全局角色」，供所有书籍使用。", style = MaterialTheme.typography.bodySmall, color = Muted)
                 }
             }
             if (book.characters.isEmpty()) item(key = "empty") {
@@ -220,6 +248,10 @@ fun BookRolesPage(state: MainUiState, viewModel: MainViewModel) {
                             }
                             DropdownMenu(showActions, { showActions = false }) {
                                 DropdownMenuItem(text = { Text("编辑姓名与声音") }, onClick = { showActions = false; open("character", book, character) })
+                                val shared = state.roles.any { it.id == book.globalRoleId(character.id) }
+                                DropdownMenuItem(text = { Text(if (shared) "已加入全局角色" else "加入全局角色…") },
+                                    enabled = !shared && state.rolesLoadError == null,
+                                    onClick = { showActions = false; viewModel.prepareGlobalRole(book, character) })
                                 DropdownMenuItem(text = { Text("合并到其他人物") }, enabled = book.characters.size > 1,
                                     onClick = { showActions = false; open("merge", book, character) })
                                 DropdownMenuItem(text = { Text("删除人物") }, onClick = { showActions = false; open("deleteCharacter", book, character) })
@@ -258,7 +290,7 @@ fun BookRolesPage(state: MainUiState, viewModel: MainViewModel) {
     }
 }
 
-internal fun bindingLabel(character: BookCharacter, state: MainUiState): String {
+internal fun bindingLabel(character: BookCharacter, state: BooksUiState): String {
     if (character.voiceMode == BookVoiceMode.DEFAULT) return "跟随默认对话音色"
     if (character.voiceId.isBlank()) return "等待声音池分配 · 暂用默认对话音色"
     val voice = state.voices.firstOrNull { it.systemName == character.voiceId }
@@ -277,7 +309,7 @@ internal fun BookPickerDialog(library: BookLibrary, enabled: Boolean, onSelect: 
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 SearchField(query, { query = it }, "搜索书名")
                 LazyColumn(Modifier.weight(1f, fill = false).heightIn(max = 400.dp).selectableGroup()) {
-                    item { BookChoiceRow("全局角色模式", "不使用书籍人物", library.activeBookId.isEmpty(), enabled) { onSelect("") } }
+                    item { BookChoiceRow("未选择书籍", "仅使用全局角色", library.activeBookId.isEmpty(), enabled) { onSelect("") } }
                     items(books, key = { it.id }) { book ->
                         BookChoiceRow(book.name, "${book.characters.size} 个人物 · ${book.voicePool.size} 个池音色",
                             library.activeBookId == book.id, enabled) { onSelect(book.id) }

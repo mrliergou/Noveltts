@@ -1,6 +1,6 @@
 package app.noveltts.engine
 
-/** 合成分段进度回调：每段开始合成时触发一次，[index] 从 0 开始。 */
+/** 每批开始准备时触发；index 是原片段起点，total 是原片段总数，text 是本批正文。 */
 fun interface SegmentProgressListener {
     fun onSegmentStart(index: Int, total: Int, text: String)
 }

@@ -30,7 +30,7 @@ internal object OnlineRequests {
         val endpoint = connection.origin + connection.path
         val builder = authorized(endpoint, connection, secret)
         if (connection.auth == "mimo-key") return builder.post(
-            MimoSpeech.requestBody(requireNotNull(connection.model), voice, req.text, instruction)
+            MimoSpeech.requestBody(requireNotNull(connection.model), voice, req.text, instruction, MimoSpeech.supportsStreaming(connection))
                 .toRequestBody("application/json".toMediaType())).build()
         if (connection.auth == "azure-key") {
             fun percent(value: Float): String {

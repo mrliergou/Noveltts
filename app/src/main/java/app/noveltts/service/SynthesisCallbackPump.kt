@@ -22,7 +22,9 @@ internal class SynthesisCallbackPump(private val idleTimeoutMillis: Long = 600_0
         data class Start(val rate: Int, val format: Int, val channels: Int) : Event
         data class Audio(val bytes: ByteArray) : Event
     }
-    private data class End(val error: Int? = null, val stopped: Boolean = false)
+    private data class End(val error: Int? = null, val stopped: Boolean = false, val drainAudio: Boolean = false) {
+        val abortsAudio: Boolean get() = stopped || (error != null && !drainAudio)
+    }
     private val queue = ArrayBlockingQueue<Event>(8)
     private val end = AtomicReference<End?>()
     private val handle = AtomicReference<SynthesisHandle?>()
@@ -47,12 +49,17 @@ internal class SynthesisCallbackPump(private val idleTimeoutMillis: Long = 600_0
     }
 
     override fun onComplete() { end.compareAndSet(null, End()) }
-    override fun onError(code: Int, message: String?) { fail() }
+    override fun onError(code: Int, message: String?) {
+        // Account changes use 401; do not drain audio whose authorization was invalidated.
+        if (code == 401 || code == 403) { fail(); return }
+        // A later batch may fail while the preceding batch still has audio in this queue.
+        if (end.compareAndSet(null, End(error = -3, drainAudio = true))) cancelHandle()
+    }
 
     fun fail(code: Int = -3) {
         while (true) {
             val current = end.get()
-            if (current?.stopped == true || current?.error != null) return
+            if (current?.abortsAudio == true) return
             if (end.compareAndSet(current, End(error = code))) break
         }
         queue.clear()
@@ -81,15 +88,16 @@ internal class SynthesisCallbackPump(private val idleTimeoutMillis: Long = 600_0
             while (true) {
                 val terminal = end.get()
                 if (terminal?.stopped == true) return
-                if (terminal?.error != null) {
+                if (terminal?.error != null && (!terminal.drainAudio || queue.isEmpty())) {
                     if (!sink.hasFinished()) {
                         try { sink.error(terminal.error) } finally { sink.done() }
                     }
                     return
                 }
                 val event = queue.poll(25, TimeUnit.MILLISECONDS)
-                if (end.get()?.let { it.stopped || it.error != null } == true) continue
+                if (end.get()?.abortsAudio == true) continue
                 if (event == null) {
+                    if (end.get()?.error != null) continue
                     if (end.get() != null && queue.isEmpty()) {
                         if (!started && sink.start(24_000, 2, 1) != 0) { stop(); return }
                         if (!sink.hasFinished()) sink.done()
@@ -109,7 +117,7 @@ internal class SynthesisCallbackPump(private val idleTimeoutMillis: Long = 600_0
                         require(max > 0) { "Invalid synthesis callback buffer size" }
                         var offset = 0
                         while (offset < event.bytes.size) {
-                            if (end.get()?.let { it.stopped || it.error != null } == true) break
+                            if (end.get()?.abortsAudio == true) break
                             val count = minOf(max, event.bytes.size - offset)
                             if (sink.audio(event.bytes, offset, count) != 0) { stop(); return }
                             offset += count

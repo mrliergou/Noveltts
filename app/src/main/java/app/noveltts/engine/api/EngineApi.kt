@@ -1,26 +1,6 @@
 package app.noveltts.engine.api
 
 /**
- * 引擎对外暴露的单个音色。
- *
- * [id] 在单个引擎内部唯一且稳定；跨引擎比较没有意义。
- */
-data class VoiceProfile(
-    val id: String,
-    val displayName: String,
-    val localeTag: String,
-    val quality: Int = DEFAULT_QUALITY,
-    val latency: Int = DEFAULT_LATENCY,
-    val requiresNetwork: Boolean = false,
-) {
-    companion object {
-        // 与 android.speech.tts.Voice.QUALITY_NORMAL / LATENCY_NORMAL 对齐，避免 api 层依赖平台常量
-        const val DEFAULT_QUALITY = 300
-        const val DEFAULT_LATENCY = 300
-    }
-}
-
-/**
  * 归一化后的合成请求。
  *
  * [rate] 取值 0.25f..4f，[pitch] 取值 0.25f..2f（1f 为原值），[volume] 取值 0f..1f。
@@ -61,26 +41,6 @@ interface SynthesisListener {
 /** 可用于取消一次进行中的合成。 */
 interface SynthesisHandle {
     fun cancel()
-}
-
-/**
- * 一个音源后端。
- *
- * 实现必须保证：同一实例可以并发创建多次合成，但音频回调互不串流；
- * [shutdown] 之后不得再产生任何回调。
- */
-interface SynthesisEngine {
-    val id: String
-    val displayName: String
-
-    /** 当前可用音色；后端尚未就绪时返回空列表，不得抛异常。 */
-    fun listVoices(): List<VoiceProfile>
-
-    fun defaultVoiceId(): String?
-
-    fun synthesize(request: SynthesisRequest, listener: SynthesisListener): SynthesisHandle
-
-    fun shutdown()
 }
 
 /** 引擎层错误码，与 [android.speech.tts.TextToSpeech] 的错误码语义保持接近。 */

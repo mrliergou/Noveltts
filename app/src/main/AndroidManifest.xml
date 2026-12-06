@@ -47,7 +47,7 @@
             </intent-filter>
         </activity>
         <service
-            android:name=".service.MultiTtsService"
+            android:name=".service.NovelTtsService"
             android:exported="true"
             android:label="@string/app_name">
             <meta-data android:name="android.speech.tts" android:resource="@xml/tts_engine" />

@@ -87,6 +87,7 @@ internal fun RulesPageScaffold(
     onExport: () -> Unit,
     listState: LazyListState = rememberLazyListState(),
     dragController: RuleDragController? = null,
+    showTitle: Boolean = true,
     content: LazyListScope.() -> Unit,
 ) {
     val editable = loadError == null
@@ -137,7 +138,7 @@ internal fun RulesPageScaffold(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(
+                        if (showTitle) Text(
                             text = title,
                             style = MaterialTheme.typography.headlineSmall,
                             fontWeight = FontWeight.Bold,

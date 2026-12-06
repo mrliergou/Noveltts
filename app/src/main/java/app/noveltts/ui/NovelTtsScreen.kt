@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -41,6 +40,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.rememberCoroutineScope
@@ -61,16 +61,15 @@ import app.noveltts.ui.log.LogEventBar
 import app.noveltts.ui.log.LogPage
 import app.noveltts.ui.packs.PacksPage
 import app.noveltts.ui.rules.ReplacementsPage
-import app.noveltts.ui.rules.RolesPage
 import app.noveltts.ui.settings.SettingsPage
 import app.noveltts.ui.theme.Ink
 import app.noveltts.ui.theme.Muted
-import app.noveltts.ui.theme.ThemeModeSelector
+import app.noveltts.ui.settings.SettingsDetailPage
 import app.noveltts.ui.workbench.WorkbenchPage
 import kotlinx.coroutines.launch
 
 /**
- * 应用外壳：左侧抽屉切换各页面，底部面板承载朗读控制与状态行。
+ * 应用外壳：底部切换四个主页面，抽屉补充工具入口，播放条承载朗读控制与状态。
  * 各页面实现位于 `ui/workbench`、`ui/packs`、`ui/rules`、`ui/settings`。
  *
  * 调用签名由 `MainActivity` 固定，改动需同步修改 Activity。
@@ -81,6 +80,7 @@ fun NovelTtsScreen(
     viewModel: MainViewModel,
     onOpenSystemSpeechSettings: () -> Unit,
     openSectionOnStart: AppSection? = null,
+    openGlobalRolesOnStart: Boolean = false,
     openLogsOnStart: Boolean = false,
     openIntegrationOnStart: Boolean = false,
     openSettingsDetailOnStart: String? = null,
@@ -101,32 +101,26 @@ fun NovelTtsScreen(
     var lastSoundSection by rememberSaveable { mutableStateOf(AppSection.PACKS) }
     var managedSource by rememberSaveable { mutableStateOf<String?>(null) }
     LaunchedEffect(state.section) { if (state.section.isSoundSection()) lastSoundSection = state.section }
-    var showTheme by rememberSaveable { mutableStateOf(false) }
-    if (showTheme) AlertDialog(
-        onDismissRequest = { showTheme = false },
-        title = { Text("主题模式") },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
-                ThemeModeSelector(state.themeMode) { viewModel.setThemeMode(it); showTheme = false }
-            }
-        },
-        confirmButton = { androidx.compose.material3.TextButton({ showTheme = false }) { Text("关闭") } },
-    )
     BackgroundNotificationPermission(active = state.isSpeaking || state.forwardRunning)
     val drawerState = rememberDrawerState(DrawerValue.Closed)
+    val drawerActive = drawerState.isOpen || drawerState.targetValue == DrawerValue.Open || drawerState.isAnimationRunning
     var showLogs by rememberSaveable { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    val pageStates = rememberSaveableStateHolder()
     BackHandler(enabled = showLogs) { showLogs = false }
+    // Registered before page editors; their modal back handlers retain priority.
+    BackHandler(enabled = !showLogs && !drawerActive && state.canNavigateBack) { viewModel.navigateBack() }
     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null) viewModel.importPack(uri)
     }
 
-    var pendingSettingsDetail by rememberSaveable { mutableStateOf<String?>(null) }
-    LaunchedEffect(openSectionOnStart, openLogsOnStart, openIntegrationOnStart, openSettingsDetailOnStart) {
-        if (openIntegrationOnStart) pendingSettingsDetail = "INTEGRATION"
-        else if (openSettingsDetailOnStart != null) pendingSettingsDetail = openSettingsDetailOnStart
+    LaunchedEffect(openSectionOnStart, openGlobalRolesOnStart, openLogsOnStart, openIntegrationOnStart, openSettingsDetailOnStart) {
         if (openLogsOnStart) showLogs = true
-        if (openSectionOnStart != null) viewModel.selectSection(openSectionOnStart)
+        if (openSectionOnStart == AppSection.BOOKS) viewModel.openRoles(openGlobalRolesOnStart)
+        else if (openSectionOnStart != null) viewModel.selectSection(openSectionOnStart)
+        val detail = if (openIntegrationOnStart) SettingsDetailPage.INTEGRATION
+            else SettingsDetailPage.entries.firstOrNull { it.name == openSettingsDetailOnStart }
+        if (detail != null) viewModel.openSettingsDetail(detail)
         onOpenConsumed()
     }
 
@@ -148,6 +142,7 @@ fun NovelTtsScreen(
     }) {
     ModalNavigationDrawer(
         drawerState = drawerState,
+        gesturesEnabled = !state.isDetailPage,
         drawerContent = {
             AppDrawer(
                 current = state.section,
@@ -170,23 +165,26 @@ fun NovelTtsScreen(
             topBar = {
                 TopAppBar(
                     actions = {
-                        androidx.compose.material3.TextButton({ showTheme = true },
-                            modifier = Modifier.semantics { contentDescription = "主题模式：${state.themeMode.label}" }) { Text("主题") }
+                        if (!state.isDetailPage) androidx.compose.material3.TextButton({ viewModel.openSettingsDetail(SettingsDetailPage.APPEARANCE) },
+                            modifier = Modifier.semantics { contentDescription = "主题与配色：${state.themeMode.label}，${state.themeColor.label}" }) { Text("主题") }
                     },
                     navigationIcon = {
-                        IconButton(onClick = { scope.launch { drawerState.open() } }) {
-                            MenuCloseIcon(expanded = drawerState.isOpen)
+                        if (state.isDetailPage) {
+                            IconButton(onClick = viewModel::navigateBack, modifier = Modifier.semantics { contentDescription = "返回上一页" }) {
+                                AppIconGlyph(AppIcon.ARROW_BACK)
+                            }
+                        } else {
+                            IconButton(onClick = { scope.launch { drawerState.open() } }) {
+                                MenuCloseIcon(expanded = drawerState.isOpen)
+                            }
                         }
                     },
                     title = {
-                        Column {
-                            Text(text = "NovelTTS", fontWeight = FontWeight.SemiBold, color = Ink)
-                            Text(
-                                text = state.section.label,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Muted,
-                            )
-                        }
+                        Text(text = state.settingsDetail?.title ?: when {
+                            state.section.isSoundSection() -> "声音"
+                            state.section == AppSection.REPLACEMENTS -> "替换规则"
+                            else -> state.section.label
+                        }, fontWeight = FontWeight.SemiBold, color = Ink)
                     },
                 )
             },
@@ -199,6 +197,7 @@ fun NovelTtsScreen(
                 )
             },
         ) { innerPadding ->
+            pageStates.SaveableStateProvider("${state.section.name}/${state.settingsDetail?.name ?: "index"}") {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
@@ -210,7 +209,7 @@ fun NovelTtsScreen(
                         state = state,
                         viewModel = viewModel,
                         section = state.section,
-                        onSelect = viewModel::selectSection,
+                        onSelect = viewModel::switchSoundSection,
                         onImport = {
                             importLauncher.launch(
                                 arrayOf("application/zip", "application/octet-stream", "*/*"),
@@ -218,23 +217,21 @@ fun NovelTtsScreen(
                         },
                     )
 
-                    AppSection.ROLES -> RolesPage(state = state, viewModel = viewModel)
-                    AppSection.BOOKS -> app.noveltts.ui.books.BookRolesPage(state, viewModel)
-                    AppSection.REPLACEMENTS -> ReplacementsPage(state = state, viewModel = viewModel)
+                    AppSection.BOOKS -> app.noveltts.ui.books.BookRolesPage(state.toBooksUiState(), state.toRulesUiState(), viewModel)
+                    AppSection.REPLACEMENTS -> ReplacementsPage(state = state.toRulesUiState(), viewModel = viewModel)
                     AppSection.SETTINGS -> SettingsPage(
                         state = state,
                         viewModel = viewModel,
                         onOpenSystemSpeechSettings = onOpenSystemSpeechSettings,
 
-                        openDetail = pendingSettingsDetail,
-                        onOpenConsumed = { pendingSettingsDetail = null },
-                        backEnabled = !drawerState.isOpen,
+                        page = state.settingsDetail,
                     )
                 }
             }
+            }
         }
     }
-    BackHandler(enabled = drawerState.isOpen) { scope.launch { drawerState.close() } }
+    BackHandler(enabled = drawerActive) { scope.launch { drawerState.close() } }
     managedSource?.let { source ->
         SoundManagementDialog(source, state, viewModel,
             onImport = { importLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*")) },
@@ -258,7 +255,6 @@ private fun AppSection.icon(): AppIcon = when (this) {
     AppSection.WORKBENCH -> AppIcon.TEXT
     AppSection.PACKS -> AppIcon.FOLDER
     AppSection.ONLINE_SERVICES -> AppIcon.GLOBE
-    AppSection.ROLES -> AppIcon.PERSON
     AppSection.BOOKS -> AppIcon.BOOK
     AppSection.REPLACEMENTS -> AppIcon.SWAP
     AppSection.SETTINGS -> AppIcon.GEAR
@@ -273,7 +269,6 @@ private val PrimaryNavSections = listOf(
 )
 
 private val SecondaryDrawerSections = listOf(
-    AppSection.ROLES,
     AppSection.REPLACEMENTS,
 )
 
@@ -313,13 +308,6 @@ private fun AppDrawer(
                     modifier = Modifier.padding(horizontal = 12.dp),
                 )
             }
-            NavigationDrawerItem(
-                label = { Text(AppSection.ONLINE_SERVICES.label) },
-                icon = { AppIconGlyph(AppIcon.GLOBE) },
-                selected = current == AppSection.ONLINE_SERVICES,
-                onClick = { onSelect(AppSection.ONLINE_SERVICES) },
-                modifier = Modifier.padding(horizontal = 12.dp),
-            )
             Spacer(Modifier.height(8.dp))
             HorizontalDivider(modifier = Modifier.padding(horizontal = 20.dp))
             Spacer(Modifier.height(8.dp))
@@ -364,6 +352,7 @@ private fun AppDrawer(
 }
 
 private fun miniPlayerSummary(state: MainUiState): String {
+    if (state.readingControls().preparing) return "正在准备朗读"
     val voice = state.playbackVoiceName.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""
     if (state.isPreview) return "正在试听$voice"
     val progress = if (state.totalSegments > 0 && state.currentSegmentIndex >= 0) {
@@ -383,8 +372,28 @@ private fun BottomPanel(
     onOpenLogs: () -> Unit,
     onOpenSounds: () -> Unit,
 ) {
+    if (state.isDetailPage && !state.isSpeaking && !state.isPaused) return
+    val controls = state.readingControls()
+    val primaryAction: () -> Unit = when (controls.primary) {
+        ReadingAction.START -> viewModel::speak
+        ReadingAction.PAUSE -> viewModel::pause
+        ReadingAction.RESUME -> viewModel::resume
+        ReadingAction.STOP_PREVIEW -> viewModel::stopPreview
+    }
+    val primaryLabel = when {
+        controls.preparing -> "准备朗读…"
+        controls.primary == ReadingAction.START -> "开始朗读"
+        controls.primary == ReadingAction.PAUSE -> "暂停朗读"
+        controls.primary == ReadingAction.RESUME -> "继续朗读"
+        else -> "停止试听"
+    }
+    val primaryIcon = when (controls.primary) {
+        ReadingAction.PAUSE -> AppIcon.PAUSE
+        ReadingAction.STOP_PREVIEW -> AppIcon.STOP
+        else -> AppIcon.PLAY
+    }
     Surface(color = MaterialTheme.colorScheme.surface, shadowElevation = 8.dp) {
-        Column(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.fillMaxWidth().then(if (state.isDetailPage) Modifier.navigationBarsPadding() else Modifier)) {
             if (state.section != AppSection.WORKBENCH && (state.isSpeaking || state.isPaused)) {
                 if (!state.isPreview && state.totalSegments > 0) {
                     LinearProgressIndicator(
@@ -423,11 +432,16 @@ private fun BottomPanel(
                             )
                         }
                     }
-                    if (!state.isPreview) androidx.compose.material3.TextButton(
-                        onClick = if (state.isPaused) viewModel::resume else viewModel::pause,
-                    ) { Text(if (state.isPaused) "继续" else "暂停") }
-                    androidx.compose.material3.TextButton(onClick = if (state.isPreview) viewModel::stopPreview else viewModel::stop) {
-                        Text(if (state.isPreview) "停止试听" else "停止")
+                    androidx.compose.material3.TextButton(
+                        onClick = primaryAction, enabled = controls.primaryEnabled,
+                    ) { Text(when {
+                        controls.preparing -> "准备中"
+                        state.isPreview -> "停止试听"
+                        state.isPaused -> "继续"
+                        else -> "暂停"
+                    }) }
+                    if (controls.showStop) androidx.compose.material3.TextButton(onClick = viewModel::stop) {
+                        Text(if (controls.preparing) "取消" else "停止")
                     }
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -439,35 +453,33 @@ private fun BottomPanel(
                         .padding(horizontal = 16.dp, vertical = 8.dp),
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (state.isSpeaking) {
-                            OutlinedButton(onClick = viewModel::stop, modifier = Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    AppIconGlyph(AppIcon.STOP, size = 20.dp)
-                                    Spacer(Modifier.width(8.dp))
-                                    Text("停止朗读")
-                                }
-                            }
-                        } else {
-                            Button(onClick = if (state.isPaused) viewModel::resume else viewModel::speak, modifier = Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    AppIconGlyph(AppIcon.PLAY, size = 20.dp)
-                                    Spacer(Modifier.width(8.dp))
-                                    Text(if (state.isPaused) "继续朗读" else "开始朗读")
-                                }
+                        Button(onClick = primaryAction, enabled = controls.primaryEnabled, modifier = Modifier.weight(1f)) {
+                            AppIconGlyph(primaryIcon, size = 20.dp)
+                            Spacer(Modifier.width(8.dp))
+                            Text(primaryLabel)
+                        }
+                        if (controls.showStop) {
+                            Spacer(Modifier.width(8.dp))
+                            OutlinedButton(onClick = viewModel::stop) {
+                                Text(if (controls.preparing) "取消" else "停止")
                             }
                         }
                     }
-                    if (state.isSpeaking && !state.isPreview || state.isPaused) {
+                    if (controls.showSegments) {
                         Row(modifier = Modifier.fillMaxWidth()) {
-                            androidx.compose.material3.TextButton(onClick = viewModel::previousSegment, modifier = Modifier.weight(1f)) { Text("上一段") }
-                            androidx.compose.material3.TextButton(
-                                onClick = if (state.isPaused) viewModel::speak else viewModel::pause,
-                                modifier = Modifier.weight(1f),
-                            ) { Text(if (state.isPaused) "重新朗读" else "暂停") }
-                            androidx.compose.material3.TextButton(onClick = viewModel::nextSegment, modifier = Modifier.weight(1f)) { Text("下一段") }
+                            androidx.compose.material3.TextButton(onClick = viewModel::previousSegment,
+                                enabled = controls.previousEnabled, modifier = Modifier.weight(1f)) { Text("上一段") }
+                            if (controls.showRestart) androidx.compose.material3.TextButton(
+                                onClick = viewModel::speak, enabled = state.text.isNotBlank(), modifier = Modifier.weight(1f),
+                            ) { Text("从头朗读") }
+                            androidx.compose.material3.TextButton(onClick = viewModel::nextSegment,
+                                enabled = controls.nextEnabled, modifier = Modifier.weight(1f)) { Text("下一段") }
                         }
                     }
-                    if (state.playbackError && state.isPaused) Row(modifier = Modifier.fillMaxWidth()) {
+                    if (controls.showResumeReading) androidx.compose.material3.TextButton(onClick = viewModel::resume) {
+                        Text("结束试听，继续原朗读")
+                    }
+                    if (state.playbackError && state.isPaused && !state.isPreview) Row(modifier = Modifier.fillMaxWidth()) {
                         androidx.compose.material3.TextButton(onClick = viewModel::retryCurrentSegment, modifier = Modifier.weight(1f)) { Text("重试当前段") }
                         androidx.compose.material3.TextButton(onClick = viewModel::useStandbyVoice, modifier = Modifier.weight(1f)) { Text("使用备用音色") }
                     }
@@ -475,7 +487,8 @@ private fun BottomPanel(
                     Spacer(Modifier.height(2.dp))
                     // 固定两行：状态文案长短变化（合成/播放/失败）不再让底部面板和上方内容区跟着伸缩。
                     Text(
-                        text = state.readingSaveError ?: state.statusMessage,
+                        text = state.readingSaveError ?: if (!state.isSpeaking && !state.isPaused && state.text.isBlank())
+                            "输入或粘贴文字后即可开始朗读。" else state.statusMessage,
                         style = MaterialTheme.typography.labelSmall,
                         color = Muted,
                         minLines = 2,
@@ -485,7 +498,7 @@ private fun BottomPanel(
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             }
-            NavigationBar(
+            if (!state.isDetailPage) NavigationBar(
                 containerColor = MaterialTheme.colorScheme.surface,
                 tonalElevation = 0.dp,
             ) {

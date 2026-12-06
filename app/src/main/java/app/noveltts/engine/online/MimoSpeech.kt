@@ -1,6 +1,8 @@
 package app.noveltts.engine.online
 
 import app.noveltts.data.JsonInput
+import app.noveltts.data.online.MimoDefaults
+import app.noveltts.data.voicepack.OnlineConnection
 import app.noveltts.engine.api.AudioBudget
 import app.noveltts.engine.api.ResourceLimitException
 import app.noveltts.engine.api.SynthesisError
@@ -15,19 +17,25 @@ internal object MimoSpeech {
     data class DecodedAudio(val pcm: ByteArray, val totalTokens: Long = 0L)
     private const val JSON_LIMIT = 24L * 1024 * 1024
 
-    fun requestBody(model: String, voice: String, text: String, instruction: String): String {
+    fun supportsStreaming(connection: OnlineConnection?): Boolean = connection != null &&
+        connection.auth == "mimo-key" && connection.model == MimoDefaults.MODEL &&
+        connection.origin + connection.path == MimoDefaults.ENDPOINT
+
+    fun requestBody(model: String, voice: String, text: String, instruction: String, streaming: Boolean = false): String {
         require(text.isNotBlank()) { "朗读正文不能为空" }
         val messages = JSONArray()
         if (instruction.isNotBlank()) messages.put(JSONObject().put("role", "user").put("content", instruction))
         messages.put(JSONObject().put("role", "assistant").put("content", text))
-        return JSONObject().put("model", model).put("stream", false).put("messages", messages)
-            .put("audio", JSONObject().put("format", "wav").put("voice", voice)).toString()
+        return JSONObject().put("model", model).put("stream", streaming).put("messages", messages)
+            .put("audio", JSONObject().put("format", if (streaming) "pcm16" else "wav").put("voice", voice)).toString()
     }
 
     fun decode(body: ResponseBody, volume: Float, checkActive: () -> Unit): ByteArray =
         decodeWithUsage(body, volume, checkActive).pcm
 
-    fun decodeWithUsage(body: ResponseBody, volume: Float, checkActive: () -> Unit): DecodedAudio {
+    fun decodeWithUsage(body: ResponseBody, volume: Float, checkActive: () -> Unit,
+        timing: app.noveltts.engine.RequestTiming? = null): DecodedAudio {
+        timing?.enter("mimo-full-read")
         AudioBudget.check(0, body.contentLength().coerceAtLeast(0), JSON_LIMIT, "MiMo 响应")
         val out = ByteArrayOutputStream()
         body.byteStream().use { input ->
@@ -38,10 +46,13 @@ internal object MimoSpeech {
                 if (n < 0) break
                 if (n == 0) throw Failure(SynthesisError.UNSUPPORTED_AUDIO, "MiMo 响应读取中断")
                 AudioBudget.check(out.size().toLong(), n.toLong(), JSON_LIMIT, "MiMo 响应")
+                timing?.mark("mimo-body-first")
+                timing?.add("mimo-body-bytes", n.toLong())
                 out.write(buffer, 0, n)
             }
         }
         checkActive()
+        timing?.enter("mimo-full-decode")
         return decodeJsonWithUsage(out.toString(Charsets.UTF_8.name()), volume, checkActive)
     }
 

@@ -45,6 +45,7 @@ object SynthesisPlanBuilder {
             replacementGroups = replacements.groups,
             maxSegmentChars = maxSegmentChars,
             unattributedPolicy = unattributedPolicy,
+            preferredRoleIds = bookRoleIds.toList(),
         )
         val segments = pipeline.segments.mapNotNull { segment ->
             val fallbackVoice = if (segment.isDialogue) dialogue else narrator

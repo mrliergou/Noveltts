@@ -9,6 +9,7 @@ internal data class RuleWork(
     val replacementGroups: List<RuleGroup> = emptyList(), val maxSegmentChars: Int = 500,
     val policy: UnattributedPolicy = UnattributedPolicy.DEFAULT,
     val validation: String? = null,
+    val preferredRoleIds: List<String> = emptyList(),
 ) : Serializable
 internal data class RuleReply(val pipeline: TextPipelineResult? = null, val validation: String? = null,
     val error: String? = null) : Serializable
@@ -31,6 +32,6 @@ object RuleRuntime {
         "role" -> RuleReply(validation = RuleValidation.localRoleError(work.roles.single()))
         "replacement" -> RuleReply(validation = RuleValidation.localReplacementError(work.replacements.single()))
         else -> RuleReply(pipeline = TextPipeline.buildLocal(work.text, work.builtIn, work.roles, work.replacements,
-            work.punctuation, work.roleGroups, work.replacementGroups, work.maxSegmentChars, work.policy))
+            work.punctuation, work.roleGroups, work.replacementGroups, work.maxSegmentChars, work.policy, work.preferredRoleIds))
     }
 }

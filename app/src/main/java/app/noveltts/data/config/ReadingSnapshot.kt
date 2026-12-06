@@ -44,7 +44,7 @@ object ReadingSnapshot {
                 else if (voice.systemName == savedVoice) optional(item, "fallbackReason")
                 else "快照音色不可用，本段使用 ${voice.displayName}"
             PlannedSegment(PipelineSegment(text, isDialogue, voice.systemName, optional(item, "roleName"), id,
-                optional(item, "roleId"), optional(item, "requestedVoiceId") ?: savedVoice, fallback,
+                optional(item, "roleId"), requestedVoice, fallback,
                 finite(item, "speechRate", 0.25f, 4f), finite(item, "speechPitch", 0.25f, 4f),
                 finite(item, "speechVolume", 0f, 1f), item.optJSONObject("attribution")?.let { attribution ->
                     app.noveltts.domain.Attribution(app.noveltts.domain.AttributionKind.valueOf(attribution.getString("kind")),

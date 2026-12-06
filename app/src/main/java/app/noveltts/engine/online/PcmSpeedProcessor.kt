@@ -23,6 +23,95 @@ internal object PcmSpeedProcessor {
         (0.5 * (1.0 - cos(2.0 * PI * i / (WINDOW - 1)))).toFloat()
     }
 
+    /** Continuous WSOLA: retain the search window and overlap across transport chunks. */
+    class Stream(rate: Float, volume: Float, private val checkActive: () -> Unit,
+        private val emit: (ByteArray) -> Unit) {
+        private val speed = SynthesisParameters.rate(rate)
+        private val gain = SynthesisParameters.volume(volume)
+        private var input = ShortArray(4096)
+        private var size = 0
+        private var base = 0
+        private var total = 0
+        private var emitted = 0
+        private var nominal = 0.0
+        private var previous = 0
+        private val output = FloatArray(WINDOW)
+        private val weights = FloatArray(WINDOW)
+        private var ended = false
+
+        fun append(pcm: ByteArray) {
+            check(!ended)
+            require(pcm.size % 2 == 0)
+            checkActive()
+            AudioBudget.check(total.toLong() * 2, pcm.size.toLong(), AudioBudget.NORMALIZED_PCM, "流式 PCM")
+            val count = pcm.size / 2
+            total += count
+            if (abs(speed - 1f) < 0.01f) {
+                val samples = ShortArray(count)
+                ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(samples)
+                send(samples)
+                return
+            }
+            if (size + count > input.size) input = input.copyOf(maxOf(size + count, input.size * 2))
+            ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(input, size, count)
+            size += count
+            while (total >= WINDOW + OVERLAP && nominal.roundToInt() + SEARCH + WINDOW <= total &&
+                emitted + OVERLAP <= (total / speed).roundToInt()) {
+                step(OVERLAP)
+            }
+            // Keep the correlation reference, next search range, and final tail.
+            val keep = minOf(previous + OVERLAP, nominal.roundToInt() - SEARCH, total - WINDOW).coerceAtLeast(base)
+            val drop = keep - base
+            if (drop >= 4096) {
+                input.copyInto(input, 0, drop, size)
+                size -= drop
+                base = keep
+            }
+        }
+
+        fun finish() {
+            check(!ended)
+            ended = true
+            checkActive()
+            if (total == 0 || abs(speed - 1f) < 0.01f) return
+            if (total < WINDOW + OVERLAP) {
+                send(resample(input.copyOf(size), speed, checkActive))
+                return
+            }
+            val target = (total / speed).roundToInt().coerceAtLeast(1)
+            while (emitted < target) step(minOf(OVERLAP, target - emitted))
+        }
+
+        private fun step(count: Int) {
+            checkActive()
+            val center = nominal.roundToInt().coerceIn(base, total - WINDOW)
+            val best = if (emitted == 0) center else base +
+                findBestOffset(input, previous + OVERLAP - base, center - base, size)
+            for (i in 0 until WINDOW) {
+                output[i] += input[best - base + i] * hann[i]
+                weights[i] += hann[i]
+            }
+            send(ShortArray(count) { i ->
+                (if (weights[i] > 1e-4f) output[i] / weights[i] else 0f)
+                    .roundToInt().coerceIn(-32768, 32767).toShort()
+            })
+            output.copyInto(output, 0, OVERLAP, WINDOW)
+            weights.copyInto(weights, 0, OVERLAP, WINDOW)
+            output.fill(0f, OVERLAP)
+            weights.fill(0f, OVERLAP)
+            previous = best
+            nominal += OVERLAP * speed.toDouble()
+        }
+
+        private fun send(samples: ShortArray) {
+            AudioBudget.check(emitted.toLong() * 2, samples.size.toLong() * 2, AudioBudget.NORMALIZED_PCM, "变速后 PCM")
+            val bytes = ByteBuffer.allocate(samples.size * 2).order(ByteOrder.LITTLE_ENDIAN)
+            for (sample in samples) bytes.putShort((sample * gain).roundToInt().coerceIn(-32768, 32767).toShort())
+            emitted += samples.size
+            if (samples.isNotEmpty()) emit(bytes.array())
+        }
+    }
+
     fun process(
         pcm: ByteArray,
         rate: Float,
@@ -106,12 +195,13 @@ internal object PcmSpeedProcessor {
         input: ShortArray,
         naturalRefStart: Int,
         nominalIn: Int,
+        size: Int = input.size,
     ): Int {
         val minIn = (nominalIn - SEARCH).coerceAtLeast(0)
-        val maxIn = (nominalIn + SEARCH).coerceAtMost(input.size - WINDOW)
+        val maxIn = (nominalIn + SEARCH).coerceAtMost(size - WINDOW)
         if (minIn >= maxIn) return nominalIn
 
-        val compareLen = minOf(OVERLAP, input.size - naturalRefStart)
+        val compareLen = minOf(OVERLAP, size - naturalRefStart)
         if (compareLen <= 8) return nominalIn
 
         var bestOffset = nominalIn

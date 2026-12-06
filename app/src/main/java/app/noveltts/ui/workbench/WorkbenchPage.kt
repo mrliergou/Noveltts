@@ -17,6 +17,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -24,6 +25,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -32,16 +34,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import app.noveltts.data.config.RulesKind
 import app.noveltts.domain.BuiltInRole
-import app.noveltts.domain.RoleRule
-import app.noveltts.ui.AppSection
-import app.noveltts.ui.MainUiState
+import app.noveltts.engine.api.SynthesisParameters
+import app.noveltts.ui.WorkbenchUiState
 import app.noveltts.ui.MainViewModel
 import app.noveltts.ui.books.BookPickerDialog
 import app.noveltts.ui.common.AppIcon
@@ -49,45 +50,34 @@ import app.noveltts.ui.common.AppIconGlyph
 import app.noveltts.ui.common.EmptyState
 import app.noveltts.ui.common.SectionCard
 import app.noveltts.ui.common.SectionTitle
-import app.noveltts.ui.rules.RuleEditorSheet
-import app.noveltts.ui.rules.RuleEditorTarget
-import app.noveltts.ui.rules.sortedRuleGroups
 import app.noveltts.ui.theme.Accent
 import app.noveltts.ui.theme.Ink
 import app.noveltts.ui.theme.Muted
 import kotlin.math.roundToInt
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 
-private const val MAX_CUSTOM_ROLE_ROWS = 6
 
 @Composable
-fun WorkbenchPage(state: MainUiState, viewModel: MainViewModel) {
-    var confirmSample by remember { mutableStateOf(false) }
+fun WorkbenchPage(state: WorkbenchUiState, viewModel: MainViewModel) {
+    var confirmSample by rememberSaveable { mutableStateOf(false) }
+    // Keep one undo only while this page is open; long text must not enter saved instance state.
+    var clearedText by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(state.text) { if (state.text.isNotEmpty()) clearedText = null }
     if (confirmSample) app.noveltts.ui.common.ConfirmDialog(
         title = "替换为示例文本？", message = "当前工作台文本将被示例替换。",
         confirmLabel = "替换", dangerous = true,
-        onConfirm = { confirmSample = false; viewModel.updateText(SampleTexts.random(exclude = state.text)) },
+        onConfirm = {
+            confirmSample = false
+            clearedText = null
+            viewModel.updateText(SampleTexts.random(exclude = state.text))
+        },
         onDismiss = { confirmSample = false },
     )
     val rolesEditable = state.rolesLoadError == null
     var sheetTarget by rememberSaveable(stateSaver = RoleSheetTarget.Saver) { mutableStateOf<RoleSheetTarget?>(null) }
-    val disabledGroups = remember(state.roleGroups) { state.roleGroups.filterNot { it.enabled }.mapTo(HashSet()) { it.id } }
-    var advancedRule by remember { mutableStateOf<RoleRule?>(null) }
     val voiceNames = remember(state.voices) { state.voices.associate { it.systemName to it.displayName } }
-    val roleGroups = remember(state.roleGroups) { sortedRuleGroups(state.roleGroups) }
-    // 与角色规则页同序：先按分组顺序，再按组内 sortIndex。
-    val customRoles = remember(state.roles, roleGroups) {
-        val groupOrder = roleGroups.withIndex().associate { it.value.id to it.index }
-        state.roles.sortedWith(
-            compareBy<RoleRule> { groupOrder[it.groupId] ?: Int.MAX_VALUE }.thenBy { it.sortIndex },
-        )
-    }
     var onlyUncertain by rememberSaveable { mutableStateOf(false) }
     var showBookPicker by rememberSaveable { mutableStateOf(false) }
     val activeBook = state.bookLibrary.activeBook
-    // 选书时默认折叠自定义全局角色，减少与本书人物的混淆并让分段预览更快进入视野。
-    var customRolesExpanded by rememberSaveable(activeBook?.id) { mutableStateOf(activeBook == null) }
     val uncertainCount = state.preview.count { it.uncertain }
     // 不确定的片段清零后筛选自动关闭，避免列表空着又没有恢复入口，也避免下次悄悄只显示一部分。
     if (onlyUncertain && uncertainCount == 0 && !state.previewBusy) onlyUncertain = false
@@ -120,7 +110,8 @@ fun WorkbenchPage(state: MainUiState, viewModel: MainViewModel) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text("全局调节", fontWeight = FontWeight.SemiBold, color = Ink)
                         Text(
-                            text = "语速 ${state.speed} · 音量 ${state.volume} · 音调 ${state.pitch}，对所有角色生效",
+                            text = if (expanded) "新朗读与试听使用这些参数"
+                                else "语速 ${multiplierLabel(SynthesisParameters.globalRate(state.speed))} · 音量 ${volumeLabel(state.volume)} · 音调 ${multiplierLabel(SynthesisParameters.globalPitch(state.pitch))}",
                             style = MaterialTheme.typography.labelSmall,
                             color = Muted,
                         )
@@ -140,35 +131,31 @@ fun WorkbenchPage(state: MainUiState, viewModel: MainViewModel) {
                             FilterChip(
                                 selected = state.speed == preset,
                                 onClick = { viewModel.updateSpeed(preset) },
-                                label = { Text("$label $preset") },
+                                label = { Text("$label ${multiplierLabel(SynthesisParameters.globalRate(preset))}") },
                             )
                         }
                     }
-                    SliderRow(AppIcon.SPEED, "语速", "慢", "快", state.speed, viewModel::updateSpeed)
-                    SliderRow(AppIcon.VOLUME, "音量", "轻", "响", state.volume, viewModel::updateVolume)
-                    SliderRow(AppIcon.TUNE, "音调", "低", "高", state.pitch, viewModel::updatePitch)
-                    val pitchFactor = app.noveltts.engine.api.SynthesisParameters.globalPitch(state.pitch)
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                        Text(
-                            text = "音调倍率 ${String.format(java.util.Locale.US, "%.2fx", pitchFactor)}（25 为原声 1.00x；在线大模型音色保持原声不拉伸音调）",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Muted,
-                            modifier = Modifier.weight(1f),
-                        )
-                        if (state.pitch != 25) {
-                            TextButton(onClick = { viewModel.updatePitch(25) }) { Text("原声 25") }
-                        }
-                    }
+                    SliderRow(AppIcon.SPEED, "语速", state.speed, maximum = 100, defaultValue = 50,
+                        valueLabel = { multiplierLabel(SynthesisParameters.globalRate(it)) }, onCommit = viewModel::updateSpeed)
+                    SliderRow(AppIcon.VOLUME, "合成音量", state.volume, maximum = 50, defaultValue = 50,
+                        valueLabel = ::volumeLabel, onCommit = viewModel::updateVolume)
+                    Text("调节当前播放响度请用手机音量键。合成音量为 0% 时，新朗读和试听无声。",
+                        style = MaterialTheme.typography.labelSmall, color = Muted)
+                    SliderRow(AppIcon.TUNE, "音调", state.pitch, maximum = 75, defaultValue = 25,
+                        valueLabel = { multiplierLabel(SynthesisParameters.globalPitch(it)) }, onCommit = viewModel::updatePitch)
+                    Text("1.00× 为原声音调；MiMo 等在线音色始终保持原声。",
+                        style = MaterialTheme.typography.labelSmall, color = Muted)
                     HorizontalDivider()
                     var sourceSpeedExpanded by rememberSaveable { mutableStateOf(false) }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 44.dp)
+                            .heightIn(min = 48.dp)
                             .clickable(
                                 onClickLabel = if (sourceSpeedExpanded) "折叠分来源语速" else "展开分来源语速",
                                 role = Role.Button,
-                            ) { sourceSpeedExpanded = !sourceSpeedExpanded },
+                            ) { sourceSpeedExpanded = !sourceSpeedExpanded }
+                            .semantics { stateDescription = if (sourceSpeedExpanded) "已展开" else "已折叠" },
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
@@ -188,36 +175,28 @@ fun WorkbenchPage(state: MainUiState, viewModel: MainViewModel) {
                                 viewModel.updateOnlineServiceSpeedMultiplier(1f)
                             }) { Text("恢复 1.0x") }
                         }
-                        Text("语音包语速倍率：${String.format(java.util.Locale.US, "%.2fx", state.packSpeedMultiplier)}", style = MaterialTheme.typography.labelSmall, color = Muted)
-                        Slider(
-                            value = state.packSpeedMultiplier,
-                            onValueChange = viewModel::updatePackSpeedMultiplier,
-                            valueRange = 0.5f..2.0f,
-                            steps = 29,
-                        )
-                        Text("在线服务语速倍率：${String.format(java.util.Locale.US, "%.2fx", state.onlineServiceSpeedMultiplier)}", style = MaterialTheme.typography.labelSmall, color = Muted)
-                        Slider(
-                            value = state.onlineServiceSpeedMultiplier,
-                            onValueChange = viewModel::updateOnlineServiceSpeedMultiplier,
-                            valueRange = 0.5f..2.0f,
-                            steps = 29,
-                        )
+                        SourceSpeedSlider("语音包语速", state.packSpeedMultiplier, viewModel::updatePackSpeedMultiplier)
+                        SourceSpeedSlider("在线服务语速", state.onlineServiceSpeedMultiplier, viewModel::updateOnlineServiceSpeedMultiplier)
+                        Text("来源微调也用于系统语音和 HTTP 朗读，松手后保存。", style = MaterialTheme.typography.labelSmall, color = Muted)
                     }
-                    Text("最终倍率：全局 × 来源倍率 × 角色 × 音色默认值（三入口一致生效）；语速 0.25–4，音调 0.25–2，音量 0–1。", style = MaterialTheme.typography.labelSmall, color = Muted)
+                    Text("拖动松手后保存。继续朗读沿用原参数；要使用新参数，请停止后重新开始。", style = MaterialTheme.typography.labelSmall, color = Muted)
                 }
             }
         }
 
         item(key = "input") { Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("试听文本", fontWeight = FontWeight.SemiBold, color = Ink, modifier = Modifier.weight(1f))
+            Text("朗读文本", fontWeight = FontWeight.SemiBold, color = Ink, modifier = Modifier.weight(1f))
             if (state.text.isNotBlank()) {
-                TextButton(onClick = { viewModel.updateText("") }) {
+                TextButton(onClick = { clearedText = state.text; viewModel.updateText("") }) {
                     Text("清空")
                 }
             }
             TextButton(onClick = {
-                if (state.text.isBlank()) viewModel.updateText(SampleTexts.random()) else confirmSample = true
+                if (state.text.isBlank()) {
+                    clearedText = null
+                    viewModel.updateText(SampleTexts.random())
+                } else confirmSample = true
             }) {
                 AppIconGlyph(AppIcon.TEXT, size = 16.dp)
                 Spacer(Modifier.width(4.dp))
@@ -226,12 +205,23 @@ fun WorkbenchPage(state: MainUiState, viewModel: MainViewModel) {
         }
         OutlinedTextField(
             value = state.text,
-            onValueChange = viewModel::updateText,
+            onValueChange = { clearedText = null; viewModel.updateText(it) },
+            label = { Text("要朗读的文字") },
             placeholder = { Text("在这里输入或粘贴要朗读的文字…") },
             minLines = 3,
             maxLines = 8,
             modifier = Modifier.fillMaxWidth(),
         )
+        if (state.text.isEmpty() && clearedText != null) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("文本已清空", style = MaterialTheme.typography.bodySmall, color = Muted,
+                    modifier = Modifier.weight(1f))
+                TextButton(onClick = {
+                    clearedText?.let(viewModel::updateText)
+                    clearedText = null
+                }) { Text("撤销清空") }
+            }
+        }
         } }
 
         item(key = "current-book") {
@@ -240,14 +230,14 @@ fun WorkbenchPage(state: MainUiState, viewModel: MainViewModel) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = activeBook?.name ?: "全局角色模式",
+                            text = activeBook?.name ?: "未选择书籍 · 使用全局角色",
                             fontWeight = FontWeight.SemiBold,
                             color = Ink,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                         val subtitle = state.booksLoadError ?: if (activeBook != null) {
-                            "${activeBook.characters.size} 个人物 · ${activeBook.voicePool.size} 个池音色 · 已隔离全局角色，三入口共用"
+                            "${activeBook.characters.size} 个人物 · ${activeBook.voicePool.size} 个池音色 · 本书人物优先，全局角色补充"
                         } else {
                             "未选书，使用全局角色 · 换书请点击切换"
                         }
@@ -262,7 +252,7 @@ fun WorkbenchPage(state: MainUiState, viewModel: MainViewModel) {
                     if (state.bookLibrary.books.isNotEmpty() && bookEditable) {
                         TextButton(onClick = { showBookPicker = true }) { Text("切换") }
                     }
-                    TextButton(onClick = { viewModel.selectSection(AppSection.BOOKS) }) { Text("管理") }
+                    TextButton(onClick = { viewModel.openRoles() }) { Text("管理") }
                 }
             }
         }
@@ -270,11 +260,11 @@ fun WorkbenchPage(state: MainUiState, viewModel: MainViewModel) {
         item(key = "roles-title") {
             Column {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(if (activeBook != null) "全局朗读设置" else "朗读角色", fontWeight = FontWeight.SemiBold, color = Ink, modifier = Modifier.weight(1f))
-                    TextButton(onClick = { sheetTarget = RoleSheetTarget.New }, enabled = rolesEditable) {
-                        AppIconGlyph(AppIcon.ADD, size = 16.dp)
+                    Text("默认声音", fontWeight = FontWeight.SemiBold, color = Ink, modifier = Modifier.weight(1f))
+                    TextButton(onClick = { viewModel.openRoles(global = activeBook == null) }) {
+                        AppIconGlyph(AppIcon.PERSON, size = 16.dp)
                         Spacer(Modifier.width(4.dp))
-                        Text(if (activeBook != null) "添加全局角色" else "添加角色")
+                        Text("管理角色")
                     }
                 }
                 HorizontalDivider()
@@ -308,63 +298,6 @@ fun WorkbenchPage(state: MainUiState, viewModel: MainViewModel) {
                 onClick = { sheetTarget = RoleSheetTarget.BuiltIn(BuiltInRole.DIALOGUE) },
             )
         }
-        if (customRoles.isNotEmpty()) {
-            item(key = "roles-custom-toggle") {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 44.dp)
-                        .clickable(
-                            onClickLabel = if (customRolesExpanded) "折叠自定义全局角色" else "展开自定义全局角色",
-                            role = Role.Button,
-                        ) { customRolesExpanded = !customRolesExpanded }
-                        .padding(horizontal = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = if (activeBook != null) {
-                            "全局自定义角色（${customRoles.size}）· 选书时已隔离，切回全局模式生效"
-                        } else {
-                            "自定义角色（${customRoles.size}）"
-                        },
-                        style = MaterialTheme.typography.labelMedium,
-                        color = Muted,
-                        modifier = Modifier.weight(1f),
-                    )
-                    AppIconGlyph(
-                        if (customRolesExpanded) AppIcon.CHEVRON_UP else AppIcon.CHEVRON_DOWN,
-                        size = 16.dp,
-                        tint = Muted,
-                    )
-                }
-            }
-        }
-        if (customRolesExpanded) {
-            items(customRoles.take(MAX_CUSTOM_ROLE_ROWS), key = { "role-custom:" + it.id }) { rule ->
-                val voiceCount = rule.voiceIds.count { it.isNotBlank() }
-                RoleCard(
-                    name = rule.name,
-                    voiceLabel = voiceLabel(rule.primaryVoiceId) + if (voiceCount > 1) " 等 $voiceCount 个" else "",
-                    summary = rolePlaybackSummary(rule.speechRate, rule.speechPitch, rule.speechVolume),
-                    matchLabel = roleMatchLabel(rule) +
-                        if (rule.groupId in disabledGroups) " · 所在分组已停用，不会生效" else "",
-                    roleEnabled = rule.enabled,
-                    editable = rolesEditable,
-                    onClick = { sheetTarget = RoleSheetTarget.Custom(rule.id) },
-                    onToggle = { viewModel.toggleRole(rule, it) },
-                )
-            }
-            if (customRoles.size > MAX_CUSTOM_ROLE_ROWS) {
-                item(key = "roles-all") {
-                    TextButton(onClick = { viewModel.selectSection(AppSection.ROLES) }) {
-                        Text("查看全部角色（${customRoles.size}）")
-                        Spacer(Modifier.width(2.dp))
-                        AppIconGlyph(AppIcon.CHEVRON_RIGHT, size = 16.dp)
-                    }
-                }
-            }
-        }
-
         item(key = "preview-title") {
         SectionTitle(if (state.previewBusy) "正在更新分段预览…" else "分段预览（${state.preview.size}）")
         if (uncertainCount > 0) {
@@ -418,42 +351,14 @@ fun WorkbenchPage(state: MainUiState, viewModel: MainViewModel) {
             state = state,
             viewModel = viewModel,
             onDismiss = { sheetTarget = null },
-            onOpenAdvanced = { rule ->
-                sheetTarget = null
-                // 角色规则页留有未处理的草稿时先去处理它，否则这里打开编辑器会把那份草稿覆盖掉。
-                if (viewModel.roleDraft() != null) viewModel.selectSection(AppSection.ROLES) else advancedRule = rule
-            },
-        )
-    }
-
-    // 「高级规则…」复用角色规则页的编辑器，接线与 RolesPage 一致（含草稿保存与丢弃）。
-    advancedRule?.let { rule ->
-        RuleEditorSheet(
-            target = RuleEditorTarget.Role(rule, rule.groupId),
-            groups = roleGroups,
-            voices = state.voices,
-            roles = state.roles,
-            onDismiss = { viewModel.stopPreview(); advancedRule = null },
-            onSaveRole = { edited, newGroup ->
-                val saved = withContext(Dispatchers.IO) { viewModel.saveRole(edited, newGroup, rule) }
-                if (saved) { viewModel.clearRuleDraft(RulesKind.ROLE); viewModel.stopPreview(); advancedRule = null }
-                saved
-            },
-            onSaveReplacement = { _, _ -> false },
-            onTestRole = { text, draft, all -> withContext(Dispatchers.Default) { viewModel.testRoleMatch(text, draft, all) } },
-            onTestReplacement = { text, draft, all -> withContext(Dispatchers.Default) { viewModel.testReplacements(text, draft, all) } },
-            onPreviewVoice = { voice -> viewModel.previewVoice(voice) },
-            onStopPreview = viewModel::stopPreview,
-            onRoleDraftChange = viewModel::rememberRoleDraft,
-            onReplacementDraftChange = { _, _, _, _ -> },
-            onDiscardDraft = { viewModel.clearRuleDraft(RulesKind.ROLE) },
+            onOpenAdvanced = { sheetTarget = null; viewModel.openRoles(global = true) },
         )
     }
 }
 
 /** 朗读进度：进度条 + 「第 N/M 段 · 旁白 · 音色名」状态行。 */
 @Composable
-private fun SegmentProgress(state: MainUiState) {
+private fun SegmentProgress(state: WorkbenchUiState) {
     val total = state.totalSegments
     val index = state.currentSegmentIndex
     LinearProgressIndicator(
@@ -474,7 +379,7 @@ private fun SegmentProgress(state: MainUiState) {
     )
 }
 
-private fun segmentProgressLabel(state: MainUiState): String {
+private fun segmentProgressLabel(state: WorkbenchUiState): String {
     val total = state.totalSegments
     if (total <= 0) return ""
     val index = state.currentSegmentIndex
@@ -490,32 +395,71 @@ private fun segmentProgressLabel(state: MainUiState): String {
 private fun SliderRow(
     icon: AppIcon,
     label: String,
-    startLabel: String,
-    endLabel: String,
     value: Int,
-    onChange: (Int) -> Unit,
+    maximum: Int,
+    defaultValue: Int,
+    valueLabel: (Int) -> String,
+    onCommit: (Int) -> Unit,
 ) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        AppIconGlyph(icon, size = 18.dp, tint = Muted)
-        Spacer(Modifier.width(6.dp))
-        Text(label, fontWeight = FontWeight.SemiBold, color = Ink)
-        Spacer(Modifier.width(10.dp))
-        Text(startLabel, style = MaterialTheme.typography.labelSmall, color = Muted)
+    var draft by remember(value) { mutableStateOf(value.coerceIn(0, maximum)) }
+    val commit: (Int) -> Unit = { next ->
+        draft = next.coerceIn(0, maximum)
+        if (draft != value) onCommit(draft)
+    }
+    Column(Modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            AppIconGlyph(icon, size = 18.dp, tint = Muted)
+            Spacer(Modifier.width(6.dp))
+            Text(label, fontWeight = FontWeight.SemiBold, color = Ink, modifier = Modifier.weight(1f))
+            Text(valueLabel(draft), style = MaterialTheme.typography.labelLarge, color = Ink)
+            TextButton(
+                onClick = { commit(defaultValue) },
+                enabled = draft != defaultValue,
+                modifier = Modifier.semantics { contentDescription = "$label 恢复默认 ${valueLabel(defaultValue)}" },
+            ) { Text("重置") }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = { commit(draft - 1) }, enabled = draft > 0) {
+                AppIconGlyph(AppIcon.REMOVE, contentDescription = "减小$label")
+            }
+            Slider(
+                value = draft.toFloat(),
+                onValueChange = { draft = it.roundToInt() },
+                onValueChangeFinished = { commit(draft) },
+                valueRange = 0f..maximum.toFloat(),
+                modifier = Modifier.weight(1f).semantics {
+                    contentDescription = label
+                    stateDescription = valueLabel(draft)
+                },
+            )
+            IconButton(onClick = { commit(draft + 1) }, enabled = draft < maximum) {
+                AppIconGlyph(AppIcon.ADD, contentDescription = "增大$label")
+            }
+        }
+    }
+}
+
+private fun multiplierLabel(value: Float) = String.format(java.util.Locale.US, "%.2f×", value)
+private fun volumeLabel(value: Int): String {
+    val percent = (SynthesisParameters.globalVolume(value) * 100).roundToInt()
+    return if (percent == 0) "静音 0%" else "$percent%"
+}
+
+@Composable
+private fun SourceSpeedSlider(label: String, value: Float, onCommit: (Float) -> Unit) {
+    var draft by remember(value) { mutableStateOf(value) }
+    Column(Modifier.fillMaxWidth()) {
+        Text("$label：${multiplierLabel(draft)}", style = MaterialTheme.typography.labelMedium, color = Ink)
         Slider(
-            value = value.toFloat(),
-            onValueChange = { onChange(it.roundToInt()) },
-            valueRange = 0f..100f,
-            modifier = Modifier
-                .weight(1f)
-                .padding(horizontal = 6.dp),
-        )
-        Text(endLabel, style = MaterialTheme.typography.labelSmall, color = Muted)
-        Spacer(Modifier.width(8.dp))
-        Text(
-            text = value.toString(),
-            style = MaterialTheme.typography.labelLarge,
-            color = Ink,
-            modifier = Modifier.width(32.dp),
+            value = draft,
+            onValueChange = { draft = it },
+            onValueChangeFinished = { onCommit(draft) },
+            valueRange = 0.5f..2.0f,
+            steps = 29,
+            modifier = Modifier.fillMaxWidth().semantics {
+                contentDescription = label
+                stateDescription = multiplierLabel(draft)
+            },
         )
     }
 }

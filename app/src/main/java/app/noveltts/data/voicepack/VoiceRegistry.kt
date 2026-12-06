@@ -1,17 +1,13 @@
 package app.noveltts.data.voicepack
 
 import android.content.Context
+import app.noveltts.domain.VoiceId
 
 /**
  * 把已安装语音包转换为稳定、可用于 Android Voice 的系统音色名。
  *
- * 系统音色名格式固定为 `multitts:<packId>:<engineCode>:<voiceCode>`，
- * 系统 TTS 回调时也通过同一格式反查，避免依赖可变显示名。
- *
- * 注意：应用已改名 NovelTTS，但这个 `multitts:` 前缀**故意保留**——它会被第三方阅读器、
- * 系统设置以及本应用的已保存设置同时记住，换掉等于让所有已选音色失效。
- * 前缀迁移属于路线图 D-05 的待决策方向；当前保留 [systemName] 和 [find] 的格式。
- * 如另行批准迁移，需覆盖旧 ID 解析、持久引用、备份及外部客户端兼容。
+ * 系统音色名使用 `noveltts:<packId>:<engineCode>:<voiceCode>`。
+ * [VoiceId] 只生成主身份，查询精确匹配；后缀保持稳定，不依赖显示名。
  */
 class VoiceRegistry(
     context: Context,
@@ -155,6 +151,6 @@ class VoiceRegistry(
         private const val LOCAL_ENGINE_PREFIX = "android-"
 
         fun systemName(packId: String, engineCode: String, voiceCode: String): String =
-            "multitts:$packId:$engineCode:$voiceCode"
+            VoiceId.create(packId, engineCode, voiceCode)
     }
 }

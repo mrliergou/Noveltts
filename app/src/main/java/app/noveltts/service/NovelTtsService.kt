@@ -4,7 +4,6 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.media.AudioFormat
 import android.os.Build
 import android.speech.tts.SynthesisCallback
 import android.speech.tts.SynthesisRequest
@@ -12,24 +11,12 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.TextToSpeechService
 import android.speech.tts.Voice
 import android.util.Log
-import app.noveltts.data.cache.AudioCache
-import app.noveltts.data.config.RulesRepository
-import app.noveltts.data.config.RulesStoreException
-import app.noveltts.data.settings.SettingsStore
 import app.noveltts.data.voicepack.VoiceDescriptor
 import app.noveltts.data.voicepack.VoicePackEvents
-import app.noveltts.data.voicepack.VoicePackStore
-import app.noveltts.data.voicepack.VoiceRegistry
-import app.noveltts.domain.RuleSet
 import app.noveltts.domain.SynthesisPlanBuilder
 import app.noveltts.engine.Category
 import app.noveltts.engine.DiagnosticsLog
-import app.noveltts.engine.EngineManager
-import app.noveltts.engine.MultiSegmentSynthesizer
 import app.noveltts.engine.RetryPolicy
-import app.noveltts.engine.api.SynthesisHandle
-import app.noveltts.engine.api.SynthesisListener
-import java.io.File
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.cancel
@@ -42,24 +29,13 @@ import kotlinx.coroutines.launch
  * 系统只看到 usable=true 的音色；合成直接调用 Edge 或微软嵌入式引擎，不再转发给
  * 其他已安装 TTS。离线模型未配置许可证时保留在应用内，但不暴露给系统。
  */
-class MultiTtsService : TextToSpeechService() {
-    private val settings by lazy { SettingsStore(this) }
-    private val packStore by lazy { VoicePackStore(this) }
-    private val registry by lazy { VoiceRegistry(this, packStore) }
-    private val rules by lazy { RulesRepository(this) }
-    private val books by lazy { app.noveltts.data.config.BookRolesRepository(this) }
-    private val engines by lazy { EngineManager(this, settings) }
-    // spool 目录开启“先落盘再回放”：单段失败可换备用音色，取消时能直接丢弃半成品。
-    private val synthesizerDelegate = lazy {
-        MultiSegmentSynthesizer(
-            engines,
-            spoolDir = File(cacheDir, "spool"),
-            cacheDir = File(cacheDir, AudioCache.DIR_NAME),
-            cacheMaxMb = settings.cacheMaxMb,
-            cacheEnabled = settings.cacheEnabled,
-        )
-    }
-    private val synthesizer by synthesizerDelegate
+class NovelTtsService : TextToSpeechService() {
+    private val dependencies by lazy { app.noveltts.runtime.EntryDependencies.create(this) }
+    private val settings get() = dependencies.settings
+    private val registry get() = dependencies.registry
+    private val rules get() = dependencies.rules
+    private val books get() = dependencies.books
+    private val synthesizer get() = dependencies.synthesizer
     private val catalog by lazy { app.noveltts.data.voicepack.VoiceCatalog(load = {
         registry.voices(settings.hasLicense(), settings.localTtsEnginePackage)
     }) }
@@ -115,7 +91,7 @@ class MultiTtsService : TextToSpeechService() {
         stopGeneration.incrementAndGet()
         active?.stop()
         active = null
-        if (synthesizerDelegate.isInitialized()) runCatching { synthesizer.shutdown() }
+        runCatching { dependencies.close() }
         super.onDestroy()
     }
 
@@ -168,6 +144,8 @@ class MultiTtsService : TextToSpeechService() {
     // ---- 合成 -------------------------------------------------------------
 
     override fun onSynthesizeText(request: SynthesisRequest, callback: SynthesisCallback) {
+        val requestId = java.util.UUID.randomUUID().toString().take(8)
+        val timing = app.noveltts.engine.RequestTiming(requestId, null)
         val session = SynthesisCallbackPump()
         val generation = stopGeneration.get()
         active = session
@@ -176,9 +154,10 @@ class MultiTtsService : TextToSpeechService() {
         var completedBook: app.noveltts.domain.BookRoleProfile? = null
         var delivered = false
         var failed = false
+        var firstDelivered = false
         try {
             try {
-                lease = prepareRequest(request, session, generation) { completedBook = it }
+                lease = prepareRequest(request, session, generation, requestId) { completedBook = it }
             } catch (error: Exception) {
                 DiagnosticsLog.error(Category.SPEECH, "系统合成请求失败", error.message)
                 if (generation == stopGeneration.get()) session.fail()
@@ -186,7 +165,13 @@ class MultiTtsService : TextToSpeechService() {
             session.drain(object : SynthesisSink {
                 override val maxBufferSize get() = callback.maxBufferSize
                 override fun start(sampleRate: Int, format: Int, channels: Int) = callback.start(sampleRate, format, channels)
-                override fun audio(bytes: ByteArray, offset: Int, length: Int) = callback.audioAvailable(bytes, offset, length)
+                override fun audio(bytes: ByteArray, offset: Int, length: Int) =
+                    callback.audioAvailable(bytes, offset, length).also { result ->
+                        if (result == TextToSpeech.SUCCESS && !firstDelivered) {
+                            firstDelivered = true
+                            timing.mark("system-first-delivery")
+                        }
+                    }
                 override fun error(code: Int) { failed = true; callback.error(code) }
                 override fun done() { delivered = callback.done() == TextToSpeech.SUCCESS }
                 override fun hasFinished() = callback.hasFinished()
@@ -205,11 +190,10 @@ class MultiTtsService : TextToSpeechService() {
         }
     }
 
-    private fun prepareRequest(request: SynthesisRequest, session: SynthesisCallbackPump, generation: Long,
+    private fun prepareRequest(request: SynthesisRequest, session: SynthesisCallbackPump, generation: Long, requestId: String,
         onPrepared: (app.noveltts.domain.BookRoleProfile?) -> Unit): AutoCloseable? {
         val text = request.charSequenceText?.toString().orEmpty()
         if (text.isBlank()) { session.onComplete(); return null }
-        val requestId = java.util.UUID.randomUUID().toString().take(8)
         val rate = (request.speechRate / 100f).coerceIn(0.25f, 4f)
         val pitch = (request.pitch / 100f).coerceIn(0.25f, 2f)
         // Android applies KEY_PARAM_VOLUME to playback. Role and voice gains remain in the plan.
@@ -244,7 +228,9 @@ class MultiTtsService : TextToSpeechService() {
         }
         try {
             session.attach(synthesizer.synthesize(plan.segments, rate, pitch, volume,
-                session, options = config.options, requestId = requestId))
+                session, options = config.options, requestId = requestId,
+                lookahead = plan.segments.any { it.voice.isOnline || it.standbyVoice?.isOnline == true },
+                maxBatchChars = config.maxSegmentChars))
         } catch (error: Exception) {
             lease.close()
             throw error
@@ -291,6 +277,6 @@ class MultiTtsService : TextToSpeechService() {
     }
 
     private companion object {
-        const val TAG = "MultiTtsService"
+        const val TAG = "NovelTtsService"
     }
 }

@@ -78,7 +78,7 @@ class VoiceOverrides(private val directory: File) {
             require(values.size <= 5000) { "音色覆盖配置过多" }
             val entries = JSONObject()
             values.toSortedMap().forEach { (id, value) ->
-                require(id.startsWith("multitts:") && id.length <= 512) { "音色 ID 无效" }
+                require(id.length in 1..512 && id.none { it.isWhitespace() || it.isISOControl() }) { "音色 ID 无效" }
                 value.validate()
                 entries.put(id, JSONObject().put("alias", value.alias).put("favorite", value.favorite).put("enabled", value.enabled)
                     .put("rate", value.rate).put("pitch", value.pitch).put("volume", value.volume).put("style", value.style))
@@ -93,7 +93,7 @@ class VoiceOverrides(private val directory: File) {
             val entries = root.getJSONObject("entries")
             require(entries.length() <= 5000) { "音色覆盖配置过多" }
             return entries.keys().asSequence().associateWith { id ->
-                require(id.startsWith("multitts:") && id.length <= 512) { "音色 ID 无效" }
+                require(id.length in 1..512 && id.none { it.isWhitespace() || it.isISOControl() }) { "音色 ID 无效" }
                 val obj = entries.getJSONObject(id)
                 fun value(key: String) = if (obj.isNull(key)) null else obj.getDouble(key).toFloat()
                 VoiceOverride(if (obj.isNull("alias")) null else obj.getString("alias"), obj.getBoolean("favorite"), obj.getBoolean("enabled"), value("rate"), value("pitch"), value("volume"), if (obj.isNull("style")) null else obj.getString("style")).also { it.validate() }

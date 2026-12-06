@@ -20,7 +20,7 @@ data class SynthesisSettings(
 
 class SettingsStore(context: Context) {
     private val appContext = context.applicationContext
-    private val preferences = appContext.getSharedPreferences("multitts", Context.MODE_PRIVATE)
+    private val preferences = AppPreferences.open(appContext)
     private val secrets = SecretStore(appContext)
 
     fun claimNotificationPermissionPrompt(): Boolean = synchronized(CONFIGURATION_LOCK) {
@@ -135,6 +135,21 @@ class SettingsStore(context: Context) {
         set(value) = synchronized(CONFIGURATION_LOCK) {
             preferences.edit().putString(KEY_THEME_MODE, normalizeThemeMode(value)).apply()
         }
+
+    var themeColor: String
+        get() = synchronized(CONFIGURATION_LOCK) {
+            ThemeColor.fromStorage(preferences.getString(KEY_THEME_COLOR, null)).name
+        }
+        set(value) = synchronized(CONFIGURATION_LOCK) {
+            preferences.edit().putString(KEY_THEME_COLOR, ThemeColor.fromStorage(value).name).apply()
+        }
+
+    fun resetAppearance() = synchronized(CONFIGURATION_LOCK) {
+        preferences.edit()
+            .putString(KEY_THEME_MODE, DEFAULT_THEME_MODE)
+            .putString(KEY_THEME_COLOR, ThemeColor.DEFAULT.name)
+            .apply()
+    }
 
     /** 没写是谁说的对话怎么读，取值见 [UnattributedPolicy]；未知值回落到默认。 */
     var unattributedDialogue: String
@@ -398,7 +413,7 @@ class SettingsStore(context: Context) {
             is Int -> editor.putInt(key, value)
             is Long -> editor.putLong(key, value)
             is Float -> editor.putFloat(key, value)
-            is String -> { if (key == KEY_FORWARD_TOKEN) DiagnosticsLog.registerSensitiveValue(value); editor.putString(key, value) }
+            is String -> editor.putString(key, value)
             is Set<*> -> editor.putStringSet(key, value.filterIsInstance<String>().toSet())
             else -> throw IllegalArgumentException("Unsupported setting: $key")
         } }
@@ -503,6 +518,7 @@ class SettingsStore(context: Context) {
         private const val KEY_PACK_SPEED_MULTIPLIER = "packSpeedMultiplier"
         private const val KEY_ONLINE_SERVICE_SPEED_MULTIPLIER = "onlineServiceSpeedMultiplier"
     private const val KEY_THEME_MODE = "themeMode"
+    private const val KEY_THEME_COLOR = "themeColor"
         private const val KEY_UNATTRIBUTED_DIALOGUE = "unattributedDialogue"
         private const val KEY_NARRATOR = "narratorVoice"
         private const val KEY_DIALOGUE = "dialogueVoice"

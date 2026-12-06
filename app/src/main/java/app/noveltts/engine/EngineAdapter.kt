@@ -10,10 +10,10 @@ import app.noveltts.engine.api.SynthesisRequest
  *
  * 放在 `engine` 包而不是 `engine.api` 的原因：本接口的入参是 [VoiceDescriptor]
  * （`data.voicepack` 层的数据模型），而 `engine.api` 刻意只依赖纯 JVM 类型
- * （VoiceProfile / SynthesisRequest / SynthesisError），不反向依赖 data 层。
+ * （SynthesisRequest / SynthesisError），不反向依赖 data 层。
  * 把本接口下沉到 api 包会造成 api → data 的依赖倒置，因此留在 engine 包。
  *
- * 实现约束与 [app.noveltts.engine.api.SynthesisEngine] 一致：同一实例可以并发
+ * 同一实例可以并发
  * 创建多次合成，但音频回调互不串流；[shutdown] 之后不得再产生任何回调。
  */
 interface EngineAdapter {

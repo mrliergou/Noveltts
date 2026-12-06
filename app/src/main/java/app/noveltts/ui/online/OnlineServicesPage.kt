@@ -16,7 +16,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import app.noveltts.data.online.*
-import app.noveltts.ui.MainUiState
+import app.noveltts.ui.PacksUiState
 import app.noveltts.ui.MainViewModel
 import app.noveltts.ui.common.AppIcon
 import app.noveltts.ui.common.AppIconGlyph
@@ -29,7 +29,7 @@ import java.util.UUID
 import kotlin.math.roundToInt
 
 @Composable
-fun OnlineServicesPage(mainState: MainUiState, mainViewModel: MainViewModel,
+fun OnlineServicesPage(mainState: PacksUiState, mainViewModel: MainViewModel,
     servicesViewModel: OnlineServicesViewModel = viewModel(), initialServiceId: String? = null) {
     val state by servicesViewModel.uiState.collectAsStateWithLifecycle()
     var expanded by rememberSaveable { mutableStateOf(initialServiceId) }
@@ -38,8 +38,8 @@ fun OnlineServicesPage(mainState: MainUiState, mainViewModel: MainViewModel,
     var checking by remember { mutableStateOf<String?>(null) }
     var checkJob by remember { mutableStateOf<Job?>(null) }
     var checkMessage by remember { mutableStateOf("") }
-    LaunchedEffect(state.generation) { mainViewModel.refreshAll() }
-    LaunchedEffect(mainState.voices) { servicesViewModel.reload() }
+    LaunchedEffect(state.generation) { mainViewModel.refreshVoices() }
+    LaunchedEffect(Unit) { servicesViewModel.reload() }
 
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {

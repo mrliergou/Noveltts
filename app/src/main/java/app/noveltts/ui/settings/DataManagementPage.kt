@@ -37,7 +37,7 @@ import app.noveltts.data.config.RuleImportStrategy
 import app.noveltts.data.config.RulesImportPreview
 import app.noveltts.domain.ReplacementRule
 import app.noveltts.domain.RoleRule
-import app.noveltts.ui.MainUiState
+import app.noveltts.ui.SettingsUiState
 import app.noveltts.ui.MainViewModel
 import app.noveltts.ui.common.AppIcon
 import app.noveltts.ui.common.AppIconGlyph
@@ -57,7 +57,7 @@ import app.noveltts.data.config.RuleRecoveryCandidate
 
 /** 数据管理：备份导出 / 还原导入 / 缓存统计与清理。 */
 @Composable
-internal fun DataManagementSettings(state: MainUiState, viewModel: MainViewModel) {
+internal fun DataManagementSettings(state: SettingsUiState, viewModel: MainViewModel) {
     var includeSensitive by rememberSaveable { mutableStateOf(false) }
     var confirmSensitive by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
@@ -166,7 +166,7 @@ internal fun DataManagementSettings(state: MainUiState, viewModel: MainViewModel
             Text("选择备份文件…")
         }
         Text(
-            text = "支持 schema 1 和 2；新备份需使用支持书籍角色的版本还原。旧备份不改变现有书籍。",
+            text = "支持当前版本的备份文件；导入后先查看内容与冲突，再确认还原。",
             style = MaterialTheme.typography.labelSmall,
             color = Muted,
         )
@@ -277,7 +277,7 @@ internal fun DataManagementSettings(state: MainUiState, viewModel: MainViewModel
 @Composable
 private fun BackupRestoreSheet(
     preview: BackupRestorePreview,
-    state: MainUiState,
+    state: SettingsUiState,
     viewModel: MainViewModel,
     onApply: suspend (RuleImportStrategy, Boolean, Boolean, Map<String, String>, Boolean, Boolean) -> Result<String>,
     onDismiss: () -> Unit,

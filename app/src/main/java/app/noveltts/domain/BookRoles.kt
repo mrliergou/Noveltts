@@ -29,6 +29,20 @@ data class BookRoleProfile(
 ) {
     fun roleId(characterId: String): String = "book:$id:$characterId"
 
+    fun globalRoleId(characterId: String): String = "shared:$id:$characterId"
+
+    /** An independent draft, never a persisted runtime fallback or a shared book binding. */
+    fun globalRoleDraft(characterId: String): RoleRule {
+        val character = characters.first { it.id == characterId }
+        return RoleRule(
+            id = globalRoleId(character.id), name = character.name,
+            pattern = RoleAliases.encode(character.names),
+            voiceIds = if (character.voiceMode == BookVoiceMode.DEFAULT) emptyList()
+                else listOf(character.voiceId).filter(String::isNotBlank),
+            matchScope = RoleMatchScope.AUTO,
+        )
+    }
+
     /** Bind only unassigned pool characters. Temporary availability never changes a saved binding. */
     fun assignPending(usableIds: Set<String>): BookRoleProfile {
         val available = voicePool.filter { it in usableIds }
@@ -55,7 +69,7 @@ data class BookRoleProfile(
         return copy(characters = cleared).assignPending(usableIds)
     }
 
-    /** Selected book owns dialogue role matching exclusively; global roles are isolated while a book is active. */
+    /** Compose a request snapshot; evidence precedence is passed separately by SynthesisPlanBuilder. */
     fun withRules(global: RuleSet<RoleRule>, dialogueId: String?): RuleSet<RoleRule> {
         val groupId = "book:$id"
         val local = characters.mapIndexed { index, character ->
@@ -65,7 +79,7 @@ data class BookRoleProfile(
                 pattern = RoleAliases.encode(character.names), voiceIds = listOf(voice),
                 priority = Int.MAX_VALUE, groupId = groupId, sortIndex = index, matchScope = RoleMatchScope.AUTO)
         }
-        return RuleSet(listOf(RuleGroup(groupId, name, order = Int.MIN_VALUE)), local)
+        return RuleSet(listOf(RuleGroup(groupId, name, order = Int.MIN_VALUE)) + global.groups, local + global.items)
     }
 }
 

@@ -1,7 +1,7 @@
 package app.noveltts.domain
 
 /** Local, bounded evidence from configured names only; this does not discover characters. */
-internal class SpeakerEvidence(regexes: List<Regex?>) {
+internal class SpeakerEvidence(regexes: List<Regex?>, private val preferredRoles: Set<Int> = emptySet()) {
     data class Mention(val start: Int, val end: Int, val owners: Set<Int>) {
         val owner: Int? get() = owners.singleOrNull()
     }
@@ -35,7 +35,12 @@ internal class SpeakerEvidence(regexes: List<Regex?>) {
             }
         }
         val resolved = mutableListOf<Mention>()
-        found.sortedWith(compareBy<Mention> { it.start }.thenByDescending { it.end }).forEach { hit ->
+        // Book mentions shadow overlapping global mentions, without resolving ambiguity within either scope.
+        val preferred = found.filter { it.owner in preferredRoles }
+        val effective = found.filter { hit -> hit.owner in preferredRoles || preferred.none {
+            it.start < hit.end && hit.start < it.end
+        } }
+        effective.sortedWith(compareBy<Mention> { it.start }.thenByDescending { it.end }).forEach { hit ->
             val prior = resolved.lastOrNull()
             when {
                 prior == null || hit.start >= prior.end -> resolved += hit

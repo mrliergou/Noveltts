@@ -124,6 +124,7 @@ object BookLibraryJson {
         }
     }
     private fun voice(id: String) {
-        require(id.startsWith("multitts:") && id.length in 10..512 && id.none { it.isWhitespace() || it.isISOControl() }) { "音色 ID 无效" }
+        // Preserve unresolved references for manual selection; only the registry resolves identities.
+        require(id.length in 10..512 && id.none { it.isWhitespace() || it.isISOControl() }) { "音色 ID 无效" }
     }
 }

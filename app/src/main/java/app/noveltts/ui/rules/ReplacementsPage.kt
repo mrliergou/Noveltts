@@ -26,7 +26,7 @@ import app.noveltts.data.config.RulesImportPreview
 import app.noveltts.data.config.RulesKind
 import app.noveltts.domain.ReplacementRule
 import app.noveltts.domain.RuleGroup
-import app.noveltts.ui.MainUiState
+import app.noveltts.ui.RulesUiState
 import app.noveltts.ui.MainViewModel
 import app.noveltts.ui.common.Badge
 import app.noveltts.ui.common.ConfirmDialog
@@ -46,7 +46,7 @@ import androidx.compose.ui.geometry.Rect
 private data class ReplacementGroupDialogState(val group: RuleGroup?)
 
 @Composable
-fun ReplacementsPage(state: MainUiState, viewModel: MainViewModel) {
+fun ReplacementsPage(state: RulesUiState, viewModel: MainViewModel) {
     val editable = state.replacementsLoadError == null
     var query by rememberSaveable { mutableStateOf("") }
     var filter by rememberSaveable { mutableStateOf(RulesFilter.ALL) }
@@ -99,6 +99,7 @@ fun ReplacementsPage(state: MainUiState, viewModel: MainViewModel) {
 
     RulesPageScaffold(
         title = "替换规则",
+        showTitle = false,
         description = "长按条目拖拽排序；规则按分组顺序与组内顺序依次应用。",
         listState = listState,
         dragController = controller,

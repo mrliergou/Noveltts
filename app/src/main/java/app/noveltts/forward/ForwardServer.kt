@@ -3,22 +3,15 @@ package app.noveltts.forward
 import app.noveltts.data.voicepack.VoiceCatalog
 
 import android.content.Context
-import app.noveltts.data.cache.AudioCache
-import app.noveltts.data.config.RulesRepository
 import app.noveltts.data.settings.SettingsStore
 import app.noveltts.data.voicepack.VoiceDescriptor
-import app.noveltts.data.voicepack.VoicePackStore
-import app.noveltts.data.voicepack.VoiceRegistry
 import app.noveltts.domain.SynthesisPlanBuilder
-import app.noveltts.data.config.BookRolesRepository
 import app.noveltts.engine.Category
 import app.noveltts.engine.DiagnosticsLog
-import app.noveltts.engine.EngineManager
-import app.noveltts.engine.MultiSegmentSynthesizer
 import app.noveltts.engine.RetryPolicy
+import app.noveltts.runtime.EntryDependencies
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
-import java.io.File
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -187,12 +180,11 @@ class ForwardServer(context: Context) {
 /** Same rules, segmentation, retries and cache as system/app synthesis, without local playback. */
 internal class EngineForwardBackend(context: Context, private val settings: SettingsStore) : ForwardSynthesisBackend {
     private val app = context.applicationContext
-    private val registry = VoiceRegistry(app, VoicePackStore(app))
-    private val rules = RulesRepository(app)
-    private val books = BookRolesRepository(app)
-    private val engines = EngineManager(app, settings)
-    private val synth = MultiSegmentSynthesizer(engines, File(app.cacheDir, "spool"),
-        cacheDir = File(app.cacheDir, AudioCache.DIR_NAME))
+    private val dependencies = EntryDependencies.create(app, settings)
+    private val registry get() = dependencies.registry
+    private val rules get() = dependencies.rules
+    private val books get() = dependencies.books
+    private val synth get() = dependencies.synthesizer
     private val catalog = VoiceCatalog(load = {
         registry.voices(settings.hasLicense(), settings.localTtsEnginePackage)
     })
@@ -226,7 +218,8 @@ internal class EngineForwardBackend(context: Context, private val settings: Sett
         val handle = synchronized(synth) {
             synth.configure(RetryPolicy(config.maxRetryCount + 1), config.silenceBetweenSegmentsMs, config.options.timeoutSec)
             synth.configureCache(config.cacheEnabled, config.cacheMaxMb)
-            synth.synthesize(plan.segments, rate, pitch, volume, collector, options = config.options, requestId = context.id)
+            synth.synthesize(plan.segments, rate, pitch, volume, collector, options = config.options,
+                requestId = context.id, maxBatchChars = config.maxSegmentChars)
         }
         context.attach(handle)
         return try { collector.await(context).also {
@@ -236,5 +229,5 @@ internal class EngineForwardBackend(context: Context, private val settings: Sett
         } }
         catch (error: Exception) { handle.cancel(); throw error }
     }
-    fun shutdown() { synth.shutdown() }
+    fun shutdown() { dependencies.close() }
 }

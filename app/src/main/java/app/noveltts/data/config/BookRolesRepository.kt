@@ -196,6 +196,7 @@ class BookRolesRepository(private val directory: File) {
     }
 
     private fun write(library: BookLibrary, backupCurrent: Boolean = true): BookLibrary {
+        BookLibraryJson.validate(library)
         val next = library.copy(revision = revision())
         val text = BookLibraryJson.encode(next)
         check(directory.isDirectory || directory.mkdirs()) { "无法创建书籍配置目录" }

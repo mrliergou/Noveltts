@@ -31,7 +31,7 @@ import app.noveltts.data.voicepack.VoicePack
 import app.noveltts.data.voicepack.VoiceConnectivity
 import app.noveltts.data.voicepack.UNKNOWN_VOICE_LOCALE
 import app.noveltts.data.voicepack.VoiceCostInfo
-import app.noveltts.ui.MainUiState
+import app.noveltts.ui.PacksUiState
 import app.noveltts.ui.MainViewModel
 import app.noveltts.ui.common.AppIcon
 import app.noveltts.ui.common.AppIconGlyph
@@ -53,7 +53,7 @@ import kotlinx.coroutines.launch
 @Composable
 internal fun PackVoicesSheet(
     pack: VoicePack,
-    state: MainUiState,
+    state: PacksUiState,
     viewModel: MainViewModel,
     onDismiss: () -> Unit,
 ) {

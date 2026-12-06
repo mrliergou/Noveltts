@@ -110,8 +110,9 @@ class SpeakerDecision(val roleIndex: Int, val attribution: Attribution)
 class SpeakerAttributor(
     regexes: List<Regex?>,
     private val policy: UnattributedPolicy,
+    preferredRoles: Set<Int> = emptySet(),
 ) {
-    private val evidence = SpeakerEvidence(regexes)
+    private val evidence = SpeakerEvidence(regexes, preferredRoles)
     private var last = NONE
     private var other = NONE
     private var previousParagraphHadDialogue = false

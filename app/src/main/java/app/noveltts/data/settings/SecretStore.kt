@@ -12,12 +12,12 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * 用 Android Keystore 保存少量敏感配置。密文格式为 iv + ciphertext，
- * 只以 Base64 写入 SharedPreferences，不把许可证暴露为普通偏好。
+ * 用 Android Keystore 保存少量敏感配置。新密文带版本标记，载荷为 Base64(iv + ciphertext)。
+ * 未标记的历史密文只用旧密钥读取；普通读取不重加密，以保持账号 stamp 稳定。
  */
 class SecretStore(context: Context, preferencesName: String = PREFS) {
-    private val preferences = context.applicationContext
-        .getSharedPreferences(preferencesName, Context.MODE_PRIVATE)
+    private val preferences = if (preferencesName == PREFS) AppPreferences.open(context, PREFS)
+        else context.applicationContext.getSharedPreferences(preferencesName, Context.MODE_PRIVATE)
 
     fun encryptedValue(key: String): String? = preferences.getString(key, null)
 
@@ -29,11 +29,11 @@ class SecretStore(context: Context, preferencesName: String = PREFS) {
         }
         run {
             val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.ENCRYPT_MODE, secretKey())
+            cipher.init(Cipher.ENCRYPT_MODE, secretKey(SecretEnvelope.ALIAS, create = true))
             val encrypted = cipher.doFinal(plainText.toByteArray(Charsets.UTF_8))
             val packed = cipher.iv + encrypted
             preferences.edit()
-                .putString(key, Base64.encodeToString(packed, Base64.NO_WRAP))
+                .putString(key, SecretEnvelope.encode(Base64.encodeToString(packed, Base64.NO_WRAP)))
                 .commit().also { check(it) { "凭据写入失败" } }
         }
     }
@@ -51,12 +51,13 @@ class SecretStore(context: Context, preferencesName: String = PREFS) {
         val packed = preferences.getString(key, null) ?: return null
         synchronized(decrypted) { decrypted[packed]?.let { return it } }
         return runCatching {
-            val bytes = Base64.decode(packed, Base64.NO_WRAP)
+            val (alias, payload) = SecretEnvelope.decode(packed)
+            val bytes = Base64.decode(payload, Base64.NO_WRAP)
             if (bytes.size <= IV_BYTES) return@runCatching null
             val iv = bytes.copyOfRange(0, IV_BYTES)
             val cipherText = bytes.copyOfRange(IV_BYTES, bytes.size)
             val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.DECRYPT_MODE, secretKey(), GCMParameterSpec(128, iv))
+            cipher.init(Cipher.DECRYPT_MODE, secretKey(alias, create = false), GCMParameterSpec(128, iv))
             String(cipher.doFinal(cipherText), Charsets.UTF_8)
                 }.onFailure { DiagnosticsLog.warn(app.noveltts.engine.Category.STORAGE, "凭据解密失败，请重新配置") }
             .getOrNull()?.takeIf { it.isNotBlank() }?.also { value ->
@@ -68,13 +69,14 @@ class SecretStore(context: Context, preferencesName: String = PREFS) {
             }
     }
 
-    private fun secretKey(): SecretKey = synchronized(keyCreationLock) {
+    private fun secretKey(alias: String, create: Boolean): SecretKey = synchronized(keyCreationLock) {
         val keyStore = KeyStore.getInstance(KEYSTORE).apply { load(null) }
-        (keyStore.getEntry(ALIAS, null) as? KeyStore.SecretKeyEntry)?.let { return@synchronized it.secretKey }
+        (keyStore.getEntry(alias, null) as? KeyStore.SecretKeyEntry)?.let { return@synchronized it.secretKey }
+        check(create) { "凭据密钥不存在" }
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE)
         generator.init(
             KeyGenParameterSpec.Builder(
-                ALIAS,
+                alias,
                 KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
             )
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
@@ -88,9 +90,8 @@ class SecretStore(context: Context, preferencesName: String = PREFS) {
     private companion object {
         private val keyCreationLock = Any()
         private val decrypted = HashMap<String, String>()
-        const val PREFS = "multitts.secrets"
+        const val PREFS = AppPreferences.SECRETS
         const val KEYSTORE = "AndroidKeyStore"
-        const val ALIAS = "multitts.license"
         const val TRANSFORMATION = "AES/GCM/NoPadding"
         const val IV_BYTES = 12
     }

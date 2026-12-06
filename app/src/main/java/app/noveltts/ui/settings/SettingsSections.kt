@@ -9,10 +9,10 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
@@ -42,7 +42,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import app.noveltts.data.settings.SettingsStore
 import app.noveltts.domain.UnattributedPolicy
-import app.noveltts.ui.MainUiState
+import app.noveltts.ui.SettingsUiState
 import app.noveltts.ui.MainViewModel
 import app.noveltts.ui.common.AppIcon
 import app.noveltts.ui.common.AppIconGlyph
@@ -54,10 +54,9 @@ import app.noveltts.ui.common.FilterChipRow
 import app.noveltts.ui.common.VoiceField
 import app.noveltts.ui.common.formatSize
 import app.noveltts.ui.theme.Accent
+import app.noveltts.ui.theme.AppearanceSelector
 import app.noveltts.ui.theme.Ink
 import app.noveltts.ui.theme.Muted
-import app.noveltts.ui.theme.ThemeMode
-import app.noveltts.ui.theme.ThemeModeSelector
 import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
 
@@ -65,97 +64,75 @@ import kotlinx.coroutines.launch
 private data class SettingsEntry(
     val page: SettingsDetailPage,
     val icon: AppIcon,
-    val title: String,
     val subtitle: String,
 )
 
-/** 设置首页直接切换主题，其他选项按入口进入详情。 */
+/** A grouped index exposes summaries; complete tasks open as ordinary pages. */
 @Composable
-internal fun SettingsIndexPage(state: MainUiState, onThemeMode: (ThemeMode) -> Unit, onOpenServices: () -> Unit, onOpen: (SettingsDetailPage) -> Unit) {
-    val entries = listOf(
-        SettingsEntry(
-            page = SettingsDetailPage.READING,
-            icon = AppIcon.VOICE,
-            title = "朗读与分段",
-            subtitle = readingSummary(state),
-        ),
-        SettingsEntry(
-            page = SettingsDetailPage.SYNTHESIS,
-            icon = AppIcon.WIFI,
-            title = "合成参数与 Edge 端点",
-            subtitle = synthesisSummary(state),
-        ),
-        SettingsEntry(
-            page = SettingsDetailPage.BACKGROUND_MUSIC,
-            icon = AppIcon.MUSIC,
-            title = "背景音乐与试听",
-            subtitle = backgroundMusicSummary(state),
-        ),
-        SettingsEntry(
-            page = SettingsDetailPage.EXTERNAL_CALL,
-            icon = AppIcon.EXTERNAL,
-            title = "Legado HTTP 转发",
-            subtitle = externalCallSummary(state),
-        ),
-        SettingsEntry(
-            page = SettingsDetailPage.DATA,
-            icon = AppIcon.UPLOAD,
-            title = "备份、还原与缓存",
-            subtitle = "备份导出 / 还原导入 · 缓存 " + formatSize(state.cacheBytes) + " / " + state.cacheFileCount + " 个文件",
-        ),
-        SettingsEntry(
-            page = SettingsDetailPage.INTEGRATION,
-            icon = AppIcon.GEAR,
-            title = "许可证与系统语音",
-            subtitle = integrationSummary(state),
-        ),
+internal fun SettingsIndexPage(state: SettingsUiState, onOpenServices: () -> Unit, onOpen: (SettingsDetailPage) -> Unit) {
+    val reading = listOf(
+        SettingsEntry(SettingsDetailPage.READING, AppIcon.VOICE, readingSummary(state)),
+        SettingsEntry(SettingsDetailPage.PROFILES, AppIcon.BOOK, "${state.readingProfiles.size} 个方案 · 保存或切换朗读配置"),
+        SettingsEntry(SettingsDetailPage.BACKGROUND_MUSIC, AppIcon.MUSIC, backgroundMusicSummary(state)),
     )
     Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
-        Text(
-            text = "设置",
-            style = MaterialTheme.typography.headlineSmall,
-            fontWeight = FontWeight.Bold,
-            color = Ink,
-        )
-        SectionCard {
-            SectionTitle("主题模式")
-            ThemeModeSelector(state.themeMode, onThemeMode)
-            Text("立即生效 · 跟随系统会自动切换明暗", style = MaterialTheme.typography.bodySmall, color = Muted)
-        }
-        entries.forEach { entry ->
-            SectionCard {
-                SettingsEntryRow(
-                    icon = entry.icon,
-                    title = entry.title,
-                    subtitle = entry.subtitle,
-                    onClick = { onOpen(entry.page) },
-                )
+        SettingsGroup("个性化") {
+            SettingsEntryRow(AppIcon.GEAR, "外观", "${state.themeMode.label} · ${state.themeColor.label}") {
+                onOpen(SettingsDetailPage.APPEARANCE)
             }
         }
-        SectionCard {
-            SettingsEntryRow(icon = AppIcon.GLOBE, title = "在线服务", subtitle = "MiMo · 连接账号、自动载入音色与参数", onClick = onOpenServices)
+        SettingsGroup("朗读") {
+            reading.forEachIndexed { index, entry ->
+                if (index > 0) SettingsRowDivider()
+                SettingsEntryRow(entry.icon, entry.page.title, entry.subtitle) { onOpen(entry.page) }
+            }
+        }
+        SettingsGroup("连接与声音") {
+            SettingsEntryRow(AppIcon.GLOBE, "在线服务", "账号连接、音色与参数", onOpenServices)
+            SettingsRowDivider()
+            SettingsEntryRow(AppIcon.EXTERNAL, SettingsDetailPage.EXTERNAL_CALL.title, externalCallSummary(state)) {
+                onOpen(SettingsDetailPage.EXTERNAL_CALL)
+            }
+            SettingsRowDivider()
+            SettingsEntryRow(AppIcon.VOICE, SettingsDetailPage.INTEGRATION.title, integrationSummary(state)) {
+                onOpen(SettingsDetailPage.INTEGRATION)
+            }
+        }
+        SettingsGroup("数据与高级") {
+            SettingsEntryRow(AppIcon.UPLOAD, SettingsDetailPage.DATA.title, "备份与还原 · 缓存 ${formatSize(state.cacheBytes)}") {
+                onOpen(SettingsDetailPage.DATA)
+            }
+            SettingsRowDivider()
+            SettingsEntryRow(AppIcon.WIFI, SettingsDetailPage.SYNTHESIS.title, synthesisSummary(state)) {
+                onOpen(SettingsDetailPage.SYNTHESIS)
+            }
         }
     }
 }
 
-/** 外观：主题模式三选一，切换立即生效并持久化。 */
 @Composable
-internal fun AppearanceSettings(state: MainUiState, viewModel: MainViewModel) {
-    SectionTitle("主题模式")
-    SectionCard {
-        Text(
-            text = "白天固定浅色；夜间固定深色；跟随系统按系统的深色开关自动切换。",
-            style = MaterialTheme.typography.bodySmall,
-            color = Muted,
-        )
-        ThemeModeSelector(state.themeMode, viewModel::setThemeMode)
+private fun SettingsGroup(title: String, content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(title, Modifier.padding(start = 12.dp), style = MaterialTheme.typography.labelLarge, color = Muted)
+        androidx.compose.material3.Surface(
+            shape = androidx.compose.foundation.shape.RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+        ) { Column(Modifier.fillMaxWidth(), content = content) }
     }
+}
+
+@Composable
+private fun SettingsRowDivider() {
+    androidx.compose.material3.HorizontalDivider(Modifier.padding(start = 54.dp), color = MaterialTheme.colorScheme.outlineVariant)
+}
+/** 外观与顶栏共用即时选择器。 */
+@Composable
+internal fun AppearanceSettings(state: SettingsUiState, viewModel: MainViewModel) {
+    AppearanceSelector(state.themeMode, state.themeColor,
+        viewModel::setThemeMode, viewModel::setThemeColor, viewModel::resetAppearance)
     Text(
         text = "切换立即生效，无需重启；主题设置会随备份一起迁移。",
         style = MaterialTheme.typography.labelSmall,
@@ -163,25 +140,25 @@ internal fun AppearanceSettings(state: MainUiState, viewModel: MainViewModel) {
     )
 }
 
-private fun readingSummary(state: MainUiState): String {
+private fun readingSummary(state: SettingsUiState): String {
     val voice = state.voices.firstOrNull { it.systemName == state.systemVoiceId }?.displayName
     return "标点过滤 " + (if (state.punctuationFilter) "开" else "关") +
         " · " + (voice ?: "跟随系统") +
         " · 静音 " + state.silenceBetweenSegmentsMs + " ms"
 }
 
-private fun synthesisSummary(state: MainUiState): String =
+private fun synthesisSummary(state: SettingsUiState): String =
     "重试 " + state.maxRetryCount + " 次 · 超时 " + state.requestTimeoutSec + " 秒 · 单段 " + state.maxSegmentChars + " 字"
 
 /** 背景音乐在界面上的真实状态：朗读开始时自动播放，停止朗读后停止。 */
-private fun backgroundMusicStatus(state: MainUiState): String = when {
+private fun backgroundMusicStatus(state: SettingsUiState): String = when {
     !state.bgmEnabled -> "未启用：打开开关后，朗读时自动播放所选音乐。"
     state.bgmUri.isBlank() -> "未选择文件：请在下方选取一个音频文件。"
     state.isSpeaking -> "朗读中：背景音乐正在播放。"
     else -> "朗读开始时自动播放，停止朗读后停止。"
 }
 
-private fun backgroundMusicSummary(state: MainUiState): String = if (!state.bgmEnabled) {
+private fun backgroundMusicSummary(state: SettingsUiState): String = if (!state.bgmEnabled) {
     "已关闭 · 朗读时不会播放"
 } else {
     "音量 " + state.bgmVolume + "%" +
@@ -189,43 +166,14 @@ private fun backgroundMusicSummary(state: MainUiState): String = if (!state.bgmE
         (if (state.bgmDuck) " · 朗读时压低" else "")
 }
 
-private fun externalCallSummary(state: MainUiState): String = when {
+private fun externalCallSummary(state: SettingsUiState): String = when {
     !state.forwardEnabled -> "未启用 · 打开后会监听本机端口"
     state.forwardRunning -> "运行中 · " + state.forwardBind + ":" + state.forwardPort
     else -> "已启用但未运行 · 请检查端口占用或访问令牌"
 }
 
-private fun integrationSummary(state: MainUiState): String =
+private fun integrationSummary(state: SettingsUiState): String =
     (if (state.licenseConfigured) "许可证已配置" else "许可证未配置") + " · 系统语音设置"
-
-/** 二级页顶部：返回 + 标题。 */
-@Composable
-internal fun SettingsDetailHeader(title: String, onBack: () -> Unit) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        TextButton(
-            onClick = onBack,
-            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-        ) {
-            AppIconGlyph(
-                icon = AppIcon.ARROW_BACK,
-                size = 18.dp,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.padding(end = 4.dp),
-            )
-            Text(text = "返回", color = MaterialTheme.colorScheme.primary)
-        }
-        Text(
-            text = title,
-            style = MaterialTheme.typography.titleLarge,
-            fontWeight = FontWeight.Bold,
-            color = Ink,
-        )
-    }
-}
 
 /** 一级列表的入口行：标题 / 副标题 / chevron。 */
 @Composable
@@ -233,7 +181,9 @@ internal fun SettingsEntryRow(icon: AppIcon, title: String, subtitle: String, on
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick),
+            .heightIn(min = 72.dp)
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -265,7 +215,7 @@ internal fun ToggleSettingRow(
     enabled: Boolean = true,
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth().toggleable(
+        modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).toggleable(
             value = checked,
             enabled = enabled,
             role = Role.Switch,
@@ -328,18 +278,11 @@ internal fun SliderSettingRow(
 
 /** 朗读行为：标点过滤 / 系统默认音色 / 段间静音。 */
 @Composable
-internal fun ReadingBehaviorSettings(state: MainUiState, viewModel: MainViewModel) {
-    val experimentReport = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let(viewModel::importFirstSegmentEvidence) }
+internal fun ReadingBehaviorSettings(state: SettingsUiState, viewModel: MainViewModel) {
     BackgroundNotificationPermission(showSetting = true)
-    ReadingProfilesSection(state, viewModel)
     SectionCard {
         ToggleSettingRow("锁屏持续朗读", state.keepAwake, viewModel::setKeepAwake,
-            subtitle = "仅活动朗读期间每 10 分钟续期唤醒锁；暂停、结束或停止立即释放。默认关闭。")
-    }
-    SectionCard {
-        ToggleSettingRow("首段 ≤96 字实验", state.firstSegmentEnabled, viewModel::setFirstSegmentExperiment,
-            subtitle = "默认关闭；仅匹配报告里的设备、音色 ID、后端/内容版本和最终参数时生效。需至少 30 组配对，中位数改善 10%，P95 不变差，取消续读通过。", enabled = state.firstSegmentReady)
-        TextButton(onClick = { experimentReport.launch(arrayOf("application/json", "text/plain")) }) { Text("导入首音配对测量报告") }
+            subtitle = "保持锁屏后的连续朗读；暂停或停止时结束。默认关闭。")
     }
     SectionTitle("朗读行为")
     SectionCard {
@@ -392,7 +335,7 @@ internal fun ReadingBehaviorSettings(state: MainUiState, viewModel: MainViewMode
 
 /** 合成与网络：重试 / 超时 / 单段字符 / Edge 端点。 */
 @Composable
-internal fun SynthesisNetworkSettings(state: MainUiState, viewModel: MainViewModel) {
+internal fun SynthesisNetworkSettings(state: SettingsUiState, viewModel: MainViewModel) {
     SectionTitle("合成参数")
     SectionCard {
         SliderSettingRow(
@@ -456,11 +399,27 @@ internal fun SynthesisNetworkSettings(state: MainUiState, viewModel: MainViewMod
         Text("本地 TTS 桥接暂未开放", color = Ink)
         Text("普通语音包的注册链路尚未闭合，历史包名配置已保留。当前可用后端为 Edge 在线和 Microsoft Embedded。", color = Muted)
     }
+    SettingsEntryRow(AppIcon.GEAR, "实验功能", "首段优化与测量报告") {
+        viewModel.openSettingsDetail(SettingsDetailPage.EXPERIMENTS)
+    }
+}
+
+@Composable
+internal fun ExperimentalReadingSettings(state: SettingsUiState, viewModel: MainViewModel) {
+    val report = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let(viewModel::importFirstSegmentEvidence)
+    }
+    Text("实验功能默认关闭，日常朗读无需配置。", style = MaterialTheme.typography.bodyMedium, color = Muted)
+    SectionCard {
+        ToggleSettingRow("首段 ≤96 字实验", state.firstSegmentEnabled, viewModel::setFirstSegmentExperiment,
+            subtitle = "仅在导入的配对测量报告与当前设备、音色及参数匹配时可用。", enabled = state.firstSegmentReady)
+        TextButton(onClick = { report.launch(arrayOf("application/json", "text/plain")) }) { Text("导入首音配对测量报告") }
+    }
 }
 
 /** 背景音乐：跟随朗读开始/结束播放，只在本应用内朗读时生效（系统 TTS 调用不播放）。 */
 @Composable
-internal fun BackgroundMusicSettings(state: MainUiState, viewModel: MainViewModel) {
+internal fun BackgroundMusicSettings(state: SettingsUiState, viewModel: MainViewModel) {
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) viewModel.setBgmUri(uri)
     }
@@ -554,7 +513,7 @@ internal fun BackgroundMusicSettings(state: MainUiState, viewModel: MainViewMode
 
 /** Apply a complete configuration draft; retain it after a failed bind or commit. */
 @Composable
-internal fun ExternalCallSettings(state: MainUiState, viewModel: MainViewModel) {
+internal fun ExternalCallSettings(state: SettingsUiState, viewModel: MainViewModel) {
     BackgroundNotificationPermission(showSetting = true)
     val context = LocalContext.current
     val scope = androidx.compose.runtime.rememberCoroutineScope()
@@ -616,7 +575,7 @@ internal fun ExternalCallSettings(state: MainUiState, viewModel: MainViewModel) 
 /** 系统集成：离线许可证 + 系统语音设置 + 清空最近文本。 */
 @Composable
 internal fun SystemIntegrationSettings(
-    state: MainUiState,
+    state: SettingsUiState,
     viewModel: MainViewModel,
     onOpenSystemSpeechSettings: () -> Unit,
 ) {

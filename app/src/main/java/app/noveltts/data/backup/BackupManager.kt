@@ -76,7 +76,7 @@ data class BackupRestorePreview(
  * 单元测试可以直接调用 [exportJson] / [parse] / [previewRestore]。
  */
 object BackupManager {
-    /** 当前备份格式版本；还原时高于它的文件一律拒绝。 */
+    /** 当前备份格式版本；还原不自动升级旧版备份。 */
     const val SCHEMA = 2
 
     /** 备份文件上限，避免一次读进超大文件。 */
@@ -100,6 +100,7 @@ object BackupManager {
         "systemVoice" to SettingType.STRING,
         "compatibilityProxy" to SettingType.BOOLEAN,
         "themeMode" to SettingType.STRING,
+        "themeColor" to SettingType.STRING,
         "unattributedDialogue" to SettingType.STRING,
         "maxRetryCount" to SettingType.INT,
         "requestTimeoutSec" to SettingType.INT,
@@ -180,6 +181,7 @@ object BackupManager {
         val schema = root.optInt("schema", -1)
         require(schema >= 1) { "备份文件的 schema 无效：$schema" }
         require(schema <= SCHEMA) { "备份来自更新版本（schema $schema），当前仅支持 $SCHEMA" }
+        require(schema == SCHEMA) { "不再支持旧版备份（schema $schema），请使用 schema $SCHEMA 的备份或重新配置" }
 
         val roles = root.optJSONArray("roles") ?: throw IllegalArgumentException("备份缺少 roles 数组")
         val replacements = root.optJSONArray("replacements")

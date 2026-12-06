@@ -20,7 +20,7 @@ import app.noveltts.data.voicepack.removeVisibleVoices
 import app.noveltts.domain.BookCharacter
 import app.noveltts.domain.BookRoleProfile
 import app.noveltts.domain.BookVoiceMode
-import app.noveltts.ui.MainUiState
+import app.noveltts.ui.BooksUiState
 import app.noveltts.ui.MainViewModel
 import app.noveltts.ui.common.*
 import app.noveltts.ui.theme.Muted
@@ -29,7 +29,7 @@ import java.util.UUID
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun BookEditorSheet(kind: String, expected: BookRoleProfile, fingerprint: String, recoveryCount: Int,
-    state: MainUiState, viewModel: MainViewModel, onDismiss: () -> Unit) {
+    state: BooksUiState, viewModel: MainViewModel, onDismiss: () -> Unit) {
     val original = expected.characters.firstOrNull()
     val initialName = if (kind == "new") "" else if (kind == "character") original?.name.orEmpty() else expected.name
     val initialAliases = original?.aliases?.joinToString("\n").orEmpty()
@@ -245,7 +245,7 @@ internal fun BookEditorSheet(kind: String, expected: BookRoleProfile, fingerprin
                     }
                 }
                 when (kind) {
-                    "deleteBook" -> item { Text("删除「${expected.name}」的声音池与全部人物；若为当前书籍，回到全局角色模式。相关定向替换规则保留但不再命中。") }
+                    "deleteBook" -> item { Text("删除「${expected.name}」的声音池与全部人物；若为当前书籍，改为仅使用全局角色。已加入全局的副本保留；本书人物的定向替换引用保留但不再命中。") }
                     "deleteCharacter" -> item { Text("删除「${original?.name}」及其别名和绑定。相关定向替换规则保留但不再命中。") }
                     "recover" -> item { Text("用本机上一次保存的备份恢复全部书籍（$recoveryCount 本），包括备份中的当前书籍选择。现文件另存保留；对下一次新朗读生效。") }
                     "merge" -> {

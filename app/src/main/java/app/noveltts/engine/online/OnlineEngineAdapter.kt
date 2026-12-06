@@ -69,7 +69,10 @@ internal class OnlineEngineAdapter(
         val done = AtomicBoolean(false)
         val current = AtomicReference<Call?>()
         fun fail(code: Int, message: String) {
-            if (done.compareAndSet(false, true) && !closed) listener.onError(code, message)
+            if (done.compareAndSet(false, true) && !closed) {
+                if (cfg.auth == "mimo-key") request.timing.failure("mimo-error-$code")
+                listener.onError(code, message)
+            }
         }
         val handle = object : SynthesisHandle {
             override fun cancel() {
@@ -89,9 +92,14 @@ internal class OnlineEngineAdapter(
                 checkActive()
                 val remaining = request.remainingTimeoutMillis() ?: ((cfg.timeoutSec ?: request.options?.timeoutSec ?: 30) * 1000L)
                 val timeout = cfg.timeoutSec?.let { minOf(remaining, it * 1000L) } ?: remaining
-                val requestClient = if (cfg.timeoutSec == null) client else client.newBuilder()
-                    .readTimeout(timeout.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
-                    .writeTimeout(timeout.coerceAtLeast(1L), TimeUnit.MILLISECONDS).build()
+                val requestClient = client.newBuilder().apply {
+                    if (cfg.timeoutSec != null) {
+                        readTimeout(timeout.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
+                        writeTimeout(timeout.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
+                    }
+                    if (cfg.auth == "mimo-key") eventListener(MimoNetworkTiming(request.timing))
+                }.build()
+                if (cfg.auth == "mimo-key") request.timing.enter("mimo-http")
                 val call = requestClient.newCall(http)
                 call.timeout().timeout(timeout.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
                 current.set(call)
@@ -110,6 +118,7 @@ internal class OnlineEngineAdapter(
             }
             try {
                 checkActive()
+                if (cfg.auth == "mimo-key") request.timing.enter("mimo-credential")
                 var secret = if (cfg.auth == "none") null else credential(descriptor)
                 var refreshed = false
                 while (!done.get() && !closed) {
@@ -118,7 +127,9 @@ internal class OnlineEngineAdapter(
                         fail(401, "账号已变更或需要重新连接")
                         break
                     }
+                    if (cfg.auth == "mimo-key") request.timing.enter("mimo-budget-check")
                     val blocked = budgetCheck(descriptor, secret)
+                    if (cfg.auth == "mimo-key") request.timing.mark("mimo-budget-done")
                     if (blocked != null) {
                         fail(SynthesisError.SERVICE_ACCESS, blocked)
                         break
@@ -148,8 +159,41 @@ internal class OnlineEngineAdapter(
                         }
                         val body = response.body ?: throw IOException()
                         if (cfg.auth == "mimo-key") {
-                            val decoded = MimoSpeech.decodeWithUsage(body, request.volume, ::checkActive)
+                            if (MimoSpeech.supportsStreaming(cfg)) {
+                                if (body.contentType()?.subtype != "event-stream")
+                                    throw MimoSpeech.Failure(SynthesisError.UNSUPPORTED_AUDIO, "MiMo 未返回流式音频")
+                                var started = false
+                                val processor = PcmSpeedProcessor.Stream(request.rate, request.volume, ::checkActive) { pcm ->
+                                    checkActive()
+                                    if (!accountCurrent(descriptor)) throw MimoSpeech.Failure(401, "账号已变更")
+                                    if (!started) {
+                                        started = true
+                                        listener.onStart(24_000, AudioFormat.ENCODING_PCM_16BIT, 1)
+                                    }
+                                    checkActive()
+                                    request.timing.mark("mimo-output-first")
+                                    listener.onAudio(pcm, 0, pcm.size)
+                                }
+                                val tokens = MimoStream.decode(body, request.timing, ::checkActive) { pcm ->
+                                    request.timing.enter("mimo-speed")
+                                    processor.append(pcm)
+                                }
+                                request.timing.enter("mimo-speed-finish")
+                                processor.finish()
+                                checkActive()
+                                if (!accountCurrent(descriptor)) throw MimoSpeech.Failure(401, "账号已变更")
+                                usageRecord(descriptor, request.text.length, tokens)
+                                if (done.compareAndSet(false, true)) {
+                                    request.timing.enter("mimo-complete")
+                                    if (!request.voiceCheck) report(descriptor, 200)
+                                    listener.onComplete()
+                                }
+                                return@use
+                            }
+                            request.timing.enter("mimo-full-decode")
+                            val decoded = MimoSpeech.decodeWithUsage(body, request.volume, ::checkActive, request.timing)
                             // Only time-scale speech rate locally; keep native pitch to avoid formant distortion.
+                            request.timing.enter("mimo-speed")
                             val processed = PcmSpeedProcessor.process(decoded.pcm, request.rate, 1f, ::checkActive)
                             usageRecord(descriptor, request.text.length, decoded.totalTokens)
                             deliver(processed)
@@ -198,7 +242,10 @@ internal class OnlineEngineAdapter(
                 fail(e.status, e.message ?: "百度合成失败")
             } catch (e: ResourceLimitException) { fail(SynthesisError.RESOURCE_LIMIT, "在线音频超过资源上限") }
             catch (e: OutOfMemoryError) { fail(SynthesisError.RESOURCE_LIMIT, "在线音频内存不足") }
-            catch (e: Exception) { fail(SynthesisError.NETWORK_FAILED, "在线语音请求、授权或解码失败") }
+            catch (e: Exception) {
+                if (cfg.auth == "mimo-key" && !done.get()) request.timing.failure("mimo-exception-${e.javaClass.simpleName}")
+                fail(SynthesisError.NETWORK_FAILED, "在线语音请求、授权或解码失败")
+            }
             finally {
                 current.set(null)
                 synchronized(active) { active.remove(handle) }

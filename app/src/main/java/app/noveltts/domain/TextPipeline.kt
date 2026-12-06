@@ -31,6 +31,7 @@ object TextPipeline {
         replacementGroups: List<RuleGroup> = emptyList(),
         maxSegmentChars: Int = DEFAULT_MAX_SEGMENT_CHARS,
         unattributedPolicy: UnattributedPolicy = UnattributedPolicy.DEFAULT,
+        preferredRoleIds: List<String> = emptyList(),
     ): TextPipelineResult = build(
         text = text,
         builtInRoles = BuiltInRoleSettings().withVoices(narratorVoiceId, dialogueVoiceId),
@@ -41,6 +42,7 @@ object TextPipeline {
         replacementGroups = replacementGroups,
         maxSegmentChars = maxSegmentChars,
         unattributedPolicy = unattributedPolicy,
+        preferredRoleIds = preferredRoleIds,
     )
 
     fun build(
@@ -53,16 +55,19 @@ object TextPipeline {
         replacementGroups: List<RuleGroup> = emptyList(),
         maxSegmentChars: Int = DEFAULT_MAX_SEGMENT_CHARS,
         unattributedPolicy: UnattributedPolicy = UnattributedPolicy.DEFAULT,
+        preferredRoleIds: List<String> = emptyList(),
     ): TextPipelineResult {
         if (text.length > 1_000_000) throw PipelineLimitException("输入文本超过上限（1000000 字符）")
         return requireNotNull(RuleRuntime.execute(RuleWork(text, builtInRoles, roles.map { it.copy(voiceIds = it.voiceIds.toList()) }, replacements.toList(),
-            filterPurePunctuation, roleGroups.toList(), replacementGroups.toList(), maxSegmentChars, unattributedPolicy)).pipeline)
+            filterPurePunctuation, roleGroups.toList(), replacementGroups.toList(), maxSegmentChars, unattributedPolicy,
+            preferredRoleIds = preferredRoleIds.toList())).pipeline)
     }
 
     internal fun buildLocal(
         text: String, builtInRoles: BuiltInRoleSettings, roles: List<RoleRule>, replacements: List<ReplacementRule>,
         filterPurePunctuation: Boolean, roleGroups: List<RuleGroup>, replacementGroups: List<RuleGroup>,
         maxSegmentChars: Int, unattributedPolicy: UnattributedPolicy,
+        preferredRoleIds: List<String> = emptyList(),
     ): TextPipelineResult {
         if (text.length > 1_000_000) throw PipelineLimitException("输入文本超过上限（1000000 字符）")
         val budget = ReplacementBudget()
@@ -87,7 +92,8 @@ object TextPipeline {
         val (autoRoles, scopedRoles) = activeRoles(roles, roleGroups).partition { it.matchScope == RoleMatchScope.AUTO }
         val scopedMatcher = RoleMatcher(scopedRoles, issues)
         val autoMatcher = RoleMatcher(autoRoles, issues)
-        val attributor = SpeakerAttributor(autoMatcher.regexes, unattributedPolicy)
+        val preferred = autoRoles.indices.filterTo(HashSet()) { autoRoles[it].id in preferredRoleIds }
+        val attributor = SpeakerAttributor(autoMatcher.regexes, unattributedPolicy, preferred)
         val segments = mutableListOf<PipelineSegment>()
 
         val paragraphs = SpeakerAttributor.paragraphs(transformed, quotePairs)

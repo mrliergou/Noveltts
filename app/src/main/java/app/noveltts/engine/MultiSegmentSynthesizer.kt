@@ -35,8 +35,8 @@ data class PlannedSegment(
  *
  * 两种工作模式：
  * - [spoolDir] 为 null（默认）：逐块把引擎输出的音频直接转发给 listener，与旧行为一致。
- * - [spoolDir] 非 null：每段先落到临时 PCM 文件，校验 24k/PCM16/单声道后再回放；
- *   失败时按 [retryPolicy] 重试同音色或换备用音色。spool 文件在 finally 中删除。
+ * - [spoolDir] 非 null：每段落到有上限的临时 PCM 文件；官方 MiMo 边写边读，其他后端整段回放。
+ *   未交付的失败按 [retryPolicy] 重试或换声；增量交付后不重放。spool 文件在 finally 中删除。
  *
  * 音频缓存（[cacheDir] 非 null 且 [cacheEnabled]）：每段合成前先查缓存，命中就直接回放
  * 缓存 PCM、不调用引擎；合成成功且本次未被取消才写回缓存。缓存只是旁路，不改变既有的
@@ -78,11 +78,15 @@ class MultiSegmentSynthesizer(
         Thread(runnable, "noveltts-plan").apply { isDaemon = true }
     }
 
-    /** 预取线程：只在 lookahead 朗读时才创建，系统 TTS 与 HTTP 转发用不到。 */
+    /** 预取线程：应用内整篇朗读和系统 TTS 在线请求按需创建。 */
     private val prefetchExecutor = lazy {
         Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "noveltts-prefetch").apply { isDaemon = true }
         }
+    }
+
+    private val deadlines = Executors.newSingleThreadScheduledExecutor { runnable ->
+        Thread(runnable, "noveltts-spool-deadline").apply { isDaemon = true }
     }
 
     /** 运行期调整重试策略、段间静音与单段超时：设置页改完对下一次朗读立即生效，不需要重建合成器。 */
@@ -126,19 +130,40 @@ class MultiSegmentSynthesizer(
         requestId: String = java.util.UUID.randomUUID().toString().take(8),
         /** 当前段回放期间提前备好下一段（只对 spool 模式的多段任务生效）。 */
         lookahead: Boolean = false,
+        /** Online short sentences only; zero keeps individual requests for controlled comparisons. */
+        maxBatchChars: Int = OnlineSynthesisBatches.MAX_CHARS,
     ): SynthesisHandle {
         val capturedOptions = options ?: engines?.requestOptions()
-        val job = Job(segments.toList(), rate, pitch, volume, listener, onProgress, spoolDir,
-            onPlayback, retryPolicy, silenceMs, spoolTimeoutMs, capturedOptions, cache?.enabled == true,
+        val originalSegments = segments.toList()
+        val batches = OnlineSynthesisBatches.build(originalSegments, maxBatchChars)
+        val progress = onProgress?.let { delegate -> SegmentProgressListener { index, _, text ->
+            delegate.onSegmentStart(batches[index].sourceIndices.first, originalSegments.size, text)
+        } }
+        val playback = onPlayback?.let { delegate -> object : SegmentPlaybackListener {
+            override fun onVoiceSelected(index: Int, voice: VoiceDescriptor, fallbackReason: String?) {
+                delegate.onVoiceSelected(batches[index].sourceIndices.first, voice, fallbackReason)
+            }
+            override fun onPlaybackStart(index: Int) {
+                val range = batches[index].sourceIndices
+                delegate.onPlaybackRangeStart(range.first, range.last)
+            }
+            override fun onPlaybackComplete(index: Int) {
+                delegate.onPlaybackComplete(batches[index].sourceIndices.last)
+            }
+        } }
+        val job = Job(batches.map { it.planned }, rate, pitch, volume, listener, progress, spoolDir,
+            playback, retryPolicy, silenceMs, spoolTimeoutMs, capturedOptions, cache?.enabled == true,
             segments.flatMap { listOfNotNull(it.voice, it.standbyVoice) }.distinctBy { it.systemName }.associate { voice -> voice.systemName to
                 if (engines != null && capturedOptions != null) engines.cacheRevision(voice, capturedOptions) else voice.contentRevision }, requestId,
-            lookahead && spoolDir != null && segments.size > 1)
+            lookahead && spoolDir != null && batches.size > 1)
+        DiagnosticsLog.debug(Category.SPEECH, "请求 $requestId 批次规划",
+            "${segments.size} 原片段 → ${batches.size} 合成批次 · lookahead=${job.lookahead}")
         jobs.add(job)
         val handle = object : SynthesisHandle {
             override fun cancel() {
                 if (!job.cancelled.compareAndSet(false, true)) return
                 DiagnosticsLog.info(Category.SPEECH, "请求 ${job.requestId} 已取消", "耗时 ${job.elapsedMs()} ms")
-                job.attempt.getAndSet(null)?.abort()
+                job.attempts.forEach { it.cancel() }
                 job.current.getAndSet(null)?.cancel()
                 jobs.remove(job)
             }
@@ -183,10 +208,11 @@ class MultiSegmentSynthesizer(
         if (!closed.compareAndSet(false, true)) return
         jobs.forEach { job ->
             job.cancelled.set(true)
-            job.attempt.getAndSet(null)?.abort()
+            job.attempts.forEach { it.cancel() }
             job.current.getAndSet(null)?.cancel()
         }
         executor.shutdownNow()
+        deadlines.shutdownNow()
         if (prefetchExecutor.isInitialized()) prefetchExecutor.value.shutdownNow()
         jobs.clear()
         engines?.shutdown()
@@ -297,6 +323,10 @@ class MultiSegmentSynthesizer(
         }
 
         class Failed(val code: Int, val message: String?) : Prepared
+        class Growing(val attempt: SpoolAttempt, val request: SynthesisRequest,
+            val voice: VoiceDescriptor, val fallbackReason: String?) : Prepared {
+            override fun release() { attempt.release() }
+        }
         data object Empty : Prepared
 
         object Stopped : Prepared
@@ -428,6 +458,10 @@ class MultiSegmentSynthesizer(
                     // 默认模式沿用旧时机：播放结束且未取消才写缓存。预取模式在合成完就写过了。
                     if (!job.lookahead && !prepared.voice.requiresAccount) storeInCache(job, prepared.request, prepared.file)
                 }
+                is Prepared.Growing -> {
+                    if (!streamGrowing(job, index, prepared)) return false
+                    job.playback?.onPlaybackComplete(index)
+                }
             }
         } finally {
             prepared.release()
@@ -458,7 +492,21 @@ class MultiSegmentSynthesizer(
                 if (stopped(job)) return Prepared.Stopped
                 val request = buildRequest(job, planned, voice).copy(prefetch = job.lookahead && index > 0)
                 val attemptStarted = System.nanoTime()
-                val outcome = synthesizeToSpool(job, request, voice)
+                val growing = app.noveltts.engine.online.MimoSpeech.supportsStreaming(voice.connection)
+                val running = startSpool(job, request, voice)
+                val outcome = try {
+                    if (growing && running.awaitReady()) {
+                        return Prepared.Growing(running, request, voice,
+                            if (voice.systemName == planned.voice.systemName) planned.segment.fallbackReason
+                            else "主音色合成失败，使用备用音色 ${voice.displayName}")
+                    }
+                    running.await(request.remainingTimeoutMillis() ?: timeoutMillis(request.text.length, job.timeoutMs))
+                } catch (interrupted: InterruptedException) {
+                    running.release()
+                    Thread.currentThread().interrupt()
+                    return Prepared.Stopped
+                }
+                job.attempts.remove(running)
                 DiagnosticsLog.debug(Category.SPEECH, "请求 ${job.requestId} · ${planned.segment.id} 引擎尝试 $attempt",
                     "${voice.engineCode} · ${(System.nanoTime() - attemptStarted) / 1_000_000} ms · ${outcome.bytes} 字节 · code ${outcome.code}")
                 if (outcome.ok) {
@@ -540,39 +588,60 @@ class MultiSegmentSynthesizer(
         return listOf(primary) + standby
     }
 
-    private fun synthesizeToSpool(
+    private fun startSpool(
         job: Job,
         request: SynthesisRequest,
         voice: VoiceDescriptor,
-    ): SpoolOutcome {
+    ): SpoolAttempt {
         val file = File.createTempFile("segment-", ".pcm", job.spoolDir)
-        val attempt = SpoolAttempt(file, job)
-        job.attempt.set(attempt)
+        val attempt = SpoolAttempt(file, job, request)
+        job.attempts.add(attempt)
         val handle = try {
+            if (stopped(job)) { attempt.abort(); return attempt }
+            attempt.armDeadline()
             engineCall(voice, request, attempt)
         } catch (error: OutOfMemoryError) {
             attempt.onError(SynthesisError.RESOURCE_LIMIT, "引擎音频内存不足")
-            job.attempt.compareAndSet(attempt, null)
-            return attempt.await(0)
+            return attempt
         } catch (error: Exception) {
             DiagnosticsLog.error(Category.SPEECH, "调用引擎失败：${voice.engineCode}", error.message?.take(200))
             attempt.onError(SynthesisError.SYNTHESIS_FAILED, error.message ?: "引擎调用失败")
-            job.attempt.compareAndSet(attempt, null)
-            return attempt.await(0)
+            return attempt
         }
-        job.current.set(handle)
-        if (job.cancelled.get() || attempt.limitReached()) {
-            handle.cancel()
-            attempt.abort()
+        attempt.attach(handle)
+        return attempt
+    }
+
+    private fun streamGrowing(job: Job, index: Int, prepared: Prepared.Growing): Boolean {
+        var offset = 0L
+        FileInputStream(prepared.attempt.file).use { input ->
+            val buffer = ByteArray(SPOOL_CHUNK_BYTES)
+            while (!stopped(job)) {
+                val available = prepared.attempt.available(offset)
+                val outcome = prepared.attempt.result()
+                if (engines?.accountCurrent(prepared.voice) == false || outcome?.code in listOf(401, 403, SynthesisError.CANCELLED)) {
+                    failJob(job, index, outcome?.code ?: 401, outcome?.message ?: "账号已变更")
+                    return false
+                }
+                if (available > 0) {
+                    val read = input.read(buffer, 0, minOf(buffer.size.toLong(), available).toInt())
+                    if (read <= 0) throw java.io.IOException("增量音频文件不完整")
+                    if (offset == 0L) announce(job, index, prepared.voice, prepared.fallbackReason)
+                    if (stopped(job)) return false
+                    prepared.request.timing.mark("spool-output-first")
+                    job.listener.onAudio(buffer, 0, read)
+                    offset += read
+                } else if (outcome != null) {
+                    if (!outcome.ok) {
+                        // Some PCM may already be audible: never replay this segment through standby.
+                        failJob(job, index, outcome.code, outcome.message)
+                        return false
+                    }
+                    return true
+                }
+            }
         }
-        val outcome = attempt.await(request.remainingTimeoutMillis() ?: timeoutMillis(request.text.length, job.timeoutMs))
-        // An engine may complete synchronously after using up the deadline before await begins.
-        val expired = request.remainingTimeoutMillis() == 0L &&
-            (outcome.ok || outcome.code == SynthesisError.NO_AUDIO)
-        if (expired) runCatching { handle.cancel() }
-        job.current.compareAndSet(handle, null)
-        job.attempt.compareAndSet(attempt, null)
-        return if (expired) SpoolOutcome(false, file, SynthesisError.SYNTHESIS_FAILED, "合成超时", outcome.bytes) else outcome
+        return false
     }
 
     private fun streamSpool(job: Job, index: Int, prepared: Prepared.Spooled) {
@@ -658,13 +727,17 @@ class MultiSegmentSynthesizer(
         revision = job.revisions[request.voiceId].orEmpty(),
     )
 
-    /** 一次“合成到 spool”的尝试：只落盘，不碰 listener；取消/错误都通过 [await] 返回。 */
+    /** Owns its producer, deadline and file independently of the optional next batch. */
     private inner class SpoolAttempt(
-        private val file: File,
+        val file: File,
         private val job: Job,
+        private val request: SynthesisRequest,
     ) : SynthesisListener {
         private val done = CountDownLatch(1)
+        private val ready = CountDownLatch(1)
         private val finished = AtomicBoolean(false)
+        private val handle = AtomicReference<SynthesisHandle?>()
+        private var timer: java.util.concurrent.ScheduledFuture<*>? = null
         private var stream: FileOutputStream? = null
 
         @Volatile
@@ -673,38 +746,57 @@ class MultiSegmentSynthesizer(
         @Volatile
         private var outcome: SpoolOutcome? = null
 
+        @Synchronized
+        fun armDeadline() {
+            timer = deadlines.schedule({ timeout() }, request.remainingTimeoutMillis() ?: job.timeoutMs,
+                java.util.concurrent.TimeUnit.MILLISECONDS)
+        }
+
+        fun attach(value: SynthesisHandle) {
+            handle.set(value)
+            if (stopped(job) || outcome?.ok == false) handle.getAndSet(null)?.cancel()
+        }
+
+        fun cancel() {
+            abort()
+            val producer = handle.getAndSet(null)
+            if (outcome?.ok != true) producer?.cancel()
+        }
+        fun release() { cancel(); job.attempts.remove(this); file.delete() }
+        fun result(): SpoolOutcome? = outcome
+        fun awaitReady(): Boolean {
+            ready.await()
+            return !stopped(job) && bytes > 0 && outcome?.ok != false
+        }
+
+        fun available(offset: Long): Long {
+            // Only wait when caught up; disk writes never wait for playback consumption.
+            if (bytes <= offset && outcome == null) done.await(10, java.util.concurrent.TimeUnit.MILLISECONDS)
+            return (bytes - offset).coerceAtLeast(0)
+        }
+
+        private fun timeout() {
+            synchronized(this) {
+                if (finished.get()) return
+                request.timing.failure("spool-deadline")
+                finish(SpoolOutcome(false, file, SynthesisError.SYNTHESIS_FAILED, "合成超时", bytes))
+            }
+            handle.getAndSet(null)?.cancel()
+        }
+
         /** 取消时由 cancel() 调用：立即结束等待，绝不重试。 */
         @Synchronized
         fun abort() {
-            if (!finished.compareAndSet(false, true)) {
-                done.countDown()
-                return
-            }
-            closeQuietly()
-            outcome = SpoolOutcome(false, file, SynthesisError.CANCELLED, "已取消", bytes)
-            done.countDown()
+            finish(SpoolOutcome(false, file, SynthesisError.CANCELLED, "已取消", bytes))
         }
 
         fun await(timeoutMs: Long): SpoolOutcome {
             try {
                 if (!done.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)) {
-                    // 先 abort 抢到票，再撤销引擎侧这次请求：cancel 会同步回调
-                    // CANCELLED，抢不到票就会被吞掉，不会把"超时"错报成"已取消"。
-                    // 不撤销的话它继续占着单线程执行器，后续每次重试都排在它后面，
-                    // 于是每一轮都必然再超时。
-                    abort()
-                    job.current.getAndSet(null)?.cancel()
-                    return SpoolOutcome(
-                        false,
-                        file,
-                        SynthesisError.SYNTHESIS_FAILED,
-                        "合成超时（" + (timeoutMs / 1000) + " 秒）",
-                        bytes,
-                    )
+                    timeout()
                 }
             } catch (interrupted: InterruptedException) {
-                abort()
-                job.current.getAndSet(null)?.cancel()
+                cancel()
                 Thread.currentThread().interrupt()
             }
             return outcome ?: SpoolOutcome(false, file, SynthesisError.SYNTHESIS_FAILED, "合成未完成", bytes)
@@ -740,17 +832,18 @@ class MultiSegmentSynthesizer(
                 app.noveltts.engine.api.AudioBudget.check(bytes, length.toLong(), app.noveltts.engine.api.AudioBudget.SPOOL, "单段音频")
             } catch (error: app.noveltts.engine.api.ResourceLimitException) {
                 finish(SpoolOutcome(false, file, SynthesisError.RESOURCE_LIMIT, error.message, bytes))
-                job.current.getAndSet(null)?.cancel()
+                handle.getAndSet(null)?.cancel()
                 return
             }
             val output = stream ?: return
             runCatching { output.write(pcm, offset, length) }
-                .onSuccess { bytes += length }
+                .onSuccess { bytes += length; ready.countDown() }
                 .onFailure { finish(SpoolOutcome(false, file, SynthesisError.SYNTHESIS_FAILED, it.message ?: "写入 spool 失败", bytes)) }
         }
 
         @Synchronized
         override fun onComplete() {
+            if (request.remainingTimeoutMillis() == 0L) { timeout(); return }
             if (job.cancelled.get() || closed.get()) {
                 finish(SpoolOutcome(false, file, SynthesisError.CANCELLED, "已取消", bytes))
                 return
@@ -767,13 +860,13 @@ class MultiSegmentSynthesizer(
             finish(SpoolOutcome(false, file, code, message, bytes))
         }
 
-        fun limitReached(): Boolean = outcome?.code == SynthesisError.RESOURCE_LIMIT
-
         @Synchronized
         private fun finish(result: SpoolOutcome) {
             if (!finished.compareAndSet(false, true)) return
             closeQuietly()
             outcome = result
+            timer?.cancel(false)
+            ready.countDown()
             done.countDown()
         }
 
@@ -809,7 +902,7 @@ class MultiSegmentSynthesizer(
         if (job.cancelled.get() || !job.failed.compareAndSet(false, true)) return
         DiagnosticsLog.error(Category.SPEECH, "请求 ${job.requestId} · ${job.segments.getOrNull(index)?.segment?.id} 合成失败 [${code}]", message?.take(200))
         // 预取线程可能正等着下一段的引擎结果：先 abort 再 cancel，顺序同超时路径。
-        job.attempt.getAndSet(null)?.abort()
+        job.attempts.forEach { it.cancel() }
         job.current.getAndSet(null)?.cancel()
         job.listener.onError(code, message)
     }
@@ -841,7 +934,7 @@ class MultiSegmentSynthesizer(
         val failed = AtomicBoolean(false)
         val completed = AtomicBoolean(false)
         val current = AtomicReference<SynthesisHandle?>(null)
-        val attempt = AtomicReference<SpoolAttempt?>(null)
+        val attempts = java.util.concurrent.ConcurrentHashMap.newKeySet<SpoolAttempt>()
     }
 
     private companion object {

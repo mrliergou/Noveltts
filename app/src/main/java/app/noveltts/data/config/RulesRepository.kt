@@ -56,8 +56,10 @@ class RulesRepository(private val directory: File) {
 
     /** Merge one complete role against the current file while holding the configuration lock. */
     fun upsertRole(rule: RoleRule, requireUniqueName: Boolean = false,
-        newGroup: RuleGroup? = null, expected: RoleRule? = null): RuleSet<RoleRule> = synchronized(LOCK) {
+        newGroup: RuleGroup? = null, expected: RoleRule? = null, requireNew: Boolean = false): RuleSet<RoleRule> = synchronized(LOCK) {
         val current = loadRoles()
+        if (requireNew && current.items.any { it.id == rule.id })
+            throw RulesStoreException("该角色已加入全局，草稿已保留；请到全局角色中编辑")
         if (expected != null && current.items.firstOrNull { it.id == rule.id } != expected)
             throw RulesStoreException("该角色已被修改或删除，草稿已保留，请刷新后重试")
         if (requireUniqueName) require(current.items.none {
@@ -192,6 +194,7 @@ class RulesRepository(private val directory: File) {
                 rule.copy(
                     id = ids.claim(rule.id),
                     groupId = if (rule.groupId in known) rule.groupId else RuleGroup.DEFAULT_ID,
+                    voiceIds = rule.voiceIds.distinct(),
                 )
             },
         )

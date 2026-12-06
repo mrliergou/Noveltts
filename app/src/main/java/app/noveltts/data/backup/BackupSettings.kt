@@ -1,6 +1,7 @@
 package app.noveltts.data.backup
 
 import app.noveltts.data.settings.SettingsStore
+import app.noveltts.data.settings.ThemeColor
 import app.noveltts.domain.RolePlaybackSettings
 import app.noveltts.domain.UnattributedPolicy
 
@@ -16,6 +17,7 @@ internal object BackupSettings {
         "edgeEndpoint" to settings.edgeEndpoint,
         "compatibilityProxy" to settings.compatibilityProxy,
         "themeMode" to settings.themeMode,
+        "themeColor" to settings.themeColor,
         "unattributedDialogue" to settings.unattributedDialogue,
         "maxRetryCount" to settings.maxRetryCount,
         "requestTimeoutSec" to settings.requestTimeoutSec,
@@ -50,6 +52,7 @@ internal object BackupSettings {
                 key == "themeMode" ->
                     (value as String).uppercase().takeIf { it in SettingsStore.THEME_MODES }
                         ?: SettingsStore.DEFAULT_THEME_MODE
+                key == "themeColor" -> ThemeColor.fromStorage(value as? String).name
                 key == "unattributedDialogue" -> UnattributedPolicy.fromStorage(value as? String).name
                 else -> value
             }

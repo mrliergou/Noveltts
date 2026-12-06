@@ -13,7 +13,7 @@ private val InkLight = Color(0xFF202D33)
 private val MutedLight = Color(0xFF606F73)
 private val TealLight = Color(0xFF007770)
 private val TealDeepLight = Color(0xFF005B57)
-private val AccentLight = Color(0xFFBE5C2A)
+private val AccentLight = Color(0xFFB04E22)
 private val BackgroundLight = Color(0xFFF4F7F5)
 private val PaleGreenLight = Color(0xFFEBF6F1)
 private val OutlineLight = Color(0xFFDDE7E2)
@@ -63,6 +63,18 @@ val LightColors = lightColorScheme(
     onError = Color.White,
     errorContainer = Color(0xFFF9DEDC),
     onErrorContainer = Color(0xFF410E0B),
+    surfaceTint = TealDeepLight,
+    inverseSurface = SurfaceNight,
+    inverseOnSurface = InkNight,
+    inversePrimary = TealDeepNight,
+    primaryFixed = Color(0xFFD2EFEA),
+    primaryFixedDim = TealDeepNight,
+    onPrimaryFixed = Color(0xFF00201E),
+    onPrimaryFixedVariant = Color(0xFF144E49),
+    secondaryFixed = Color(0xFFD6ECE6),
+    secondaryFixedDim = TealNight,
+    onSecondaryFixed = Color(0xFF0C2B28),
+    onSecondaryFixedVariant = Color(0xFF1B3C39),
 )
 
 val DarkColors = darkColorScheme(
@@ -95,6 +107,18 @@ val DarkColors = darkColorScheme(
     onError = Color(0xFF3A0906),
     errorContainer = Color(0xFF601410),
     onErrorContainer = Color(0xFFF9DEDC),
+    surfaceTint = TealDeepNight,
+    inverseSurface = Color(0xFFEEF5F2),
+    inverseOnSurface = InkLight,
+    inversePrimary = TealDeepLight,
+    primaryFixed = Color(0xFFD2EFEA),
+    primaryFixedDim = TealDeepNight,
+    onPrimaryFixed = Color(0xFF00201E),
+    onPrimaryFixedVariant = Color(0xFF144E49),
+    secondaryFixed = Color(0xFFD6ECE6),
+    secondaryFixedDim = TealNight,
+    onSecondaryFixed = Color(0xFF0C2B28),
+    onSecondaryFixedVariant = Color(0xFF1B3C39),
 )
 
 // ---- 语义色 -----------------------------------------------------------------
@@ -108,10 +132,10 @@ val Ink: Color @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme
 /** 次要文字/图标色。 */
 val Muted: Color @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme.onSurfaceVariant
 
-/** 品牌青绿（图表、信息级日志）。 */
+/** 主题辅助色（默认青绿，用于图表、信息级日志）。 */
 val Teal: Color @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme.secondary
 
-/** 深青绿（主按钮底色）。 */
+/** 主题主色（默认深青绿，用于主按钮底色）。 */
 val TealDark: Color @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme.primary
 
 /** 强调色（告警、错误提示文字）。 */
