@@ -4,43 +4,43 @@ Status: proposed
 
 ## Problem
 
-现有入口存在重复对象组装、冷启动同步 IO 与 MainViewModel 职责集中问题；历史类是否仍被调用需要逐个核对。内部 multitts 标识与 NovelTTS 产品名并存，但旧规则、备份、凭据和系统服务选择依赖这些身份，直接更名存在升级丢失引用的风险。
+原有入口存在重复对象组装、冷启动同步 IO 与 MainViewModel 职责集中问题；历史类是否仍被调用需要逐个核对。内部 multitts 标识与 NovelTTS 产品名并存，但旧规则、备份、凭据和系统服务选择依赖这些身份，直接更名存在升级丢失引用的风险。
 
-本篇在 2026-11-30 从既有长期计划迁入，保存尚未实施的技术候选，不把整理文档视为架构改造完成。方向归 ROADMAP 的 D-05；近期产品验收优先，进入实施前重新核对源码、调用图和设备基线。交接职责的取舍见[治理笔记](../../implemented/process/2026-11-30-handoff-note-governance.md)。
+本篇在 2026-11-30 从既有长期计划迁入。D-05 的职责拆分、旧入口裁剪与主身份调整已交付；本篇只为尚未启动的 PCM、spool/cache、日志存储等可选抽取保留 proposed，进入实施前按实际需求重新核对源码、调用关系和验证范围。交接职责的取舍见[治理笔记](../../implemented/process/2026-11-30-handoff-note-governance.md)。
 
-2026-12-01 的[状态职责与重复实现专项](2026-12-01-state-ownership-and-duplication.md)已核对当前源码，细化 A/B 的候选、所有权、分节边界与验证要求。该专项仍为 proposed，不取代本篇的标识迁移与性能测量约束。
+2026-12-01 的[状态职责与重复实现专项](2026-12-01-state-ownership-and-duplication.md)保留原扫描依据、分节约束与可选抽取细节。两篇提案均不构成已交付 D-05 的未完成标记；身份范围以实施笔记为准，没有同条件测量就不宣称性能收益。
 
-启动 IO 与续读顺序已由[后台加载与写入边界](../../implemented/architecture/2026-12-01-background-loading-and-reading-writes.md)独立实施，保留同设备冷/热测量；其余职责与标识候选仍保持本篇范围。
+启动 IO 与续读顺序已由[后台加载与写入边界](../../implemented/architecture/2026-12-01-background-loading-and-reading-writes.md)独立实施，保留原批次同设备冷/热测量。A/B 已由[页面、操作与播放所有权](../../implemented/architecture/2026-12-05-page-operations-and-playback-ownership.md)实施。用户随后明确选择 NovelTTS 主体身份，C 由[主身份与旧身份兼容](../../implemented/architecture/2026-12-05-noveltts-identity-and-legacy-compatibility.md)承接，再由[取消旧应用自动迁移](../../implemented/simplification/2026-12-05-remove-legacy-app-migration.md)收窄兼容范围。beta.4 已完成限定范围的身份、凭据和核心播放真机验证；未测的完整生命周期、外部重新选择和性能配对保留为证据边界，不恢复为验收队列。
 
 ## Proposal
 
-当前在线服务、归属和按书角色闭环稳定后，按 A → B → C 逐步评估，每步独立验证。A 的核对结果决定删除范围，B 与 C 各自需要具体实施笔记，不能凭本提案批量删除、拆分或迁移。版本编号继续遵循现有发布规则，本提案不预定 1.3.x 或 2.0.0。
+A/B/C 的具体决定与证据归上述实施笔记，下列阶段只说明已落实的边界。剩余候选是在独立测试或维护需求出现时，抽取已证明等价的 PCM 算法、spool/cache 或日志存储；保留现有接口和依赖，不按文件行数启动重构。版本编号继续遵循现有发布规则，本提案不预定 1.3.x 或 2.0.0。
 
 ### 阶段 A：核对并清理不可达实现
 
-按实际调用图核对 SpeechController、SystemProxyEngine、AndroidTtsBridgeAdapter 和旧代理入口，只移除确实无引用的实现及其失效测试。专项发现前两类暂无外部静态调用，但 AndroidTtsBridgeAdapter 仍由 EngineManager 引用，且依赖 proxy 目录的 WavAudio；不能一并裁剪。具体候选与删除证据由专项维护。保留原版 config.yaml / engines.yaml 兼容解析，不把内部历史命名等同于无用代码。
+已删除无消费者的 SpeechController、SpeechVoice、SystemProxyEngine、旧 SynthesisEngine/VoiceProfile 声明和 Main 两个整表保存入口。AndroidTtsBridgeAdapter 仍由 EngineManager 引用，且依赖 proxy 目录的 WavAudio，继续保留；原版 config.yaml / engines.yaml 兼容解析不变。清理依据与验证范围归实施笔记，不把内部历史命名等同于无用代码。
 
 ### 阶段 B：统一对象组装与拆分职责
 
-候选为轻量依赖提供者与工厂，先统一仓库、注册表和合成器的创建入口，实例共享范围依所有权另定；按播放、书籍/规则编辑、语音包管理、备份、HTTP 等领域拆出 MainViewModel 协作者。专项明确先处理纯转换和非播放操作，保留入口各自取消与关闭范围。保持现有 UI 契约、编辑草稿基线、取消与失败语义，避免三入口状态漂移。冷启动同步 IO 与耗时仍需单独测量，不因抽出类或统一工厂就认定性能改善。
+EntryDependencies 统一仓库、注册表、引擎与合成器创建，实例和关闭按入口隔离。Main 迁出五类非播放操作与 AppPlaybackController，页面接收窄状态，ReadingRequest 冻结朗读输入，保留原草稿、取消和事务约定。beta.4 已验证核心应用内播放及系统 TTS/HTTP 短句，完整 Android 生命周期未测；不因抽出类或统一工厂就认定性能改善。
 
-### 阶段 C：兼容迁移内部标识
+### 阶段 C：NovelTTS 主身份及兼容范围（已交付）
 
-- 新音色 ID 候选为 `noveltts:<packId>:<engineCode>:<voiceCode>`；解析和备份导入保留 `multitts:`，以映射维持旧引用。开始迁移前确定映射的碰撞、幂等和失败策略。
-- 本地 `multitts*.xml` 与 Keystore 别名 `multitts.license` 拟迁入 noveltts 命名空间，失败保留旧副本；先设计跨存储提交、重启恢复和回滚，不能只重命名配置文件。
-- MultiTtsService → NovelTtsService 的候选改名需核对 Android 升级与系统选择行为，明确兼容入口或重新选择的成本并告知用户；不预先认定重新勾选一次即可解决所有设备差异。
+- 主音色为 `noveltts:`；按[取消旧应用自动迁移](../../implemented/simplification/2026-12-05-remove-legacy-app-migration.md)移除旧 ID 映射与别名合并，旧引用原样保留并提示缺失，由用户重选。原版语音包解析独立保留。
+- 主偏好使用 noveltts 命名，普通旧设置、正文和续读不自动迁入；仅旧凭据密文复制并保存独立回执。新密文使用新密钥和 envelope，旧密文只读、不在读取时重加密。
+- NovelTtsService 为唯一系统入口，旧组件已移除。beta.4 已验证本机升级、普通旧状态不迁入、两代密文重启读取及唯一新服务；外部阅读器重新选择未测，探针不代表全部迁移场景。
 
 ## Alternatives considered
 
-本次只迁入已有候选，未重新进行技术选型，不补造当时未记录的对手方案。进入 A、B、C 的实际设计时，在对应实施笔记中比较真实备选，先写各自最强理由，再说明选择与放弃依据。
+2026-11-30 仅迁入已有候选，没有重新选型，不补造当时未记录的对手方案。A/B/C 后续设计的真实备选由上述实施笔记保存；剩余可选抽取尚未选型，出现具体需求时再比较，不把原方案顺序当作必须继续实施的决定。
 
 ## Acceptance criteria
 
-- A：删除目标有调用图与引用核对依据，完整相关 JVM 回归通过，应用内、系统 TTS、HTTP 三入口行为保持；兼容包仍可解析。
-- B：职责边界与对象所有权明确，冷/热启动有同条件实测对比，相关 JVM 与核心真机无障碍流程通过，既有草稿和持久化契约保持。
-- C：新装和从 1.2.x 保留数据升级双路径真机通过；旧规则、书籍人物、声音池、许可证、凭据与备份均可读，不丢绑定；失败和重启后可恢复，服务选择行为有对应设备证据。
-- 每步结论绑定实际源码和 APK，未覆盖项明确记录，不因该提案存在而关闭问题。
+- 剩余抽取先明确维护问题、调用方与资源所有者；目标不是减少行数，不引入全局共享合成器或另一套可写页面状态。
+- 只抽取已证明等价的算法或存储边界，保留音频格式、舍入、预算、取消与恢复契约。行为改变需单独决定，不能混入等价整理。
+- 按实际改动面运行相关 JVM；涉及 Android/native、持久化或取消边界时补对应设备验证。结论绑定实际源码和 APK，未覆盖仍如实记录。
+- 原 A/B/C 的源码任务已由实施笔记承接；原 C 的全量旧应用状态迁移要求被用户批准的精简决定取代。按[收口规则](../../implemented/process/2026-12-01-issue-scope-and-user-feedback.md)，原冷/热对照和完整矩阵不再作为 D-05 关闭条件；只有报告性能收益时才需要同条件测量。
 
 ## Risks
 
-死代码判断可能遗漏系统、反射或清单入口；统一组装可能改变实例生命周期；拆分 ViewModel 可能重置草稿或改变取消所有权；标识迁移涉及不可逆用户引用与 Keystore。原提案没有完整迁移算法、设备验证或性能基线，因此保持 proposed；当前实现继续保留稳定 multitts 标识。
+死代码判断可能遗漏系统、反射或清单入口；共享实例可能改变生命周期；音频抽取可能改变舍入和取消行为。当前 D-05 交付不证明这些未来抽取安全，也没有性能配对结论；本篇只保留可选方向，不因未测组合重新打开已完成任务。

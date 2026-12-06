@@ -16,6 +16,9 @@ MainViewModel 构造时创建语音包仓库、迁移阅读偏好并读取基础
 
 ## Related decisions
 
+- [主身份与旧身份兼容](2026-12-05-noveltts-identity-and-legacy-compatibility.md)曾承接偏好和快照转换；[取消旧应用自动迁移](../simplification/2026-12-05-remove-legacy-app-migration.md)进一步取消普通偏好复制与首次内容搬移，部分取代本篇迁移决定。后台加载、有序队列和失败隔离继续有效，本篇设备测量保持原实现范围。
+
+- [页面、操作与播放所有权](2026-12-05-page-operations-and-playback-ownership.md)承接播放职责：ReadingWriteQueue 由 AppPlaybackController 持有，ReadingRequest 取代会话中的整份页面状态；本篇的顺序、失败隔离和旧格式不变。下述测量与设备结果仍绑定 12-01 实现，不外推为新拆分的实测结果。
 - [架构收敛候选](../../proposed/architecture/2026-11-30-architecture-convergence.md)部分重叠：本篇落实其中启动 IO 与测量边界，不实施标识迁移或依赖工厂。
 - [职责专项](../../proposed/architecture/2026-12-01-state-ownership-and-duplication.md)部分重叠：本篇只处理续读持久化顺序，不迁出整个播放会话。
 - [凭据恢复](../../implemented/bug-fix/2026-12-01-online-service-credential-recovery.md)保留启动恢复先于凭据读取的决定。

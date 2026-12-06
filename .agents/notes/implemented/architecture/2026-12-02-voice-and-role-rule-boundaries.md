@@ -12,27 +12,32 @@ Status: implemented
 
 ## Decision
 
+后续[声音池分类提案](../../proposed/feature/2026-12-04-gender-aware-voice-pool.md)拟在现有首次分配和显式重配时应用人物配音偏好；它仍保留本篇的成功后采用、人工绑定与临时回落边界，尚未实施。
+
 明确每一类音色与角色规则的**唯一职责与隔离边界**，消除隐性跨层覆盖：
 
 | 规则 / 配置 | 唯一职责 | 隔离与覆盖边界 |
 | --- | --- | --- |
-| 工作台「旁白」(`narratorVoice`) | 非对话文本的唯一主旁白音色 | 应用内、Android 系统 TTS 与 HTTP 三入口统一优先以此为准；外部阅读器传入的旧 `request.voiceName` 与 `systemVoice` 不再覆盖可用旁白 |
+| 工作台「旁白」(`narratorVoice`) | 默认旁白音色 | 应用内与系统 TTS 优先采用；HTTP 未指定 `voice` 时采用，显式 `voice` 仍按既有协议覆盖。系统阅读器的旧 `request.voiceName` 与 `systemVoice` 不再覆盖可用旁白；未选书时旧式角色规则仍可匹配旁白 |
 | 工作台「默认对话」(`dialogueVoice`) | 未命中人物/角色的对话及回落音色 | 不覆盖已匹配到的书籍人物或全局角色 |
 | 系统 TTS 兜底音色 (`systemVoice`) | 保留历史配置、方案与备份兼容字段 | 仅在 `narratorVoice` 未配置或不可用时作为系统 TTS 兜底；`onGetDefaultVoiceNameFor` 与 `onGetLanguage` 均优先跟随 `narratorVoice` |
 | 书籍角色模式（已选定当前书籍） | 独占对话角色归属（本书人物 + 本书声音池） | `BookRoleProfile.withRules` 仅输出本书人物规则，**完全隔离抽屉全局角色**，不混入 `global.items` |
-| 全局角色模式（未选定书籍） | 抽屉里的全局角色规则负责对话匹配 | 仅在未选书时生效；一旦选定书籍自动让位 |
+| 全局角色模式（未选定书籍） | 抽屉里的全局规则负责匹配；AUTO 只判断对话，旧式规则可按 `onlyDialogue` 扩展到旁白 | 仅在未选书时生效；一旦选定书籍自动让位 |
 | 声音池一键重配 | 用户主动按当前可用声音池重新分配所有 `POOL` 模式人物 | 仅重配 `POOL` 人物，保留 `FIXED` 手动指定与 `DEFAULT` 跟随默认人物；普通编辑声音池仍保持不自动洗掉旧绑定 |
-| 发现新人物与自动加入 | 按书独立控制候选收集与可选自动加入 | `discoverCharacters=true` 且 `autoAdoptCharacters=false` 时进入「待确认」；`autoAdoptCharacters=true` 时三入口在合成完成后直接以 `POOL` 模式加入 `characters` 并分配当前可用池音色，已忽略或删除过的称呼不自动重生 |
-| 替换规则 (`replacements`) | 文本预处理与多音字替换 | 不参与角色归属或音色覆盖 |
+| 发现新人物与自动加入 | 按书独立控制候选收集与可选自动加入 | `discoverCharacters=true` 且 `autoAdoptCharacters=false` 时进入「待确认」；两个开关同时开启时，应用整篇播放完成、系统成功交付、HTTP 合成成功后直接以 `POOL` 模式加入 `characters` 并分配当前可用池音色，后续新计划才采用，已忽略或删除过的称呼不自动重生 |
+| 替换规则 (`replacements`) | 文本预处理与多音字替换 | 不直接指定音色；全文替换先于归属，可能改变姓名/引号等证据，角色定向替换在归属之后 |
 
 ### 关键实现与兼容
 
-- [MultiTtsService](../../../../app/src/main/java/app/noveltts/service/MultiTtsService.kt)：`onGetDefaultVoiceNameFor` 和 `onGetLanguage` 优先读取 `settings.narratorVoice`；`prepareRequest` 将 `config.narratorVoice` 置于 `request.voiceName` 和 `config.systemVoice` 之前；完成回调传入当前可用音色 ID 集合以支持自动加入分配。
+- [NovelTtsService](../../../../app/src/main/java/app/noveltts/service/NovelTtsService.kt)：`onGetDefaultVoiceNameFor` 和 `onGetLanguage` 优先读取 `settings.narratorVoice`；`prepareRequest` 将 `config.narratorVoice` 置于 `request.voiceName` 和 `config.systemVoice` 之前；完成回调传入当前可用音色 ID 集合以支持自动加入分配。
 - [BookRoles](../../../../app/src/main/java/app/noveltts/domain/BookRoles.kt)、[BookLibraryJson](../../../../app/src/main/java/app/noveltts/data/config/BookLibraryJson.kt) 与 [BookRolesRepository](../../../../app/src/main/java/app/noveltts/data/config/BookRolesRepository.kt)：新增可选布尔字段 `autoAdoptCharacters`（旧配置缺失默认 `false`，保持 schema 1 向后兼容）；`withRules` 只返回本书合成组与本书人物；新增显式 `reassignPoolCharacters`；`recordCandidates` 接受 `usableIds` 并在开启自动加入时直接入表分配。
 - [BookRolesPage](../../../../app/src/main/java/app/noveltts/ui/books/BookRolesPage.kt)、[WorkbenchPage](../../../../app/src/main/java/app/noveltts/ui/workbench/WorkbenchPage.kt) 与 [SettingsSections](../../../../app/src/main/java/app/noveltts/ui/settings/SettingsSections.kt)：在角色页顶部直接展示当前生效旁白/对话/隔离状态，提供「自动加入人物并配音」子开关与「按池重配人物」二次确认操作；设置页明确标注系统 TTS 兜底音色优先跟随工作台旁白；工作台明确标注全局自定义角色在选书时已隔离。
 
 ## Related decisions
 
+- 本篇书籍/全局互斥部分由[统一角色入口与跨书复用](../../implemented/architecture/2026-12-03-unified-role-workspace.md)的新决定取代；下文保留原决定及其验证范围，系统旁白、重配与自动加入决定继续有效。
+
+- [角色配置与预览收敛](../../proposed/architecture/2026-12-03-role-configuration-convergence.md)部分重叠：提出时沿用本篇隔离与绑定决定，其互斥入口方案现由上述统一角色决定部分取代；剩余替换预览调整未实施。本篇对 HTTP 显式音色与替换顺序的描述按源码校正，不表示修改协议或执行顺序。
 - [按书收集人物候选](../../implemented/feature/2026-12-01-book-character-candidates.md)部分重叠：本篇沿用其提取规则、忽略列表与版本检查，在其基础上增加可选的「自动加入人物并配音」开关（默认关闭，保留原待确认模式）；双方互链。
 - [声音筛选、额度保护与在线参数](../../implemented/feature/2026-12-02-sound-filter-budget-and-online-params.md)部分重叠：共同面向日常听书配置清晰度，本篇负责音色与角色规则的层级边界；双方互链。
 - [禁止过度防御式问题修复](../process/2026-12-02-avoid-over-defensive-issue-fixing.md)约束测试范围：聚焦旁白归属、书籍/全局隔离、声音池重配与自动加入的直接回归，不展开无关矩阵。
@@ -50,6 +55,6 @@ Status: implemented
 
 ## Consequences
 
-**收益**：应用内、系统 TTS、HTTP 三入口的旁白归属彻底统一，外部阅读器不再用旧默认音色劫持旁白；选书后角色规则完全收敛到本书人物与声音池，不再被抽屉全局角色干扰；换音源后可一键重配池人物，也可按需开启新人物自动加入配音。
+**收益**：系统 TTS 不再用阅读器缓存的旧默认音色覆盖可用的工作台旁白；HTTP 保留显式请求音色的既有契约，未指定时使用工作台旁白。选书后角色规则完全收敛到本书人物与声音池，不再被抽屉全局角色干扰；换音源后可一键重配池人物，也可按需开启新人物自动加入配音。
 
 **代价与边界**：依赖“在选书同时用全局角色规则兜底配角”的旧用法不再自动生效，若需要全局通用配角需在书内维护或切回全局角色模式；外部阅读器主动在自身设置里切换单个系统音色覆盖 NovelTTS 旁白的能力让位于工作台旁白统一控制；开启「自动加入人物并配音」可能把个别误识别称呼直接写入人物表，需要通过删除人物（自动加入忽略列表）纠偏。

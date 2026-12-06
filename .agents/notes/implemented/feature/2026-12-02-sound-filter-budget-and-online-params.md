@@ -17,6 +17,8 @@ Status: implemented
 
 ## Decision
 
+[在线朗读提速](../architecture/2026-12-04-online-speech-latency.md)已实施同声短批次与系统 TTS 请求内预取，[官方 MiMo 流式](../architecture/2026-12-05-mimo-streaming-and-stage-timing.md)进一步实现增量交付，保留本篇的最终语速、用量与额度边界；本篇原整段处理的验证不扩大为流式证据。
+
 ### 1. 声音页主切换、来源筛选与通用入口文案
 
 - `SoundsPage` 顶部使用充满宽度的 `SingleChoiceSegmentedButtonRow`（选中态采用青绿主色并显示语音包与在线服务数量），与页面内次级筛选芯片明确分层。
@@ -28,7 +30,7 @@ Status: implemented
 
 - 新增纯 Kotlin 24 kHz 单声道 PCM16 时域处理器 [PcmSpeedProcessor](../../../../app/src/main/java/app/noveltts/engine/online/PcmSpeedProcessor.kt)（标准自然延续模板 WSOLA 波形相似叠加变速），`rate` 在 `0.99..1.01` 内时零拷贝原样返回；按步执行 `checkActive()` 响应取消与超时，并遵守 `AudioBudget.NORMALIZED_PCM`。
 - `OnlineEngineAdapter` 对 MiMo 以及未在请求模板消费 `{rate}` 的在线 HTTP 语音包，在解码归一化为 24 kHz PCM 后仅应用本地无变调变速（`pitch` 固定 `1f`，不对大模型或不支持服务端音调的在线人声执行破坏共振峰的采样率变调，避免全局音调滑块偏离 `25` 时声音变尖失真）。应用内朗读、Android 系统 TTS 与 HTTP 转发共用 `MultiSegmentSynthesizer → EngineManager → OnlineEngineAdapter`，三入口天然一致生效。
-- `SettingsStore` 新增 `packSpeedMultiplier` 与 `onlineServiceSpeedMultiplier`（范围 `0.5f..2.0f`，默认 `1.0f`，修改时失效音色注册表缓存），由 `VoiceRegistry` 分别乘入语音包与在线服务音色的 `defaultSpeed`；工作台「全局调节」展开区内以**默认折叠的紧凑单行**展示「分来源语速微调」，点按展开两个独立滑块与恢复 `1.0x`，避免占用主界面空间；音调滑块下方标明实际倍率并提示 `25` 为原声 `1.00x`（提供一键复位）。三入口自动同步且不改变既有 `BackupSettings` 白名单投影。
+- `SettingsStore` 的 `packSpeedMultiplier` 与 `onlineServiceSpeedMultiplier`（范围 `0.5f..2.0f`，默认 `1.0f`）由 `VoiceRegistry` 分别折入语音包与在线服务音色的 `defaultSpeed`，三入口共用来源倍率，不改变既有 `BackupSettings` 白名单投影。工作台呈现由[朗读操作与界面契约](2026-12-05-reading-controls-and-ui-contract.md)部分取代：显示实际倍率/百分比、有效滑块范围和恢复原声，来源滑块松手保存。工作台基础倍率不覆盖系统 TTS / HTTP 的调用方请求。
 - `ServiceVoice` 新增向后兼容可选字段 `speed`（`0.25f..4f`）及保留兼容的 `pitch`（`0.25f..2f`），旧 JSON 缺失时默认 `1f`；`OnlineServicesPage.VoiceEditor` 提供默认语速滑块、音量滑块与 5 组常用风格指令快捷预设芯片（不暴露会导致失真的本地变调滑块）。语音包音色继续由 `VoiceOverrideEditor` 独立配置。
 
 ### 3. 余额查询评估落地与单 Key 本地用量停播
@@ -61,6 +63,8 @@ Status: implemented
 - 未覆盖范围：极端倍速（`0.25x` / `4.0x`）主观听感与真实账号触达保底停播现场交由用户日常使用反馈（熔断逻辑由 `OnlineUsageGuardTest` 覆盖）。
 
 ## Consequences
+
+官方 MiMo 的连续增量变速、播放和阶段诊断由[流式实施笔记](../architecture/2026-12-05-mimo-streaming-and-stage-timing.md)扩展；本篇的数值语速、原声音调、音量及账号额度边界继续适用，兼容地址保留整段处理。
 
 **收益**：声音页与声音池能一眼区分语音包与在线服务并快速筛查；全局语速与语音包/在线服务独立倍率在应用内、系统 TTS、HTTP 三入口全部生效；官方 MiMo 可按需查看余额并设保底停播，所有在线服务均有单 Key 本地每日上限防超用。
 

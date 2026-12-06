@@ -10,11 +10,13 @@ Status: implemented
 
 [RuleJsonCodec](../../../../app/src/main/java/app/noveltts/data/config/RuleJsonCodec.kt) 在 data/config 内部维护角色、替换与分组字段。解码显式区分 STORAGE、IMPORT、DRAFT：存储的角色缺 ID 时回落裁剪后的名称，导入及草稿使用导入 ID；草稿允许不完整的模式/查找和原始名称。schema 1 的排序迁移、备份副本、文件锁与原子写归仓库；外部导入大小/数量限制、冲突预览和合并归 RulesImport。字段顺序、旧 voiceId 和稳定音色 ID 保持。
 
-[BackupSettings](../../../../app/src/main/java/app/noveltts/data/backup/BackupSettings.kt) 承接 Main 的设置投影和恢复归一化。SettingsStore 保留默认值、范围和提交；BackupManager 保留可迁移白名单与类型过滤；Main 继续负责本批未迁出的恢复事务和提交后 UI 更新。投影保留原字段集合及计数，不能用原始 preferences 快照替代；endpoint、转发监听、本地 URI 和在线 Key 的导出排除仍由白名单保证。缺字段与 JSON null 不覆盖现值，显式空字符串按现有规则处理。
+[BackupSettings](../../../../app/src/main/java/app/noveltts/data/backup/BackupSettings.kt) 承接设置投影和恢复归一化。SettingsStore 保留默认值、范围和提交；BackupManager 保留可迁移白名单与类型过滤；DataOperations 与 ConfigurationTransaction 承接恢复事务和提交后 UI 更新，Main 协调跨域刷新。投影保留原字段集合及计数，不能用原始 preferences 快照替代；endpoint、转发监听、本地 URI 和在线 Key 的导出排除仍由白名单保证。缺字段与 JSON null 不覆盖现值，显式空字符串按现有规则处理。
 
-本批不增加依赖、不改存储格式和凭据边界。Main 的恢复配置锁、提交失败传播、事务回滚和提交后主题更新顺序保持。归一化函数只转换传入值，不擅自填充缺键，也不能替代 BackupManager 的白名单和类型校验。
+本批不增加依赖、不改存储格式和凭据边界。恢复配置锁、提交失败传播、事务回滚和提交后主题更新顺序保持。归一化函数只转换传入值，不擅自填充缺键，也不能替代 BackupManager 的白名单和类型校验。后续操作迁出及旧入口裁剪归[页面、操作与播放所有权](2026-12-05-page-operations-and-playback-ownership.md)，下述 12-01 证据保留原范围。
 
 ## 历史笔记检索
+
+[取消旧应用自动迁移](../simplification/2026-12-05-remove-legacy-app-migration.md)部分重叠：音色引用不再转换，应用备份只接受 schema 2；本篇继续持有共享 codec、规则字段缺省、设置白名单和恢复事务的归属决定。
 
 活跃笔记检索 RulesRepository、RulesImport、备份设置、编解码、settingsSnapshot 仅命中[职责专项](../../proposed/architecture/2026-12-01-state-ownership-and-duplication.md)，属于部分落地，双向关联且保留其 proposed 状态。长期架构候选与专项已互链，本批不改变其余方案；其余既有笔记继续保有筛选、Key、凭据恢复和音频契约，没有完全取代或需要归档的记录。
 
@@ -40,6 +42,6 @@ Status: implemented
 
 ## Consequences
 
-共同字段和备份转换有明确的数据层归属，后续新增字段无需同步仓库与导入两份 codec，Main 只调用转换并呈现结果。代价是维护一个显式解码政策分支；未来新增政策必须补兼容样例，不能让调用者重新复制字段实现。备份投影与导出白名单仍分别存在，分别表达当前值与可迁移资格，这是保留的职责差异。
+共同字段和备份转换有明确的数据层归属，后续新增字段无需同步仓库与导入两份 codec，UI 操作调用转换并呈现结果。代价是维护一个显式解码政策分支；未来新增政策必须补兼容样例，不能让调用者重新复制字段实现。备份投影与导出白名单仍分别存在，分别表达当前值与可迁移资格，这是保留的职责差异。
 
-JVM 与设备结果分别记录；上述设备结果只覆盖本批转换和明确列出的交互，不能外推为三入口播放、全机型或性能验收。声音配置的核心设备基线见对应筛选、声音入口与 Key 笔记，未测范围仍按事实保留。按[收口决定](../process/2026-12-01-issue-scope-and-user-feedback.md)，I-003 剩余重构迁回路线图 D-05；第 0～1 节已实施不等于全部方案完成。未来非播放操作、状态、组装和播放拆分沿用专项，实际播放改动仍按影响安排设备验证。
+JVM 与设备结果分别记录；上述设备结果只覆盖本批转换和明确列出的交互，不能外推为三入口播放、全机型或性能验收。声音配置的核心设备基线见对应筛选、声音入口与 Key 笔记，未测范围仍按事实保留。按[收口决定](../process/2026-12-01-issue-scope-and-user-feedback.md)，I-003 剩余重构迁回路线图 D-05；后续非播放操作、状态、组装和播放拆分已由[页面、操作与播放所有权](2026-12-05-page-operations-and-playback-ownership.md)实施。该篇分别记录源码/JVM 与 beta.4 核心设备结果，不借用本篇历史包证据补齐后续完整生命周期矩阵。
