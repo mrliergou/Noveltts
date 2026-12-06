@@ -14,6 +14,7 @@ local.properties
 *.log
 voicepacks-local/
 语音包/
+小说/
 
 # Claude Code 本地目录（计划文件、本地设置）
 .claude/
