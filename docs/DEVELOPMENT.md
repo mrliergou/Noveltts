@@ -4,7 +4,7 @@
 
 ## 版本编号与发布约定
 
-2026-11-25 确定：应用采用 `1.aa.bb` 三段版本号，表示主系列、功能迭代和维护更新。它是本项目按更新规模划分的产品版本约定，不声明严格遵循 SemVer；维护更新允许包含兼容的小功能。
+应用的目标版本采用 `1.aa.bb` 三段号，表示主系列、功能迭代和维护更新；交付测试包时附加下文的测试标识。它是本项目按更新规模划分的产品版本约定，不声明严格遵循 SemVer；维护更新允许包含兼容的小功能。Android 的 `versionName` 允许使用显示字符串，不要求严格 SemVer，因此原三段号与内部编号独立递增的原则符合平台要求，补充的是测试阶段与正式发布的区分。平台依据为 [Android 版本管理文档](https://developer.android.com/studio/publish/versioning)，取舍见[测试包标识与内部升级编号](../.agents/notes/implemented/process/2026-12-04-test-build-version-labels.md)。
 
 | 部分 | 递增条件 | 规则 |
 | --- | --- | --- |
@@ -14,13 +14,37 @@
 
 - 两段均为不补零的非负整数，`aa` / `bb` 是占位名称，不限制为两位。`1.2.9 → 1.2.10`、`1.9.4 → 1.10.0` 均正常；达到 9 或 99 不自动向上一段进位。
 - 以相对上一发布版的实际累计改动判定级别。多个细小修复不会仅因数量多而变成一轮功能升级；重要重构需要明确范围、收益及对应验证。尚未实现的计划不计入本次版本。
-- 日常提交、注释/文档修改、README 配图和本地重复构建不自动改版本或创建 Release。准备分发新应用包时才确定编号；版本规则本身不构成发布授权。
-- 2026-11-26 明确：版本按一批可交付改动递增，不按会话次数或每个功能分别递增。几轮会话中的小功能与修复可合并进同一个维护版本；准备交付含新实现的 APK 时先更新版本配置，不能继续作为上一个已发布版本交付。已经生成的历史验证包按其真实 Manifest 与哈希记录，不事后改称新版本。
-- 应用 `versionName` 与 Release 标题统一为 `1.aa.bb`，Git 标签为 `v1.aa.bb`，APK 文件名沿用 `NovelTTS-1.aa.bb-arm64-v8a.apk`。已发布编号、标签和对应应用包不重新命名或用不同内容覆盖；后续改动使用新版本。
-- Android 的 `versionCode` 独立递增，不由三段数字拼接或定宽计算。每个新分发的应用构建都使用高于此前已分发构建的整数，日常未分发的重复构建不要求递增；升级顺序依据 `versionCode`，显示版本依据 `versionName`。
+- 日常提交、注释/文档修改、README 配图和未交付的重复构建不自动推进产品版本或测试序号，也不创建 Release。准备新的测试安装或分发时才确定该包编号；版本规则本身不构成安装或发布授权。
+- 产品版本按一批可交付改动递增，不按会话次数或每个功能分别递增。几轮会话中的小功能与修复可合并进同一个维护版本；同一目标版本内继续修正只推进测试序号，不因测试次数把 `1.2.3` 改成 `1.2.4`。新实现不能继续冒用上一正式发布版的显示版本。
 - 默认保持配置、备份、HTTP 协议和稳定音色 ID 的兼容性。确需不兼容变更时，先明确影响、迁移和验证，再决定发布方式；固定 1 系列不代表可以省略迁移或隐藏不兼容变化。
 
 例如，`1.2.0` 后发布小修复可用 `1.2.1`，再发布小功能可用 `1.2.2`；形成下一轮完整功能升级或重要重构后发布 `1.3.0`。这些是编号示例，不预定下一次发布的功能或日期。
+
+### 测试包与正式包的显示名称
+
+| 阶段 | `versionName` 示例 | APK 文件名示例 |
+| --- | --- | --- |
+| 同一目标版本的首份测试包 | `1.2.3-beta.1` | `NovelTTS-1.2.3-beta.1-arm64-v8a.apk` |
+| 同一目标版本的下一份测试包 | `1.2.3-beta.2` | `NovelTTS-1.2.3-beta.2-arm64-v8a.apk` |
+| 准备正式发布的包 | `1.2.3` | `NovelTTS-1.2.3-arm64-v8a.apk` |
+
+- `beta.N` 是本项目的测试阶段约定，Android 不强制使用该词；默认只维护测试版与正式版两种名称，不另加 alpha/rc 流程。`N` 是正整数，按该目标版本实际交付的不同测试包递增；更换目标版本后重新从 1 开始。仅安装到本人手机验收也属于测试交付。
+- 每份新测试包在构建前同步设置 `versionName`，应用内显示、对外 APK 文件名和用户汇报保持一致。相同 APK（SHA-256 相同）重新安装或再次提供不算新包；已交付包的名称不复用给不同内容。
+- 日常汇报使用“已安装 `1.2.3-beta.1`（测试包，未发布 GitHub）”等明确阶段的表述。测试通过只说明所列范围通过，不自动使包成为正式发布版；正式包上传前仍称“待发布”。
+- 正式 Release 的标题与 `versionName` 一致，Git 标签在前面加 `v`。只有明确获准公开测试版时才创建对应 beta 标签及 GitHub 预发布条目；本机测试默认不建标签或 Release。已发布的编号、标签、附件不重新命名，也不用不同内容覆盖。
+
+### 内部升级编号与本机记录
+
+- `versionCode` 是写入 APK Manifest 的正整数，用于 Android 升级顺序；`versionName` 用于展示，不决定安装包的新旧。用户所说“内部编号留在本机记录”符合职责划分，但不能从 APK 中省略该字段。
+- 同一应用身份下，测试与正式包共用一条递增序列；新的安装或分发包使用大于此前已交付包的编号，不随产品版本或 beta 序号重置，也不由三段号拼接。项目默认取上一已交付最大值加 1；构建失败或未交付的重复构建不额外推进，原包重装沿用原编号。
+- 编号维护在本机构建配置和验收记录中，不放进常规用户汇报、Release 标题或 APK 文件名；用户主动询问升级问题时再解释。它是内部使用字段，随 APK 可被读取，不是秘密信息。
+- 实际交付记录须能定位目标版本、完整 `versionName`、`versionCode`、测试/待发布/已发布状态、源码基线及工作区差异、APK SHA-256、验收范围；执行设备验收时另记实装哈希。沿用本机 HANDOFF 与对应证据，不另建公开构建编号台账。
+
+### 转正式版与既有包的处理
+
+- 只有明确准备正式发布时才移除 beta 后缀，并使用更大的 `versionCode` 重新构建；仅修改 APK 文件名不能改变 Manifest。构建完成仍不等于已创建 GitHub Release，发布继续遵守授权规则。
+- 转正式版核对最终 Manifest、签名与 APK 哈希；复用既有 JVM 或功能验证时明确其源码范围与旧包身份，新包所需构建/设备验证按实际差异安排，不把旧实装哈希写成新包验证。
+- 旧无后缀测试包保留真实 Manifest、文件名、哈希与验收记录，在当前交接状态中标明“测试包，未发布”，不事后改称 beta。若同一目标版本继续交付测试包，序号接续该版本已交付的测试次数，并在本机交接中写清过渡；不为补标识重打包或重新操作手机。
 
 ## 环境与构建
 
@@ -48,8 +72,8 @@ if ($LASTEXITCODE -ne 0) { throw "Java 检查失败：$LASTEXITCODE" }
 | 调研、计划、文档修改 | 差异、链接与状态一致性 | 不构建、不升版 |
 | 纯 Kotlin 规则或局部 bug 修复 | 相关 JVM 回归及必要编译；跨模块影响时扩大回归 | 不默认运行 APK 打包任务，不因会话结束升版 |
 | UI、资源、Manifest、依赖、JNI 或系统入口改动 | 相关编译/构建；行为依赖 Android 时安排设备验证 | 按验证需要提前构建，不等积累多轮；安装仍依据当前授权 |
-| 一批功能稳定，准备手机验收或向用户交付 | 完整 JVM、应用 APK；需要 instrumentation 或其打包兼容验证时再构建测试 APK | 按版本约定准备该批编号，保存源码与 APK 哈希；设备失败后的必要重建仍属同批工作 |
-| 正式发布 | 汇总对应包的回归、设备范围、版本与签名检查 | 按用户发布请求执行，不把一次打包等同于一次 Release |
+| 一批功能稳定，准备手机验收或交付测试包 | 完整 JVM、应用 APK；需要 instrumentation 或其打包兼容验证时再构建测试 APK | 按同一目标版本准备 `beta.N` 和内部编号，保存源码与 APK 哈希；修正后交付新包推进测试序号，仍属同批功能 |
+| 正式发布 | 汇总对应包的回归、设备范围、版本与签名检查 | 按用户发布请求准备无测试后缀的最终包和更大的内部编号，完成相应验证后发布；不把一次打包等同于一次 Release |
 
 日常不默认运行 `clean`、强制重跑所有任务或反复构建未变化的测试 APK。需要新执行结果而任务复用了旧产物时，明确记录复用范围；只有验证目标要求时才定点重跑，不把 UP-TO-DATE 写成新执行。没有新改动、失败或未解决风险时，不重复已通过的同范围验证。
 
@@ -89,6 +113,8 @@ $rows | Measure-Object -Property Tests,Failures,Errors,Skipped -Sum
 
 ## 按改动选择回归
 
+MiMo 流式播放回归入口：`MimoStreamTest`（SSE 终态/限额、连续 WSOLA 块边界/长度/音高）、`OnlineHttpsTest`（真实本机 TLS 首音先于响应结束、阶段停顿、账号/取消）、`GrowingSpoolTest`（当前及下一批取消、部分播放失败不重放、首音前备用、生产截止与消费背压）。它们使用受控服务数据，不代表官方 MiMo 或 Android 听感验收。
+
 测试位于本机 `app/src/test/java/app/noveltts/`；设备探针位于 `app/src/androidTest/`。以下是定位入口，不代表每次都运行全部，也不代表已有完整覆盖。
 
 | 改动 | 首先查看的回归 |
@@ -98,15 +124,18 @@ $rows | Measure-Object -Property Tests,Failures,Errors,Skipped -Sum
 | 阅读器输入边界与角色回落 | `ReaderInputBoundaryTest`、`BuiltInRoleSettingsTest`；前者刻画现有限制，不能替代真实阅读器联动验收 |
 | 书籍人物、固定绑定与恢复 | `BookRolesTest`、`BookRolesRepositoryTest`、`BookBackupTest`、`BookVoiceFallbackTest`；Android 隔离探针 `BookRolesDeviceProbe` 通过 runner 的 `mode=books` 选择，构建不代表执行 |
 | 按书人物候选 | `CharacterDiscoveryTest`、`CharacterCandidatesTest` 核对直接引语、去重、人工确认/忽略、旧 schema、迟到版本及绑定；设备 `mode=characterCandidates` 使用临时书籍核对三入口和当前唤醒锁开关，保留夹具供主要 UI 操作，结束必须还原本轮完整配置基线。候选准确率仍以日常反馈收敛 |
-| 启动 IO 与续读队列 | `ReadingWriteQueueTest` 核对 FIFO、去重、失败隔离与排空；设备 `mode=startupIo` 区分进程冷/热、主线程调用与后台完成，`startupConsistency` 按 seed/verify/shared 核对迁移及分享正文。测试数据会改正文与快照，先备份 |
+| 启动 IO 与续读队列 | `ReadingWriteQueueTest` 核对 FIFO、去重、失败隔离与排空；设备 `mode=startupIo` 区分进程冷/热、主线程调用与后台完成，`startupConsistency` 按 seed/verify/shared 核对独立文件读写、重启续读及分享正文。测试数据会改正文与快照，先备份 |
+| 页面状态与职责边界 | `PageOwnershipTest` 核对跨域原子更新、导航后操作结果、ReadingRequest 冻结、回落不改绑定及书库错误；结合规则/书籍/恢复、续读和取消回归。Android 本机探针通过 `PlaybackProbeAccess` 定位 AppPlaybackController / EntryDependencies，避免把旧 Main 私有字段当作固定接口；探针编译不等于实际执行 |
+| 主身份与兼容范围 | `VoiceIdentityBoundaryTest`、`IdentityPreferencesTest` 覆盖引用不转换、人物重选、缺失映射、凭据失败提交与清除不复活，`BookBackupTest` 覆盖旧备份拒绝；Android `mode=identityMigration` 按 seed → 重启进程 → verify → cleanup 核对普通偏好不迁移、旧文件保留、两代密文读取、唯一新服务及旧组件不存在，要求设备已有升级密钥。运行仍需设备授权及备份；不创建/删除旧生产密钥，编译不能替代执行 |
 | 底部弹层、系统栏与拖动 | 所有入口复用 `AppModalBottomSheet`；在真实窗口执行下拖后快速反向上甩、短拖取消和内容滚动，松手并等待动画收敛后连续采样手柄位置，须保持非空且不再变化；补键盘/脏草稿/旋转。点击与旋转回归不能替代手势回归，JVM 通过不能证明锚点动画稳定。原因见[弹层稳定性笔记](../.agents/notes/implemented/bug-fix/2026-12-01-bottom-sheet-stability.md) |
-| 书籍表单与主题交互 | `BookEditorValidationTest` 校验姓名/别名边界、去重及同书冲突，`ThemeModeTest` 校验主题值；固定操作区、选择草稿和触控语义需另做界面验收 |
+| 书籍表单与主题交互 | `BookEditorValidationTest` 校验姓名/别名边界、去重及同书冲突；`ThemeModeTest`、`ThemeColorTest` 校验主题值、静态配色关键文字对比度与旧系统回落，`BackupSettingsCompatibilityTest`、`PageOwnershipTest` 覆盖颜色备份与状态投影。Android `mode=theme` 的 `ThemeDeviceProbe` 按 seed → verify → finish 分进程核对隔离偏好持久化、真实备份 codec、默认恢复及动态配色 API，finish 清理主偏好、凭据和回执夹具；页面选择、播放保持和触控语义另按改动面核对，API 成功不等同像素验收 |
 | 规则保存、草稿、导入 | `RoleSaveTest`、`RuleEditorSaveTest`、`RuleMutationsTest` |
 | 规则字段与备份设置转换 | `RuleCodecCompatibilityTest`、`RulesRepositoryMigrationTest`、`RulesImportTest`、`RuleDraftsTest`、`DraftBaselineTest`；`BackupSettingsCompatibilityTest`、`BackupSettingsTest`、`BackupManagerTest`、`AuditBackupTest` 核对三种解码政策、倍率、缺键/空值及排除项。设备 `ConversionDeviceProbe` 通过 runner 的 `mode=conversion`、先 `phase=seed` 再独立进程 `phase=verify` 验证 Android JSON/文件/偏好/临时 Keystore；夹具使用独立目录与偏好前缀，verify 清理，不删除 Keystore 主密钥。SAF 与设备升级另走 UI；[归属决定](../.agents/notes/implemented/architecture/2026-12-01-rule-codec-and-backup-settings.md) |
 | 共享音色筛选与声音池批量操作 | `VoiceFiltersTest` 覆盖来源身份、组合条件、未知元数据、偏好兼容、目录失效和 64 项原子拒绝；连同书籍与规则保存回归。SharedPreferences、旋转、管理返回草稿与固定包隔离另做设备验收 |
 | 费用说明与来源判定 | `VoiceCostsTest` 覆盖官方/自定义来源、伪后缀、端口、模型、免费/付费并存、免认证未知、离线许可与活动过期；交付前重核官方出处和日期，不能从测试推断账号额度 |
 | 已保存 Key 取回 | `SavedServiceKeyTest` 使用假凭据核对元数据不解密、来源/版本/摘要隔离、缺失/解密失败、停用服务和迟到结果；复用服务/备份回归。Android Keystore、后台/旋转、敏感剪贴板及失败回滚用临时 Key 验收，禁止真实 Key 进入探针报告 |
 | 系统回调与参数 | `SynthesisCallbackPumpTest`、系统 TTS 设备探针 |
+| 在线短段合并与系统预取 | `OnlineSynthesisBatchesTest` 覆盖真实规划到受控合成的请求数、角色/参数/版本/备用边界和原索引恢复；`OnlineSystemPrefetchTest` 覆盖 spool/pump 背压、预取上限、线程、停止恢复和失败尾部交付。`SynthesisCallbackPumpTest` 区分有序合成错误与立即 stop/fail；JVM 字节/时序不代表 Android 实际听感或 MiMo 延迟，设备配对方法见[实施笔记](../.agents/notes/implemented/architecture/2026-12-04-online-speech-latency.md) |
 | 取消、空音频、截止时间与预取 | `EmptySynthesisTest`、`SynthesisDeadlineTest`、`PrefetchSynthesisTest`、`SpoolBudgetTest` |
 | 调度与音频缓存 | `BackendSchedulerTest`、`AudioCacheTest`、`CacheConcurrencyTest` |
 | 压力与长锁屏 | `priorityStress` 的 engines 阶段跑真实长段/资源上限/取消，`priorityActualEntries` 用受控排队核对三个实际入口；`longPlayback` 保留生产租期、需人工锁屏。MIUI 的 `dumpsys power` 包含历史持锁记录，只读取 `Wake Locks:` 当前区段；测试范围按[分层验证决定](../.agents/notes/implemented/testing/2026-12-01-device-pressure-and-playback-boundaries.md)记录，不以采样峰值冒充瞬时峰值 |
@@ -134,6 +163,21 @@ $rows | Measure-Object -Property Tests,Failures,Errors,Skipped -Sum
 
 ## 设备与证据
 
+### 本机在线延迟模拟
+
+本机测试工具 `app/src/test/tools/Run-MimoSimulation.ps1` 通过独立 Gradle init 脚本运行 `MimoLatencySimulation`，不构建 APK、不安装手机、不请求 MiMo，也不在常规 JVM 回归中自动执行。使用真实规划、批次、spool、系统回调 pump、MiMo JSON/WAV 解码与 PCM 参数处理，但服务时延、音频和消费时钟由夹具模拟；当前倍率为 1，不能据此判断非 1 倍 WSOLA 性能。无 Android Binder、音频设备、账号额度或共享调度竞争。
+
+```powershell
+# 五种策略、两种耗时假设、两个样本，各重复三次。
+& .\app\src\test\tools\Run-MimoSimulation.ps1
+# 仅实验候选：保留首句，剩余同声短句合并预取，与串行基线对照。
+& .\app\src\test\tools\Run-MimoSimulation.ps1 -FirstShort
+```
+
+结果写入新的 `.tmp/mimo-simulation-<时间>/`，包含逐次 `verification.json`、中位数 `summary.md` 和源码摘要。只使用 `status=completed` 的结果；首轮无效计时数据保留作废标记。模拟采用 0.1 时间比例，墙钟除以该比例仅用于假设内比较，CPU/GC/调度误差也会被放大；记录所有重复值，不从三次样本报告 P95 或真实服务改善比例。`first_short_prefetch` 只存在于测试工具，不能误认为产品已经启用；生产调整仍参考真实服务与设备证据。
+
+### 手机验证与证据范围
+
 - adb 优先用 `Get-Command adb` 查找；本机 SDK 的候选路径为 `$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe`。用 `adb devices` 核对当前设备，不写死旧序列号。
 - 安装、修改设备设置或执行会改变数据的探针，按当前用户任务授权范围操作。测试前备份 `files/config` 与 `shared_prefs`，测试结束还原并核对一致性。
 - 真机 UI 验证默认通过无障碍节点树与文件/日志核对，零截图；优先核对已安装的 `app.noveltts.checker/.UiProbe` 当前能力，不绕过系统权限或修改手机安全设置。
@@ -154,11 +198,11 @@ $rows | Measure-Object -Property Tests,Failures,Errors,Skipped -Sum
 
 ### 配置与兼容
 
-- `multitts:<packId>:<engineCode>:<voiceCode>` 是外部客户端保存的稳定身份，不是品牌文案。重命名前缀属于迁移任务；界面名称变化不得顺带修改 ID。
-- 内部界面使用 `NovelTtsScreen` / `NovelTtsTheme`。命名整理保留导出服务 `app.noveltts.service.MultiTtsService`、偏好文件 `multitts` / `multitts.reading` / `multitts.text` / `multitts.secrets`、Keystore 别名 `multitts.license` 及原版语音包解析兼容；修改这些标识须有迁移与回归依据。原生库来源及参考项目说明按事实保留，不能通过改名删除来源记录或擅自替换依赖。
+- `noveltts:<packId>:<engineCode>:<voiceCode>` 是唯一生成和解析的音色身份。配置中的音色引用是不透明值，按原文读写，缺失时保留给用户重选；不转换旧前缀、不合并新旧键，不替换正文、正则、指令、URL 或密文。原版语音包读取独立保留，新导入原包直接生成 NovelTTS 音色。
+- 系统服务只保留 `NovelTtsService`，HTTP 旧 ID 按未知音色报错。普通设置、正文与续读直接使用 `noveltts*` 文件，不复制旧文件、不搬移旧内容键。仅旧凭据密文复制到 `noveltts.secrets`，目标优先，提交后保存独立回执，防止清除后复活。新密文使用 `noveltts:v1:` envelope 和 `noveltts.credentials.v1` 密钥，旧密文用原 `multitts.license` 读取；读取不得重加密、创建缺失旧密钥或改变账号 stamp。取舍见[取消旧应用自动迁移](../.agents/notes/implemented/simplification/2026-12-05-remove-legacy-app-migration.md)。
 - 规则文件损坏与不存在必须区分。局部变更锁内读最新文件，编辑器校验打开时的基线；删除角色保留定向替换及 targetRoleId。不能拿旧 UI 副本覆盖整份配置。
 - 书籍长期绑定与请求短期上下文分开；`BookRolesRepository.prepare` 只填补未绑定人物，不因停用或重排改写旧绑定。三入口均在配置锁内读取当前书籍后冻结计划，回落音色不得写回人物；编辑使用原书 ID/版本，不从当前书籍重新猜保存目标。
-- 书籍主文件及 `.bak` 必须加入恢复事务；应用备份 schema 2、书库内部 schema 1 不混用。旧备份不含书库时保留本机；导入书库按 ID 整本合并，损坏和过期预览均不能无声覆盖。
+- 书籍主文件及 `.bak` 必须加入恢复事务；应用备份仅接受 schema 2，其他版本明确拒绝，书库内部 schema 1 不受影响。当前格式备份不含书库时保留本机；导入书库按 ID 整本合并，损坏和过期预览均不能无声覆盖。
 - 事务入口 `ConfigurationRecovery` 与 `RestoreTransaction` 同在 `data/backup/RestoreTransaction.kt`。回滚前完整校验 journal；先保留可恢复副本，再替换。
 - 包安装走临时目录、校验、备份、替换与失败恢复，不能先删除旧包。YAML 去除原类标签后用 `SafeConstructor` 解析，不能加载原 APK 的类。
 - 不支持或缺模型/许可证的音色不能提供给系统。导入声明成功不等于后端已实现。
@@ -168,7 +212,7 @@ $rows | Measure-Object -Property Tests,Failures,Errors,Skipped -Sum
 - Edge GEC 的特殊哈希、时间分桶及 CS64 小端顺序以 `EdgeGec` 和固定向量为准；不要改为普通 SHA-256。端点、握手头及版本参数以 `SettingsStore` / `EdgeTtsEngine` 为准，不复制旧文档中的“最新浏览器版本”。
 - Edge 二进制帧 payload 从 `2 + headerLength` 开始；不能按双 CRLF 搜索后再固定跳字节。
 - 微软当前 SDK/JNI 组合固定为 1.37.0 的本机方案。不能混换版本，不能延续已撤销的“已补 DT_NEEDED”结论。历史建议的 embedded 依赖迁移必须另作当前证据核对。
-- spool 等待超时先 `abort()` 再 `cancel()`，否则同步取消回调可能覆盖超时原因；预取失败等轮到该段才上报。停止后 AudioTrack 写入异常和迟到回调必须有界清理。
+- spool 超时先保存阶段快照与超时终态，再取消该尝试的句柄，避免同步取消回调覆盖原因；每次尝试独立持有截止定时器和句柄，当前批及一批预取一并取消。官方 MiMo 增量 spool 已交付音频后不得整段重试或换声。生产完成撤销截止，正常播放背压不算网络超时；预取失败等轮到该段才上报。停止后 AudioTrack 写入异常和迟到回调必须有界清理。
 - 系统 TTS 只由框架消费线程调用回调，静音也遵守 `maxBufferSize`；失败和空输入必须有终止回调。ISO3 locale 与音色 ID 不混用，服务保留 `CATEGORY_DEFAULT`。
 - 播放对象生命周期不重新绑定到 Activity 销毁；暂停试听与整篇朗读的恢复语义分开。取消只影响所属请求和会话。
 - worker 超时/中断后先解绑、再终止、等待 Binder 断开后释放队列；保留中断标志，不能降级到主进程执行不可信正则。
@@ -177,15 +221,22 @@ $rows | Measure-Object -Property Tests,Failures,Errors,Skipped -Sum
 
 ### Compose 与交互
 
+当前页面与按钮行为只维护在 [ARCHITECTURE 的界面契约](ARCHITECTURE.md#界面与播放交互契约)。本节维护修改约束，不复制页面清单；[apple-design](../.agents/skills/apple-design/SKILL.md)用于可预测操作、即时反馈和信息层级评估，按 Android 原生组件落地，不照搬网页样式。
+
+- 工作台和迷你播放条共用 `ReadingControls`；停止试听必须调用 `stopPreview`，不能清除原朗读。准备计划以 `currentSegmentIndex = -1` 表达，不从状态文案推断可暂停性。相关状态判定用 `ReadingControlsTest`，领域写入隔离用 `PageOwnershipTest` 回归；仍不等于实际音频或触摸验收。
+- 全局滑块的显示和有效区间复用 `SynthesisParameters`，不另造参数换算或迁移旧值。全局及来源语速拖动只改页面草稿，松手保存；加减按当前整数精度提交，边界禁用，重置回到实际默认值。区分下一请求的合成音量与当前媒体音量，不把偏好更新描述成实时重合成。清空撤销只存当前页面内存，不能把长正文副本放入 `rememberSaveable`。
+- 页面来源和详情由 `PageNavigation` 与 MainUiState 维护，配置/播放投影不能覆盖导航字段；主导航重置分支，声音内部切分保留调用来源。使用 `PageNavigationTest` 覆盖来源、循环去重及投影隔离；Android 返回优先级仍需设备核对。抽屉处理返回须覆盖 targetValue 为 Open 及动画进行中，不能只检查 isOpen。
+- 设置首页和详情标题共用 `SettingsDetailPage`，外壳负责唯一导航标题，内容不另造返回状态。页面保存状态只存轻量筛选/滚动，敏感凭据与长正文副本不进入保存状态。自定义可点击行至少 48 dp，滑块和加减/重置提供名称与实际值语义；保留系统字号与 Material 的默认反馈。平台行为参考 [Compose 无障碍默认行为](https://developer.android.com/develop/ui/compose/accessibility/api-defaults)。
+
 - `RoleConfigSheet` 的编辑基线有意固定；不要把 `state.roles` 加成会中途重置基线的 remember key。Sheet 的 `confirmValueChange` 保持稳定引用，变化值通过当前状态读取，避免重建导致反复入场。
 - `BookEditorSheet` 同样固定打开时的原书 ID/版本；草稿与操作 ID 用 `rememberSaveable` 保留，异步任务仍由 ViewModel 持有。不要把新加载的书库作为重置草稿的 key；声音池绑定和手动指定音色分别保留，切换模式不能隐式清空。姓名草稿最多接收 256 字符、别名原文最多 2048 字符，超长输入保留原草稿并提示；保存时仍按书名 80、人物名/别名 60、16 个别名校验。UI 校验须与仓库的 trim、去重、同名冲突和限额一致，不能替代锁内校验。
 - 书籍回归覆盖搜索/无匹配、连续多选池音色、64 项上限、失效音色保留、重排、取消确认、保存失败草稿、合并目标提示，以及 POOL → FIXED → DEFAULT → POOL 后原绑定仍在；关闭声音池只停止本面板发起且仍在播放的试听。
-- 主题首页和顶栏共用 `ThemeModeSelector`，保留外观详情路由、存储值及备份兼容。主题切换、系统明暗变化和旋转后重查书籍草稿；跨页播放控制分别验证朗读、暂停续读、试听和停止试听后的恢复。
+- 外观详情与顶栏共用 `AppearanceSelector`，其中明暗选择复用 `ThemeModeSelector`。新增配色时同时维护成对的主色/文字/容器和静态对比度测试；默认青绿、暖橙告警与红色错误语义保留。`themeColor` 必须同步 SettingsStore、状态投影及备份白名单；旧系统仅显示回落，不改写系统取色偏好。选择和恢复默认沿用 SharedPreferences.apply，立即更新内存，不能宣称等同于耐久落盘。相关 Android 验证按实际改动核对主题切换、系统取色、重启保存及当前草稿/播放保持。
 - UI 验证按实际改动面或用户反馈定点核对固定保存区、列表末尾、清空与错误提示可达；窄屏（约 360/375 dp）、横屏、系统大字号、键盘展开、系统减少动画、TalkBack、手势/三键导航栏与 Android 15+ 系统栏属于专项适配参考维度，仅在改动直接涉及对应布局/无障碍/系统栏或出现具体异常反馈时按需检查，不作为每次日常小改的强制全量矩阵。静态文本颜色对比度计算不替代实际渲染与遮罩核对，未测维度如实保留为未覆盖，不因此自动建单。
 - 旁白/对话显示的可能是回落音色。用户只改倍率时用 `updateBuiltInMultipliers`，不要把回落音色写成用户主动选择。
-- 保持青绿主色、少量暖橙提示、清晰阅读层级和现有 `AppIconGlyph`；不新增图标库，不整体移植网页动效。
+- 保持默认青绿主色、少量暖橙提示、清晰阅读层级和现有 `AppIconGlyph`；主题颜色通过统一 ColorScheme 选择，不在业务组件写死新配色，不新增图标库或整体移植网页动效。
 - 控件保留文字/语义与足够触控区，不能只靠颜色表达状态。动画不延迟错误和播放控制；无后端的入口不能伪装成可用操作。
-- 工作台、规则页和包页的详细状态行为见 ARCHITECTURE；UI 适配是否通过只在 ISSUES/证据中记录，不在设计规范里假定完成。
+- UI 适配是否通过只在对应证据记录，不在设计规范里假定完成；具体异常进入本机问题台账，无故障的未测维度不自动建单。
 
 ## 文档维护检查
 

@@ -80,14 +80,14 @@ engines:
 
 ```
 packId   = "vp-" + sha256(config.yaml + 0x00 + engines.yaml) 的前 16 位
-音色系统名 = "multitts:" + packId + ":" + engineCode + ":" + voiceCode
+音色系统名 = "noveltts:" + packId + ":" + engineCode + ":" + voiceCode
 ```
 
 `packId` 只由两个 YAML 的内容决定：同一个包重复导入得到相同的 ID，确认后覆盖升级；其他应用里保存的音色选择不会因为重装而失效。
 
 安装时还会计算整个 ZIP 的 SHA-256 作为内容版本，参与音频缓存键。YAML 不变而模型更新时，音色名不变，旧缓存会失效。直接改动已安装的模型目录不会触发新的内容版本，更新请走重新导入。
 
-应用已改名为 NovelTTS，音色名前缀仍是 `multitts:`。这是有意保留的：这个字符串保存在第三方阅读器和系统设置里，改掉会让所有已选音色失效。
+NovelTTS 生成、枚举 `noveltts:` 音色名，运行时精确匹配，不接受旧 `multitts:` 名称作为别名。原版语音包的配置、类型标签和模型读取继续保留；新导入原包直接生成 NovelTTS 音色，不依赖旧规则或书籍绑定的转换。旧应用数据中的引用保留为缺失音色，由用户重新选择；当前格式备份可以原样保存这些引用。包 ID、引擎与音色 code 的生成规则保持，包作者按本文协议制作新包。
 
 ## 旧版语音包（兼容）
 
@@ -209,7 +209,7 @@ ZIP 根目录只放 `online.yaml`。可以使用 YAML 或 JSON 语法。包声�
 | 字段 | 填写规则 |
 | --- | --- |
 | `schemaVersion`、`revision` | 格式版本为 1，包修订为正整数。新内容使用更高修订，可重复安装完全相同的 ZIP。 |
-| `packId`、`provider`、`voices[].code` | 构成 `multitts:<packId>:<provider>:<code>`。packId 和 code 最长 64 个 ASCII 字符，首位为字母或数字，后续还可用 `._-`。同包 code 唯一。旧原版包的 `vp-<16位小写十六进制>` 范围保留。 |
+| `packId`、`provider`、`voices[].code` | 构成 `noveltts:<packId>:<provider>:<code>`。packId 和 code 最长 64 个 ASCII 字符，首位为字母或数字，后续还可用 `._-`。同包 code 唯一。旧原版包的 `vp-<16位小写十六进制>` 范围保留。 |
 | `providerVoiceId`、`name`、`locale` | 服务 ID、显示名、BCP 47 语言。稳定 code 可与服务 ID 不同。 |
 | `defaults` | `rate` 为 0.25–4，`pitch` 为 0.25–2，`volume` 为 0–1，缺省均为 1。沿用全局、音色与角色倍率。思必驰映射到已实现的语速区间 0.5–2，音调由服务固定。 |
 | `styles`、`defaults.style` | Azure 音色可以列出服务返回的风格，默认值须在本音色列表内。应用支持试听、逐音色覆盖和导出。 |
