@@ -4,21 +4,23 @@ Status: implemented
 
 ## Problem
 
-原有 RulesRepository 与 RulesImport 各自实现规则字段编解码和分组读取，新增字段需要同步两份代码。MainViewModel 同时维护备份设置投影、恢复值归一化和界面更新，使存储转换依赖 UI 类。本篇承接[职责专项](../../proposed/architecture/2026-12-01-state-ownership-and-duplication.md)的第 0～1 节，不包含后续页面状态、业务操作和播放生命周期拆分。
+原有 RulesRepository 与 RulesImport 各自实现规则字段编解码和分组读取，新增字段需要同步两份代码。MainViewModel 同时维护备份设置投影、恢复值归一化和界面更新，使存储转换依赖 UI 类。本篇承接[职责专项](../../rejected/architecture/2026-12-01-state-ownership-and-duplication.md)的第 0～1 节，不包含后续页面状态、业务操作和播放生命周期拆分。
 
 ## Decision
 
-[RuleJsonCodec](../../../../app/src/main/java/app/noveltts/data/config/RuleJsonCodec.kt) 在 data/config 内部维护角色、替换与分组字段。解码显式区分 STORAGE、IMPORT、DRAFT：存储的角色缺 ID 时回落裁剪后的名称，导入及草稿使用导入 ID；草稿允许不完整的模式/查找和原始名称。schema 1 的排序迁移、备份副本、文件锁与原子写归仓库；外部导入大小/数量限制、冲突预览和合并归 RulesImport。字段顺序、旧 voiceId 和稳定音色 ID 保持。
+[RuleJsonCodec](../../../../app/src/main/java/app/noveltts/data/config/RuleJsonCodec.kt) 在 data/config 内部维护角色、替换与分组字段、分组归一化与唯一 ID 分配。解码显式区分 STORAGE、IMPORT、DRAFT：存储的角色缺 ID 时回落裁剪后的名称，导入及草稿使用导入 ID；草稿允许不完整的模式/查找和原始名称。备份副本、文件锁与原子写归仓库；外部导入大小/数量限制、冲突预览和合并归 RulesImport。早期 `schema 1` 自动迁移、双写 `voiceId` 与替换 `order` 字段已在 [2026-12-06 仓库精简](../simplification/2026-12-06-codebase-and-docs-streamlining.md) 中移除，当前统一使用 `schema 2` 与 `voiceIds` 数组。
 
-[BackupSettings](../../../../app/src/main/java/app/noveltts/data/backup/BackupSettings.kt) 承接设置投影和恢复归一化。SettingsStore 保留默认值、范围和提交；BackupManager 保留可迁移白名单与类型过滤；DataOperations 与 ConfigurationTransaction 承接恢复事务和提交后 UI 更新，Main 协调跨域刷新。投影保留原字段集合及计数，不能用原始 preferences 快照替代；endpoint、转发监听、本地 URI 和在线 Key 的导出排除仍由白名单保证。缺字段与 JSON null 不覆盖现值，显式空字符串按现有规则处理。
+[BackupSettings](../../../../app/src/main/java/app/noveltts/data/backup/BackupSettings.kt) 承接设置投影和恢复归一化。SettingsStore 保留默认值、范围和提交；BackupManager 保留可迁移白名单与类型过滤；DataOperations 承接恢复事务和提交后 UI 更新，MainViewModel 协调跨域刷新。投影保留原字段集合及计数，不能用原始 preferences 快照替代；endpoint、转发监听、本地 URI 和在线 Key 的导出排除仍由白名单保证。缺字段与 JSON null 不覆盖现值，显式空字符串按现有规则处理。
 
 本批不增加依赖、不改存储格式和凭据边界。恢复配置锁、提交失败传播、事务回滚和提交后主题更新顺序保持。归一化函数只转换传入值，不擅自填充缺键，也不能替代 BackupManager 的白名单和类型校验。后续操作迁出及旧入口裁剪归[页面、操作与播放所有权](2026-12-05-page-operations-and-playback-ownership.md)，下述 12-01 证据保留原范围。
+
+替换规则的 YAML/ZIP 边界、批量验证、按内容冲突比较及可选来源字段由[替换导入与管理](../feature/2026-12-07-replacement-import-and-management.md)承接；字段仍经共同 codec 保存到 schema 2，完整备份维持原恢复语义。
 
 ## 历史笔记检索
 
 [取消旧应用自动迁移](../simplification/2026-12-05-remove-legacy-app-migration.md)部分重叠：音色引用不再转换，应用备份只接受 schema 2；本篇继续持有共享 codec、规则字段缺省、设置白名单和恢复事务的归属决定。
 
-活跃笔记检索 RulesRepository、RulesImport、备份设置、编解码、settingsSnapshot 仅命中[职责专项](../../proposed/architecture/2026-12-01-state-ownership-and-duplication.md)，属于部分落地，双向关联且保留其 proposed 状态。长期架构候选与专项已互链，本批不改变其余方案；其余既有笔记继续保有筛选、Key、凭据恢复和音频契约，没有完全取代或需要归档的记录。
+活跃笔记检索 RulesRepository、RulesImport、备份设置、编解码、settingsSnapshot 仅命中[职责专项](../../rejected/architecture/2026-12-01-state-ownership-and-duplication.md)，属于部分落地，双向关联且保留其 proposed 状态。长期架构候选与专项已互链，本批不改变其余方案；其余既有笔记继续保有筛选、Key、凭据恢复和音频契约，没有完全取代或需要归档的记录。
 
 ## Alternatives considered
 

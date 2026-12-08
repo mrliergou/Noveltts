@@ -17,8 +17,8 @@ Status: implemented
 ## Related decisions
 
 - **部分取代并互链**：[音色与角色边界](../../implemented/architecture/2026-12-02-voice-and-role-rule-boundaries.md)的书籍/全局互斥决定由本篇取代；其系统旁白、HTTP 显式音色、声音池显式重配和成功后自动加入继续有效。旧隔离是为解决隐性抢声，本篇通过同屏可见范围和本书证据优先解决，不能只删除隔离。
-- **部分取代并互链**：[配置与预览收敛提案](../../proposed/architecture/2026-12-03-role-configuration-convergence.md)的分散入口和互斥方案不再采用；替换预览统一与按书定向替换仍是独立候选，本次不因此扩大实现范围。
-- **保留**：[候选发现](../../implemented/feature/2026-12-01-book-character-candidates.md)、[字段编解码](../../implemented/architecture/2026-12-01-rule-codec-and-backup-settings.md)、[状态职责提案](../../proposed/architecture/2026-12-01-state-ownership-and-duplication.md)分别继续维护成功后记录、存储兼容和长期拆分；其余检索命中的声音筛选、后台加载、弹层、验证与流程约束不被本篇取代。无完全吸收的已实施笔记，不归档旧篇。
+- **部分取代并互链**：[配置与预览收敛提案](../../rejected/architecture/2026-12-03-role-configuration-convergence.md)的分散入口和互斥方案不再采用。剩余替换预览建议按[实际样本与使用方式评估](../testing/2026-12-07-local-fixtures-and-replacement-assessment.md)撤出近期候选，仅保留实现边界；按书定向替换仍须明确需求，不扩大本篇范围。
+- **保留**：[候选发现](../../implemented/feature/2026-12-01-book-character-candidates.md)、[字段编解码](../../implemented/architecture/2026-12-01-rule-codec-and-backup-settings.md)、[状态职责提案](../../rejected/architecture/2026-12-01-state-ownership-and-duplication.md)分别继续维护成功后记录、存储兼容和长期拆分；其余检索命中的声音筛选、后台加载、弹层、验证与流程约束不被本篇取代。无完全吸收的已实施笔记，不归档旧篇。
 
 ## Alternatives considered
 
@@ -38,6 +38,10 @@ Status: implemented
 
 ## Consequences
 
+后续[自动配音与性别规则提案](../../proposed/feature/2026-12-08-voice-pool-defaults-and-gender-rules.md)规划角色选声偏好与可选的全局自动分配，保留本书优先、独立副本和既有固定/轮转行为；该能力尚未实施。
+
+替换列表的原件导入、来源冲突与大量规则操作由[替换导入与管理](../feature/2026-12-07-replacement-import-and-management.md)扩展共用列表组件，本篇的书籍/全局作用域与编辑器测试边界保持。
+
 用户在一个角色页面管理书内人物与通用角色，移除侧栏独立入口和工作台重复编辑列表。全局复用不迁移已有数据，复制失败或取消不改写书库，原绑定及定向替换 ID 保留。
 
-全局高级旧式规则继续匹配 AUTO 未归属片段，允许旁白的旧规则也仍会作用于旁白。全局同名冲突仍需用户修正别名，不以排序偷偷强选；独立复制需要分别维护，不持续同步。当前全局草稿测试明确排除本书人物，实际效果看工作台预览；替换测试的语境统一仍未实施。原工作台 RoleConfigSheet 的自定义分支代码暂保留兼容，没有可见入口，本轮不继续扩展为整个编辑器重写。
+全局高级旧式规则继续匹配 AUTO 未归属片段，允许旁白的旧规则也仍会作用于旁白。全局同名冲突仍需用户修正别名，不以排序偷偷强选；独立复制需要分别维护，不持续同步。当前全局草稿测试明确排除本书人物，工作台及外部新朗读请求使用当前书籍；替换测试差异只作边界记录，不要求日常听书复制段落测试。原工作台 RoleConfigSheet 的自定义死分支已随[仓库精简](../simplification/2026-12-06-codebase-and-docs-streamlining.md)移除。

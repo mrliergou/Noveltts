@@ -34,11 +34,11 @@ Status: implemented
 
 主要入口为 `ui/common/VoicePickerSheet.kt`、`VoiceField.kt`、`ui/books/BookEditorSheet.kt`、`ui/rules/RuleVoicePickerSheet.kt`、`ui/packs/PackVoicesSheet.kt`。增加小型筛选模型/偏好协作者，不扩写整块 MainViewModel；复用 `VoiceDescriptor` 已有身份和元数据，不改 `multitts:` 或书库 JSON。
 
-后续[状态职责专项](../../proposed/architecture/2026-12-01-state-ownership-and-duplication.md)以本篇的共享/局部边界与待验场景约束刷新和状态拆分，尚未实施该结构调整。
+后续[状态职责专项](../../rejected/architecture/2026-12-01-state-ownership-and-duplication.md)以本篇的共享/局部边界与待验场景约束刷新和状态拆分，尚未实施该结构调整。
 
 [人物候选](2026-12-01-book-character-candidates.md)在确认时复用人物编辑器与固定池分配，仍遵循本篇筛选和草稿语义；候选本身不取得音色。
 
-[声音池分类提案](../../proposed/feature/2026-12-04-gender-aware-voice-pool.md)复用这里的元数据与选择器，拟补齐在线音色分类并使人物偏好参与分配；筛选仍只控制可见性，不借切换男女视图重配已绑定人物。
+[配音偏好界面](2026-12-08-voice-preference-interface.md)复用这里的元数据与选择器，支持人工分类与偏好展示，偏好仅调整筛选后来源组内的候选顺序；全量人物选择保持共享筛选。筛选仍只控制可见性，不借切换男女视图重配已绑定人物。[自动配音提案](../../proposed/feature/2026-12-08-voice-pool-defaults-and-gender-rules.md)继续持有后续规则与全局自动分配范围。
 
 ## 历史笔记检索
 

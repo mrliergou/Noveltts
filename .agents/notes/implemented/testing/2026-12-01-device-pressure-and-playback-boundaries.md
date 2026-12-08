@@ -20,7 +20,7 @@ Status: implemented
 
 ## Existing decisions
 
-活跃笔记检索压力、锁屏、预取与测试策略，没有独立的同类决定。[后台加载与续读](../architecture/2026-12-01-background-loading-and-reading-writes.md)部分重叠于生命周期回归，保持其写入顺序决定；[状态职责专项](../../proposed/architecture/2026-12-01-state-ownership-and-duplication.md)仍保留未来职责拆分，本篇不取代。没有需要归档或拒绝的旧提案。
+活跃笔记检索压力、锁屏、预取与测试策略，没有独立的同类决定。[后台加载与续读](../architecture/2026-12-01-background-loading-and-reading-writes.md)部分重叠于生命周期回归，保持其写入顺序决定；[状态职责专项](../../rejected/architecture/2026-12-01-state-ownership-and-duplication.md)仍保留未来职责拆分，本篇不取代。没有需要归档或拒绝的旧提案。
 
 ## Alternatives considered
 

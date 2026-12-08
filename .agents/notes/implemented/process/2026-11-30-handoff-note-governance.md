@@ -8,7 +8,7 @@ Status: implemented
 
 ## Decision
 
-交接继续沿用现有文件职责：HANDOFF 保存工作区、设备与产物状态、结论适用范围和证据入口；PLAN 保存一个当前任务及最多两个后续任务；ISSUES 保存稳定问题编号、状态和剩余缺口；ROADMAP 保存产品边界与暂缓方向；ARCHITECTURE 保存当前实现；DEVELOPMENT 保存开发和验证方法。长期架构细节从 PLAN 迁入 [proposed 技术候选](../../proposed/architecture/2026-11-30-architecture-convergence.md)，ROADMAP 只维护 D-05 方向和入口。原提案保留取舍依据；对应部分实施后，更新状态与证据入口，剩余候选不把已完成任务重新挂起，也不构成开工或版本承诺。
+交接继续沿用现有文件职责：HANDOFF 保存工作区、设备与产物状态、结论适用范围和证据入口；PLAN 保存一个当前任务及最多两个后续任务；ISSUES 保存稳定问题编号、状态和剩余缺口；ROADMAP 保存产品边界与暂缓方向；ARCHITECTURE 保存当前实现；DEVELOPMENT 保存开发和验证方法。长期架构细节从 PLAN 迁入 [proposed 技术候选](../../rejected/architecture/2026-11-30-architecture-convergence.md)，ROADMAP 只维护 D-05 方向和入口。原提案保留取舍依据；对应部分实施后，更新状态与证据入口，剩余候选不把已完成任务重新挂起，也不构成开工或版本承诺。
 
 活动问题的准入和退出由[按原需求收口与用户反馈](2026-12-01-issue-scope-and-user-feedback.md)和[禁止过度防御式问题修复](2026-12-02-avoid-over-defensive-issue-fixing.md)进一步收窄：没有具体异常的测试组合、不方便稳定复现的历史/上游观察项和假设性边缘防御不常驻台账，取消专项、取消观察、合并和迁回路线图与完成分别记录；本篇的单事实源、证据与分发职责保持。
 
@@ -17,6 +17,8 @@ Status: implemented
 决策理由、真实备选和后果由 `.agents/notes/` 按技能维护。写前检索活跃笔记并核对分类目录，有归属就地更新；新想法先进入 proposed，落地时与相应变更同批转入 implemented。已实施决策被完全取代时，新篇接管独特理由、约束和验证缺口并更新入站链接；按用户明确要求，同批用技能脚本归档旧篇，覆盖技能的可删除默认。取代指针写在新篇，冻结的旧篇不追加文字；未实施且放弃的提案进入 rejected。
 
 技能完整副本放在项目 `.agents/skills/write-notes-like-deepseek/`，根目录的私有 npm 包只提供笔记维护命令，不增加 Android 依赖。`npm run verify-notes` 用 Node 24 串行运行技能原有的目录、格式、归档三个检查器，失败即退出。无需安装 npm 依赖。技能、校验入口和可分享笔记随对应改动共同维护；本机交接文件、配置、样本和原始证据仍按既有忽略边界保存。公开文件不链接忽略文件，笔记不复制设备标识、凭据或私有配置。
+
+本机小说、语音包和第三方规则按[集中测试资料与替换评估](../testing/2026-12-07-local-fixtures-and-replacement-assessment.md)统一归入忽略目录，目录内清单保存路径和原件摘要，HANDOFF 只提供导航。公开开发手册维护评估方法，临时验证报告维护结果；资料改名不改写历史设备证据。
 
 ## 规则冲突的归属
 

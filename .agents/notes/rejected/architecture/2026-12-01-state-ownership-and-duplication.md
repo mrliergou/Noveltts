@@ -1,6 +1,6 @@
 # Agent Note: 状态职责与重复实现的专项收敛
 
-Status: proposed
+Status: rejected — 操作与播放拆分已落地，窄状态投影样板已由 2026-12-06 仓库精简决定压平移除
 
 ## Problem
 
@@ -20,7 +20,7 @@ Status: proposed
 | 规则编解码重复 | [RulesRepository](../../../../app/src/main/java/app/noveltts/data/config/RulesRepository.kt) 与 [RulesImport](../../../../app/src/main/java/app/noveltts/data/config/RulesImport.kt) 原先各有角色/替换字段编码、解码与分组读取；RuleDrafts 已复用 RulesImport | 第 1 节已共享 RuleJsonCodec；缺省 ID、外部文件限制、草稿允许不完整等政策保持，实施与证据见纯转换笔记 |
 | 设置映射分散 | [SettingsStore](../../../../app/src/main/java/app/noveltts/data/settings/SettingsStore.kt) 维护键、默认值与取值范围，原先 Main 的 `settingsSnapshot`/`applyBackupSettings` 维护另一份字段映射，[BackupManager](../../../../app/src/main/java/app/noveltts/data/backup/BackupManager.kt) 维护可迁移白名单，UI 另有镜像 | 已确认维护点分散。导出排除 endpoint、转发监听等是有意边界，不是字段遗漏缺陷；第 1 节已迁出 BackupSettings 投影与归一化，仍区分 UI 状态、合成快照和可迁移设置 |
 | 编辑与保存路径重叠 | [RoleConfigSheet](../../../../app/src/main/java/app/noveltts/ui/workbench/RoleConfigSheet.kt) 与 [RuleEditorSheet](../../../../app/src/main/java/app/noveltts/ui/rules/RuleEditorSheet.kt) 都构造角色草稿；`saveConfiguredRole` 与 `saveRole` 都校验、写仓库、刷新状态。RolesPage/ReplacementsPage 还有相同导入结果处理 | 已确认共用业务步骤，简易入口的唯一名称/可用音色要求及高级入口的新分组、原始字段草稿不同。共用保存操作，保留入口政策和各自表单；不合并为万能编辑器 |
-| 音频转换与交付相似 | [Mp3PcmDecoder.normalize](../../../../app/src/main/java/app/noveltts/engine/edge/Mp3PcmDecoder.kt)、[OnlineWav.decode](../../../../app/src/main/java/app/noveltts/engine/online/OnlineWav.kt)、[AndroidTtsBridgeAdapter.resampleToPcm16](../../../../app/src/main/java/app/noveltts/engine/android/AndroidTtsBridgeAdapter.kt) 都做 24 kHz PCM 转换；Edge/微软后端有相同分块交付片段 | 部分相似，不能认定可互换：输入格式、混音、舍入、取消和预算不同。低优先级，先刻画输出再考虑纯算法抽取；HTTP 的 WavPcm 是写 WAV 头，不能当重复解码器 |
+| 音频转换与交付相似 | [Mp3PcmDecoder.normalize](../../../../app/src/main/java/app/noveltts/engine/edge/Mp3PcmDecoder.kt)、[OnlineWav.decode](../../../../app/src/main/java/app/noveltts/engine/online/OnlineWav.kt)、`AndroidTtsBridgeAdapter.resampleToPcm16` 都做 24 kHz PCM 转换；Edge/微软后端有相同分块交付片段 | 部分相似，不能认定可互换：输入格式、混音、舍入、取消和预算不同。低优先级，先刻画输出再考虑纯算法抽取；HTTP 的 WavPcm 是写 WAV 头，不能当重复解码器 |
 | 旧路径与多余公开入口 | SpeechController、SpeechVoice、SystemProxyEngine、旧 SynthesisEngine/VoiceProfile 和 Main 的 `saveRoleSet`/`saveReplacementSet` 经主源码、测试、清单及字符串引用复核后已删除 | 编译与 JVM 通过；EngineManager → AndroidTtsBridgeAdapter → WavAudio 仍有依赖，桥接和旧包读取保留 |
 | 其他大类 | [MultiSegmentSynthesizer](../../../../app/src/main/java/app/noveltts/engine/MultiSegmentSynthesizer.kt) 857 行，同时管理重试、缓存、spool、预取与取消；[DiagnosticsLog](../../../../app/src/main/java/app/noveltts/engine/DiagnosticsLog.kt) 542 行，包含脱敏、内存事件、磁盘写队列与轮转 | 是次级拆分候选，不是已确认故障。状态机耦合强，先保留；有测试隔离需求时再抽缓存/spool 或日志存储边界。AppIcons 等声明密集文件不因行数多而列为问题 |
 

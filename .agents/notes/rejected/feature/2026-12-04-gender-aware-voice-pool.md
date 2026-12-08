@@ -1,6 +1,8 @@
 # Agent Note: 按人物配音分类分配声音池
 
-Status: proposed
+Status: rejected — 由面向不同使用方式的默认行为方案替代；缺同类不绑定与默认姓名弱提示不再作为推荐默认。
+
+后续方案见[自动配音默认行为与性别规则](../../proposed/feature/2026-12-08-voice-pool-defaults-and-gender-rules.md)。下文保留原提案的取舍与参考范围，不代表当前实现或推荐默认。
 
 ## Problem
 

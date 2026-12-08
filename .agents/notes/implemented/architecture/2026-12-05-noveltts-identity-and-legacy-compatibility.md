@@ -19,7 +19,7 @@ Status: implemented
 
 - [取消旧应用自动迁移](../simplification/2026-12-05-remove-legacy-app-migration.md)部分取代本篇的全面转换决定：旧 ID 映射、普通偏好/续读复制及旧服务组件已退出，应用备份只接收当前版本；NovelTTS 主身份、原包解析、新密文和旧凭据读取继续有效。本篇原决定与 687 项验证保留其实施时范围，不代表当前仍承诺旧应用状态无感升级。
 - [页面、操作与播放所有权](../../implemented/architecture/2026-12-05-page-operations-and-playback-ownership.md)部分取代：职责拆分和资源隔离继续有效，仅“保留旧主身份”的决定由用户新要求改变，双方互链，不归档整篇。
-- [架构收敛候选](../../proposed/architecture/2026-11-30-architecture-convergence.md)的阶段 C 由本篇细化；[职责专项](../../proposed/architecture/2026-12-01-state-ownership-and-duplication.md)的稳定绑定约束以兼容解析实现，不再要求输出旧前缀。
+- [架构收敛候选](../../rejected/architecture/2026-11-30-architecture-convergence.md)的阶段 C 由本篇细化；[职责专项](../../rejected/architecture/2026-12-01-state-ownership-and-duplication.md)的稳定绑定约束以兼容解析实现，不再要求输出旧前缀。
 - [后台续读](../../implemented/architecture/2026-12-01-background-loading-and-reading-writes.md)、[凭据恢复](../../implemented/bug-fix/2026-12-01-online-service-credential-recovery.md)、[规则/备份转换](../../implemented/architecture/2026-12-01-rule-codec-and-backup-settings.md)部分重叠，保留顺序、事务、白名单和错误可见约束。
 - 活跃笔记中的角色、筛选和在线协议决定与主身份变更无冲突，保留其功能决定；没有完全取代需归档的笔记。
 

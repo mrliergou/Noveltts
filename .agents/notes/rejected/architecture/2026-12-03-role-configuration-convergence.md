@@ -1,6 +1,6 @@
 # Agent Note: 收敛角色配置的生效范围与预览职责
 
-Status: proposed
+Status: rejected — 互斥角色入口方案已被统一角色工作区取代，零散预览候选不再常驻提案目录
 
 ## Problem
 

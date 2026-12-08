@@ -1,6 +1,6 @@
 # Agent Note: 架构收敛与标识迁移候选
 
-Status: proposed
+Status: rejected — 核心目标已由职责拆分与身份精简笔记落地，剩余抽取由 2026-12-06 仓库精简笔记接管
 
 ## Problem
 

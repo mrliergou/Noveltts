@@ -10,7 +10,7 @@ Status: implemented
 
 只在音频已下载到临时文件后的平台解码调用处识别格式错误。保留资源上限、取消、截止时间和传输中断原有语义。使用完的 HTTP 响应由调用方关闭，在途取消由合成句柄负责。
 
-[状态职责专项](../../proposed/architecture/2026-12-01-state-ownership-and-duplication.md)将 PCM 共用算法列为条件性候选，继续保留本篇的格式/传输错误与取消边界；尚未实施音频结构调整。
+[状态职责专项](../../rejected/architecture/2026-12-01-state-ownership-and-duplication.md)将 PCM 共用算法列为条件性候选，继续保留本篇的格式/传输错误与取消边界；尚未实施音频结构调整。
 
 ## Alternatives considered
 

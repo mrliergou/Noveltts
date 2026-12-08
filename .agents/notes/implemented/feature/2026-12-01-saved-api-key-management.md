@@ -33,7 +33,7 @@ Status: implemented
 
 入口呈现由[声音入口与费用说明](2026-12-01-sound-entry-and-cost-guidance.md)持有；存储原子性继续由[凭据恢复笔记](../bug-fix/2026-12-01-online-service-credential-recovery.md)持有。本功能覆盖独立 MiMo 服务；百度当前只保存交换后的 Token，不能声称能找回未保存的百度 Secret Key，其他账号类型按其真实保存内容另行处理。
 
-[状态职责专项](../../proposed/architecture/2026-12-01-state-ownership-and-duplication.md)将本篇作为不可放宽的生命周期边界，明文展示不能随状态拆分迁入共享或保留状态；其中状态与生命周期拆分尚未实施。
+[状态职责专项](../../rejected/architecture/2026-12-01-state-ownership-and-duplication.md)将本篇作为不可放宽的生命周期边界，明文展示不能随状态拆分迁入共享或保留状态；其中状态与生命周期拆分尚未实施。
 
 ## 历史笔记检索
 

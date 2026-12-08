@@ -19,7 +19,7 @@ ISSUES 只保留有具体异常证据且尚未解决的故障，或当前明确�
 - [交接治理](../../implemented/process/2026-11-30-handoff-note-governance.md)部分重叠：沿用单事实源与稳定编号，本篇收窄活动问题的准入和退出条件，不取代文档、分发或笔记生命周期规则。
 - [分层设备验证](../../implemented/testing/2026-12-01-device-pressure-and-playback-boundaries.md)部分重叠：保留真实/受控/未执行的区别，将没有具体故障的扩展待办取消并交由反馈触发。
 - [共享筛选](../../implemented/feature/2026-12-01-shared-voice-filters.md)、[声音入口](../../implemented/feature/2026-12-01-sound-entry-and-cost-guidance.md)、[Key 管理](../../implemented/feature/2026-12-01-saved-api-key-management.md)和[弹层稳定性](../../implemented/bug-fix/2026-12-01-bottom-sheet-stability.md)部分重叠于验收范围，保留未覆盖事实，取消其独立补测承诺。
-- [职责专项](../../proposed/architecture/2026-12-01-state-ownership-and-duplication.md)、[纯转换实施](../../implemented/architecture/2026-12-01-rule-codec-and-backup-settings.md)与[人物候选](../../implemented/feature/2026-12-01-book-character-candidates.md)部分重叠于阶段收口；实现与剩余方案分开，不将迁出问题台账写成全部重构或自动采用已实现。
+- [职责专项](../../rejected/architecture/2026-12-01-state-ownership-and-duplication.md)、[纯转换实施](../../implemented/architecture/2026-12-01-rule-codec-and-backup-settings.md)与[人物候选](../../implemented/feature/2026-12-01-book-character-candidates.md)部分重叠于阶段收口；实现与剩余方案分开，不将迁出问题台账写成全部重构或自动采用已实现。
 
 检索其余活跃笔记，凭据恢复、MP3 错误、听者归属和启动写入的技术决定不变；没有被完全吸收的笔记，也没有需要拒绝的技术提案。
 

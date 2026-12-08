@@ -19,7 +19,7 @@ Status: implemented
 - 按 `versionCode`、`versionName`、版本、升版、打包、Release、发布检索 proposed、implemented、rejected，并核对已有 process 分类；没有独立的版本编号笔记，具体旧规则由 DEVELOPMENT 持有。
 - 与[交接治理](2026-11-30-handoff-note-governance.md)部分重叠并互链：继续由 DEVELOPMENT 维护操作规则，HANDOFF 保存当前包状态，本篇只补充命名取舍。
 - 与[统一角色入口](../architecture/2026-12-03-unified-role-workspace.md)部分重叠并互链：其验收包是此次混淆的触发点，注明包的测试状态，保持原验证事实。
-- [长期架构候选](../../proposed/architecture/2026-11-30-architecture-convergence.md)仅引用既有升版原则，与本次命名兼容；状态职责和角色配置收敛提案中的版本校验、配置版本不是应用发布编号。
+- [长期架构候选](../../rejected/architecture/2026-11-30-architecture-convergence.md)仅引用既有升版原则，与本次命名兼容；状态职责和角色配置收敛提案中的版本校验、配置版本不是应用发布编号。
 - 其余命中属于规则编解码、音色/角色边界、Key 管理、人物候选、声音入口、凭据恢复、弹层稳定及声音参数笔记的历史构建事实或数据版本约束；不取代其决定，不批量改写历史。没有完全吸收或过时提案，无须拒绝或归档。
 
 ## Alternatives considered

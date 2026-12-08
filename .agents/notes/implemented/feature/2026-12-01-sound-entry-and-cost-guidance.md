@@ -41,7 +41,7 @@ Status: implemented
 
 `NovelTtsScreen` 负责导航映射；`PacksPage`、`OnlineServicesPage`、设置入口与选择器负责展示和跳转；费用映射作为小型只读协作者，按真实 provider、规范化来源与模型判定。配置 JSON、系统音色 ID 和合成协议保持现状，不为显示费用增加账号接口或 SDK。
 
-后续[状态职责专项](../../proposed/architecture/2026-12-01-state-ownership-and-duplication.md)覆盖服务页刷新桥接与页面状态收窄，沿用本篇的草稿返回、更新确认和旧路由契约；结构方案仍未实施。
+后续[状态职责专项](../../rejected/architecture/2026-12-01-state-ownership-and-duplication.md)覆盖服务页刷新桥接与页面状态收窄，沿用本篇的草稿返回、更新确认和旧路由契约；结构方案仍未实施。
 
 ## 历史笔记检索
 

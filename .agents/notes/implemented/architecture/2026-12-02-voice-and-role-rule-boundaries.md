@@ -12,7 +12,7 @@ Status: implemented
 
 ## Decision
 
-后续[声音池分类提案](../../proposed/feature/2026-12-04-gender-aware-voice-pool.md)拟在现有首次分配和显式重配时应用人物配音偏好；它仍保留本篇的成功后采用、人工绑定与临时回落边界，尚未实施。
+[配音偏好界面](../feature/2026-12-08-voice-preference-interface.md)已在本书首次分配和显式重配时应用人工偏好，未指定或缺同类时仍从当前可用池选声；它保留本篇的成功后采用、人工绑定与临时回落边界。[自动配音提案](../../proposed/feature/2026-12-08-voice-pool-defaults-and-gender-rules.md)继续持有尚未实施的规则及全局自动分配。
 
 明确每一类音色与角色规则的**唯一职责与隔离边界**，消除隐性跨层覆盖：
 
@@ -37,7 +37,7 @@ Status: implemented
 
 - 本篇书籍/全局互斥部分由[统一角色入口与跨书复用](../../implemented/architecture/2026-12-03-unified-role-workspace.md)的新决定取代；下文保留原决定及其验证范围，系统旁白、重配与自动加入决定继续有效。
 
-- [角色配置与预览收敛](../../proposed/architecture/2026-12-03-role-configuration-convergence.md)部分重叠：提出时沿用本篇隔离与绑定决定，其互斥入口方案现由上述统一角色决定部分取代；剩余替换预览调整未实施。本篇对 HTTP 显式音色与替换顺序的描述按源码校正，不表示修改协议或执行顺序。
+- [角色配置与预览收敛](../../rejected/architecture/2026-12-03-role-configuration-convergence.md)部分重叠：提出时沿用本篇隔离与绑定决定，其互斥入口方案现由上述统一角色决定部分取代；剩余替换预览调整未实施。本篇对 HTTP 显式音色与替换顺序的描述按源码校正，不表示修改协议或执行顺序。
 - [按书收集人物候选](../../implemented/feature/2026-12-01-book-character-candidates.md)部分重叠：本篇沿用其提取规则、忽略列表与版本检查，在其基础上增加可选的「自动加入人物并配音」开关（默认关闭，保留原待确认模式）；双方互链。
 - [声音筛选、额度保护与在线参数](../../implemented/feature/2026-12-02-sound-filter-budget-and-online-params.md)部分重叠：共同面向日常听书配置清晰度，本篇负责音色与角色规则的层级边界；双方互链。
 - [禁止过度防御式问题修复](../process/2026-12-02-avoid-over-defensive-issue-fixing.md)约束测试范围：聚焦旁白归属、书籍/全局隔离、声音池重配与自动加入的直接回归，不展开无关矩阵。
