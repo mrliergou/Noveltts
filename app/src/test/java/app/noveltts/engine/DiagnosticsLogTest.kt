@@ -1,0 +1,157 @@
+package app.noveltts.engine
+
+import app.noveltts.data.backup.RestoreTransaction
+import app.noveltts.data.cache.ActiveAudioFiles
+import app.noveltts.data.voicepack.PackYaml
+import app.noveltts.data.voicepack.VoiceOverrides
+import java.io.File
+import java.nio.file.Files
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class DiagnosticsLogTest {
+    @get:Rule val temp = TemporaryFolder()
+
+    @Before
+    fun setUp() = DiagnosticsLog.reset()
+
+    @After
+    fun tearDown() = DiagnosticsLog.reset()
+
+    @Test
+    fun ringBufferHintsSanitizationAndSensitiveRedaction() {
+        val total = DiagnosticsLog.MAX_ENTRIES + 20
+        repeat(total) { index -> DiagnosticsLog.info(Category.UI, "第 $index 条") }
+        val entries = DiagnosticsLog.entries()
+        assertEquals(DiagnosticsLog.MAX_ENTRIES, entries.size)
+        assertEquals("第 20 条", entries.first().message)
+        assertEquals("第 ${total - 1} 条", entries.last().message)
+        assertEquals(DiagnosticsLog.MAX_ENTRIES, DiagnosticsLog.entriesFlow.value.size)
+
+        val secretText = "这是很长的朗读正文，绝不应该出现在诊断日志里。"
+        val hint = DiagnosticsLog.textHint(secretText)
+        assertFalse(hint.contains(secretText))
+        assertTrue(hint.contains("长度 ${secretText.length}"))
+        assertEquals(DiagnosticsLog.textHint("重复段落"), DiagnosticsLog.textHint("重复段落"))
+        assertEquals("…/packs/abc123", DiagnosticsLog.pathHint("/data/user/0/app.noveltts/files/packs/abc123"))
+
+        val logger = DiagnosticsLogger()
+        logger.warn(Category.STORAGE, "读取失败", "/data/user/0/app.noveltts/files/config/roles.json: open failed: ENOENT")
+        assertTrue(logger.entries().last().detail!!.startsWith("…/config/roles.json"))
+        logger.warn(Category.ENGINE, "堆栈", "x".repeat(900))
+        assertEquals(300, logger.entries().last().detail!!.length)
+        logger.warn(Category.ENGINE, "无明细", "   ")
+        assertNull(logger.entries().last().detail)
+
+        logger.registerSensitiveValue("private-license-123")
+        logger.warn(
+            Category.ENGINE,
+            "失败 private-license-123 token=token-secret-456",
+            "https://user:pass@example.com/tts?text=私密正文&token=abc123",
+        )
+        val redacted = logger.entries().last()
+        assertFalse(redacted.message.contains("private-license-123"))
+        assertFalse(redacted.message.contains("token-secret-456"))
+        assertFalse(redacted.detail!!.contains("私密正文"))
+        assertFalse(redacted.detail.contains("user:pass"))
+        assertTrue(redacted.detail.contains("example.com"))
+    }
+
+    @Test
+    fun persistenceRestoreClearAndRotationUseIndependentLoggerQuotas() {
+        val root = temp.newFolder("persist")
+        val storeDir = File(root, "diagnostics")
+        val todayBase = "diagnostics-" + SimpleDateFormat("yyyyMMdd", Locale.ROOT).format(Date()) + ".jsonl"
+
+        val logger = DiagnosticsLogger(maxFileBytes = 128L)
+        try {
+            logger.attachStore(root)
+            logger.warn(Category.SPEECH, "合成失败", detail = "长度 12")
+            assertTrue(logger.awaitWrites())
+            val firstJson = JSONObject(File(storeDir, todayBase).readLines().single())
+            assertEquals("WARN", firstJson.getString("l"))
+            assertEquals("合成失败", firstJson.getString("m"))
+
+            repeat(40) { i -> logger.warn(Category.UI, "第 $i 条消息填充内容") }
+            repeat(40) { i -> logger.warn(Category.UI, "第二批 $i 条") }
+            assertTrue(logger.awaitWrites(6000L))
+            val names = storeDir.listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }!!.map { it.name }.toSet()
+            assertEquals(4, names.size)
+            assertFalse(names.any { it.endsWith("-4.jsonl") })
+
+            logger.clear()
+            assertTrue(logger.awaitWrites())
+            assertTrue(storeDir.listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }.isNullOrEmpty())
+        } finally {
+            logger.reset()
+        }
+
+        val restoreRoot = temp.newFolder("restore")
+        File(restoreRoot, "diagnostics").apply {
+            mkdirs()
+            File(this, "diagnostics-20260101.jsonl").writeText(
+                listOf(
+                    "{\"t\":1,\"l\":\"BOGUS\",\"c\":\"ENGINE\",\"m\":\"未知级别\"}",
+                    "{\"t\":3,\"l\":\"WARN\",\"c\":\"UI\",\"m\":\"正常条目\"}",
+                    "not json at all",
+                ).joinToString("\n") + "\n",
+            )
+        }
+        val reader = DiagnosticsLogger()
+        try {
+            reader.attachStore(restoreRoot)
+            reader.restoreRecent(10)
+            assertTrue(reader.awaitWrites())
+            assertEquals(listOf("正常条目"), reader.entries().map { it.message })
+            reader.warn(Category.ENGINE, "新增条目")
+            reader.restoreRecent(10)
+            assertTrue(reader.awaitWrites())
+            assertEquals(listOf("正常条目", "新增条目"), reader.entries().map { it.message })
+        } finally {
+            reader.reset()
+        }
+    }
+
+    @Test
+    fun spoolJournalYamlAndOverrideRecoveryBoundaries() {
+        val spoolRoot = Files.createTempDirectory("spool-recovery").toFile()
+        val orphan = File(spoolRoot, "segment-old.pcm").apply { writeText("old") }
+        val active = File(spoolRoot, "segment-active.pcm").apply { writeText("active") }
+        val other = File(spoolRoot, "important.pcm").apply { writeText("keep") }
+        ActiveAudioFiles.protect(active).use { SpoolFiles.prepare(spoolRoot) }
+        assertFalse(orphan.exists())
+        assertTrue(active.exists() && other.exists())
+
+        val journalRoot = Files.createTempDirectory("journal-recovery").toFile()
+        val journal = File(journalRoot, "journal").apply { mkdirs() }
+        val target = File(journalRoot, "value").apply { writeText("current") }
+        File(journal, "0.bak").writeText("old")
+        File(journal, "manifest.json").writeText("""{"schema":1,"phase":"prepared","entries":[{"path":"value","backup":"0.bak","existed":true},{"path":"other","backup":"1.bak","existed":true}]}""")
+        val tx = RestoreTransaction(journalRoot, journal)
+        assertThrows(IllegalArgumentException::class.java) { tx.recover() }
+        assertEquals("current", target.readText())
+        tx.run(listOf(target)) { target.writeText("new") }
+        assertEquals("new", target.readText())
+
+        assertThrows(IllegalArgumentException::class.java) { PackYaml.parse("edgetts:\n - code: same\n - code: same", "engines: []") }
+        assertThrows(IllegalArgumentException::class.java) { PackYaml.parse("- invalid", "engines: []") }
+
+        val voiceRoot = Files.createTempDirectory("voice-reset").toFile()
+        File(voiceRoot, VoiceOverrides.FILE).writeText("broken")
+        val backup = File(voiceRoot, "${VoiceOverrides.FILE}.bak").apply { writeText(VoiceOverrides.encode(emptyMap())) }
+        VoiceOverrides(voiceRoot).resetCorrupt()
+        assertTrue(VoiceOverrides(voiceRoot).load().isEmpty() && backup.exists())
+    }
+}
