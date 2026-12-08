@@ -1,29 +1,22 @@
 # 架构与行为约定
 
-本文是当前实现与行为契约的维护入口，描述模块、数据流和交互；非平凡决定的理由、真实备选与后果按项目技能维护于决策笔记，不在这里复制生命周期或任务清单。功能摘要见 [README](../README.md)，总目标见[路线图](ROADMAP.md)。执行步骤与验证缺口分别保存在本机 `docs/PLAN.md`、`docs/ISSUES.md`；下文 `I-xxx` 为本机问题编号，克隆后不要求这些文件存在。这里描述“实现如何工作”，不表示每项都已经真机验收；修改与回归要求见[开发手册](DEVELOPMENT.md)。
+本文维护源码地图、核心数据流与不可破坏的行为红线；具体设计取舍见 `.agents/notes/`（按模块关键词按需检索）。功能概览见 [README](../README.md)，产品边界见 [路线图](ROADMAP.md)，构建与回归见 [开发手册](DEVELOPMENT.md)。
 
 ## 设计目标
 
-- **自己发声**：导入语音包后由本应用的后端直接合成，而不是把请求转发给设备上的另一个 TTS 引擎。
-- **三个入口，一条链路**：应用内朗读、Android 系统 TTS、HTTP 转发共用同一套规则、音色注册表和合成器；入口各自解析请求参数，再使用同一套规划与合成逻辑。
-- **可解释的多角色朗读**：本书人物优先，全局角色跨书参与，未选书时仅使用全局规则，不使用大模型识别人物；声音池为未绑定人物分配并持久保存声音。支持按书开启本地候选发现与可选自动加入，成功完成后记录，后续新计划才使用新人物。按用户选定的无归属策略处理连续对话，最终没有匹配时用默认对话音色，并显示不确定依据。
-- **不丢用户数据**：规则、设置和语音包的每次写入都可回滚；读取失败时暴露错误，不用空配置覆盖。
-
-产品范围与暂缓方向见[路线图](ROADMAP.md)。
+- **自己发声**：语音包仅声明音色，由本应用后端直接合成，不转发给其他 TTS 引擎。
+- **三入口一致**：应用内朗读、Android 系统 TTS 与 HTTP 转发共用规划、规则、注册表与合成器。
+- **可解释的多角色朗读**：本书人物优先、全局角色跨书参与，纯本地规则发现人物与推断性别提示，回落音色不覆写长期绑定。
+- **不丢用户数据**：配置写入原子可回滚；文件损坏暴露错误，不静默用空配置覆盖。
 
 ## 技术栈
 
 | 项目 | 取值 |
 | --- | --- |
-| 语言与界面 | Kotlin、Jetpack Compose（Material 3），单 Activity |
-| SDK 版本 | `minSdk 26`、`targetSdk 35`、`compileSdk 37`，JVM 17 |
-| ABI | 仅 `arm64-v8a` |
-| 在线后端 | OkHttp 4.12 WebSocket / HTTPS，PCM16 WAV 归一化或 MediaCodec 解码 MP3 |
-| 离线后端 | 微软 Speech `client-sdk` 1.37.0（版本必须与 Embedded 扩展库一致） |
-| 清单解析 | SnakeYAML 2.3（`SafeConstructor`） |
-| 存储 | JSON 文件 + SharedPreferences，不使用数据库 |
-
-包名与 `applicationId` 均为 `app.noveltts`。
+| 语言与界面 | Kotlin、Jetpack Compose（Material 3），单 Activity（`app.noveltts`） |
+| SDK 与 ABI | `minSdk 26`、`targetSdk 35`、`compileSdk 37`，JVM 17，仅 `arm64-v8a` |
+| 在线 / 离线后端 | OkHttp 4.12（WebSocket / HTTPS / SSE）、MediaCodec MP3 解码、微软 Speech `client-sdk` 1.37.0 |
+| 解析与存储 | SnakeYAML 2.3（`SafeConstructor`）、JSON 文件 + SharedPreferences（无数据库） |
 
 ## 整体结构
 
@@ -34,14 +27,12 @@ flowchart TD
         SYS[系统 TTS<br/>NovelTtsService]
         HTTP[HTTP 转发<br/>ForwardServer]
     end
-
     subgraph 文本规划
         PLAN[SynthesisPlanBuilder]
         PIPE[TextPipeline]
         ATTR[SpeakerAttributor]
         RULES[":rules 子进程<br/>正则执行"]
     end
-
     subgraph 合成
         MSS[MultiSegmentSynthesizer]
         CACHE[(AudioCache)]
@@ -50,7 +41,6 @@ flowchart TD
         MS[MicrosoftEmbeddedEngine]
         ONLINE[OnlineEngineAdapter]
     end
-
     subgraph 数据
         REPO[RulesRepository]
         BOOK[BookRolesRepository]
@@ -58,7 +48,6 @@ flowchart TD
         REG[VoiceRegistry]
         STORE[VoicePackStore]
     end
-
     UI --> PLAN
     SYS --> PLAN
     HTTP --> PLAN
@@ -76,397 +65,113 @@ flowchart TD
     STORE --> REG
 ```
 
-三个入口通过 `EntryDependencies.create` 统一创建设置、仓库、注册表、引擎与合成器；每个入口持有独立实例并负责关闭，共享配置锁、规则执行进程和后端调度器。工厂懒加载资源，不在规则子进程主动初始化，也不共享全局合成会话。每个入口在开始时冻结所需规则与合成设置；BGM 使用当前设置，播放期间的调整即时生效。
+三入口通过 `EntryDependencies.create` 独立持有设置、仓库、注册表与合成器并负责关闭，共享进程内配置锁、`:rules` 执行进程与 `BackendScheduler`；开始朗读时冻结规则与合成设置，仅 BGM 在应用内播放期实时响应调节。
 
 ## 源码布局
 
-源码位于 `app/src/main/java/app/noveltts/`。
+源码位于 `app/src/main/java/app/noveltts/`：
 
 | 包 | 职责 | 主要文件 |
 | --- | --- | --- |
 | （根） | 入口与路由 | `MainActivity.kt`、`NovelTtsApplication.kt` |
-| `runtime` | 三入口的依赖创建与资源关闭 | `EntryDependencies.kt` |
-| `domain` | 纯 Kotlin 的文本处理，不依赖 Android | `TextPipeline.kt`、`SpeakerAttribution.kt`、`SpeakerEvidence.kt`、`SynthesisPlanBuilder.kt`、`BookRoles.kt`、`Rules.kt`、`RuleValidation.kt`、`ReplacementBudget.kt` |
-| `rules` | 在独立进程里执行用户正则 | `RulesProcessService.kt`、`RulesProcessClient.kt`、`RuleWire.kt` |
-| `engine` | 多段合成、调度、重试、计时与日志 | `MultiSegmentSynthesizer.kt`、`EngineManager.kt`、`BackendScheduler.kt`、`RetryPolicy.kt`、`DiagnosticsLog.kt` |
-| `engine.edge` | Edge Read Aloud 后端 | `EdgeTtsEngine.kt`、`EdgeGec.kt`、`EdgeFrames.kt`、`Mp3PcmDecoder.kt` |
-| `engine.online` | HTTPS 合成、发音人目录、设备授权与在线包导出 | `OnlineEngineAdapter.kt`、`SpeakerDirectory.kt`、`DeviceAuthorization.kt` |
-| `engine.microsoft` | 微软 Embedded Speech 后端 | `MicrosoftEmbeddedEngine.kt` |
-| `engine.api` | 后端接口与资源预算 | `EngineApi.kt`、`ResourceBudget.kt`、`BoundedAudioBuffer.kt` |
-| `data.voicepack` | 语音包解析、安装、音色注册表 | `VoicePackStore.kt`、`PackYaml.kt`、`VoiceRegistry.kt`、`VoiceOverrides.kt` |
-| `data.online` / `ui.online` | 独立在线服务、非敏感预设存储、连接与调参界面 | `OnlineService.kt`、`OnlineServiceStore.kt`、`OnlineServicesViewModel.kt`、`OnlineServicesPage.kt` |
-| `data.config` | 规则、书籍人物、导入、草稿、阅读方案与续读快照 | `RulesRepository.kt`、`BookRolesRepository.kt`、`BookLibraryJson.kt`、`RuleMutations.kt`、`RulesImport.kt`、`ReadingSnapshot.kt` |
-| `data.settings` | 设置与加密凭据 | `SettingsStore.kt`、`SecretStore.kt` |
-| `data.backup` | 备份、还原与事务恢复 | `BackupManager.kt`、`RestoreTransaction.kt` |
-| `data.cache` | 音频缓存与文件引用计数 | `AudioCache.kt`、`CacheManager.kt`、`ActiveAudioFiles.kt` |
-| `service` | 系统 TTS 服务与前台服务 | `NovelTtsService.kt`、`PlaybackForegroundService.kt`、`ForwardForegroundService.kt` |
-| `forward` | HTTP 服务器与协议 | `ForwardServer.kt`、`ForwardProtocol.kt`、`TtsHttpHandler.kt`、`ForwardPcmCollector.kt`、`LegadoIntegration.kt` |
-| `audio` | 背景音乐、音频焦点与媒体控制 | `BgmPlayer.kt`、`PlaybackAudioPolicy.kt` |
-| `ui` | 状态、操作、应用播放与页面 | `MainViewModel.kt`、`MainUiState.kt`、`PageStates.kt`、`PageContracts.kt`、`AppPlaybackController.kt`、`ReadingRequest.kt`、各 `*Operations.kt`；Compose 页面按子包组织 |
+| `runtime` | 三入口依赖工厂与关闭 | `EntryDependencies.kt` |
+| `domain` | 纯 Kotlin 文本规划、归属、偏好/性别提示与校验 | `TextPipeline.kt`、`SpeakerAttribution.kt`、`SpeakerEvidence.kt`、`SynthesisPlanBuilder.kt`、`BookRoles.kt`、`CharacterDiscovery.kt`、`Rules.kt`、`VoicePreference.kt`、`GenderHintRules.kt`、`RuleValidation.kt`、`ReplacementBudget.kt`、`Hashes.kt` |
+| `rules` | 非导出 `:rules` 子进程正则执行与白名单序列化 | `RulesProcessService.kt`、`RulesProcessClient.kt`、`RuleWire.kt` |
+| `engine` | 多段合成、并发调度、重试与诊断日志 | `MultiSegmentSynthesizer.kt`、`EngineManager.kt`、`BackendScheduler.kt`、`RetryPolicy.kt`、`DiagnosticsLog.kt` |
+| `engine.edge` | Edge Read Aloud 与 MP3 解码 | `EdgeTtsEngine.kt`、`EdgeGec.kt`、`EdgeFrames.kt`、`Mp3PcmDecoder.kt` |
+| `engine.online` | HTTPS/SSE 在线合成、本地 WSOLA 变速与目录 | `OnlineEngineAdapter.kt`、`MimoSpeech.kt`、`MimoStream.kt`、`PcmSpeedProcessor.kt`、`SpeakerDirectory.kt`、`DeviceAuthorization.kt` |
+| `engine.microsoft` | 微软 Embedded Speech 离线后端 | `MicrosoftEmbeddedEngine.kt` |
+| `engine.api` | 后端契约、24 kHz PCM/WAV/SSML 工具与预算 | `EngineApi.kt`、`PcmAudio.kt`、`ResourceBudget.kt` |
+| `data` | JSON 深度/空串校验与原子写盘 | `JsonInput.kt`、`JsonStrings.kt`、`AtomicFiles.kt` |
+| `data.voicepack` | 双 YAML / `online.yaml` 解析、包内许可证与注册表 | `VoicePackStore.kt`、`OriginalPackParser.kt`、`PackYaml.kt`、`OnlinePack.kt`、`PackInput.kt`、`VoiceRegistry.kt`、`VoiceOverrides.kt` |
+| `data.online` / `ui.online` | 独立在线服务配置、余额/每日限额守卫与界面 | `OnlineService.kt`、`OnlineServiceStore.kt`、`OnlineUsageGuard.kt`、`OnlineServicesViewModel.kt`、`OnlineServicesPage.kt` |
+| `data.config` | 规则、按书人物、替换/角色导入冲突、草稿与续读 | `RulesRepository.kt`、`RuleJsonCodec.kt`、`BookRolesRepository.kt`、`BookLibraryJson.kt`、`RuleMutations.kt`、`RulesImport.kt`、`ReplacementImport.kt`、`ReplacementConflicts.kt`、`ReadingSnapshot.kt` |
+| `data.settings` | 偏好与 Keystore 加密凭据 | `SettingsStore.kt`、`SecretStore.kt` |
+| `data.backup` | 应用备份（schema 2）与跨文件恢复事务 | `BackupManager.kt`、`BackupSettings.kt`、`RestoreTransaction.kt` |
+| `data.cache` | 音频缓存与活动文件引用保护 | `AudioCache.kt`、`CacheManager.kt`、`ActiveAudioFiles.kt` |
+| `data.update` | 手动检查 GitHub 正式版 Release 与版本比较 | `AppUpdateChecker.kt` |
+| `service` | 系统 TTS 服务与前台保活服务 | `NovelTtsService.kt`、`SynthesisCallbackPump.kt`、`PlaybackForegroundService.kt`、`ForwardForegroundService.kt` |
+| `forward` | 本机 HTTP/1.1 服务与 Legado 导出 | `ForwardServer.kt`、`ForwardProtocol.kt`、`TtsHttpHandler.kt`、`ForwardPcmCollector.kt`、`LegadoIntegration.kt` |
+| `audio` | 应用内 BGM、音频焦点与 MediaSession | `BgmPlayer.kt`、`PlaybackAudioPolicy.kt` |
+| `ui` | 单一不可变 `MainUiState`、各 `*Operations`、导航与播放控制 | `MainViewModel.kt`、`MainUiState.kt`、`PageNavigation.kt`、`AppPlaybackController.kt`、`ReadingRequest.kt`、`RuleOperations.kt`、`BookOperations.kt`、`PackOperations.kt`、`DataOperations.kt`、`CacheOperations.kt` |
+| `ui.workbench` / `ui.books` | 工作台、默认声音配置与按书人物管理 | `WorkbenchPage.kt`、`RoleConfigSheet.kt`、`BookRolesPage.kt`、`BookEditorSheet.kt` |
+| `ui.rules` | 全局角色、替换规则、共用编辑器与性别提示弹层 | `RolesPage.kt`、`ReplacementsPage.kt`、`RuleEditorSheet.kt`（全局角色与替换共用）、`GenderHintRulesSheet.kt`、`ImportConflictSheet.kt`、`RuleGroupPickerSheet.kt` |
+| `ui.packs` / `ui.settings` / `ui.common` | 语音包管理、设置详情页与公共选声/偏好组件 | `PacksPage.kt`、`PackVoicesSheet.kt`、`OnlinePackDialog.kt`、`SettingsPage.kt`、`SettingsSections.kt`、`DataManagementPage.kt`、`VoicePickerSheet.kt`、`VoicePreferenceControls.kt` |
 
-`MainViewModel` 保留导航、首次加载、配置刷新、预览与设置入口，并薄转发页面动作。规则、书籍、包管理、备份/阅读方案和缓存分别归 `RuleOperations`、`BookOperations`、`PackOperations`、`DataOperations`、`CacheOperations`；SAF 读写及恢复编排归 `ConfigurationFiles`、`ConfigurationTransaction`。`AppPlaybackController` 独立拥有播放句柄、代际、AudioTrack、焦点、BGM、朗读会话与续读队列。
+`MainUiState` 是唯一聚合状态快照（由 `NovelTtsApplication` 持有的 `ViewModelStore` 维持，重建 Activity 不中断朗读），各 `*Operations` 与 `AppPlaybackController` 在同一 `StateFlow` 上原子更新。
 
-`MainUiState` 是单份原子聚合快照。页面通过 `RulesUiState`、`BooksUiState`、`PacksUiState` 等窄投影或 `WorkbenchUiState` / `SettingsUiState` 只读接口取值；操作通过 `UiStateAccess` 在同一 StateFlow 上原子更新，不建立独立可写镜像。完整刷新仍在配置锁内一次发布；书籍变更只刷新书库和预览，包/在线服务使用按修订去重的音色刷新，保留人物首次分配而不重载规则/方案或启动转发。初次加载失败重试必须完整读取，在线页服务 generation 单向刷新音色。
+## 文本管线与角色规则
 
-应用朗读的 ViewModelStore 由 `NovelTtsApplication` 持有，`MainActivity` 使用同一实例，关闭或重建界面不结束播放及已交给应用作用域的保存。首次完整加载、阅读内容读取与常见规则变更在 IO 线程执行；大文本持久化防抖，续读序列化在有序后台队列执行。结构与兼容取舍见[页面、操作与播放所有权](../.agents/notes/implemented/architecture/2026-12-05-page-operations-and-playback-ownership.md)，这些职责说明不替代实际设备验收。
-
-## 文本管线
-
-`TextPipeline` 把一段文本变成有序的朗读片段，每个片段带有角色、音色、倍率和命中解释。处理顺序：
-
-1. 文本规范化。
-2. 执行全文替换规则。
-3. **按段落**识别引号（`“”`、`「」`、`『』`、ASCII 双引号）。引号不跨段，未闭合的引号到段尾为止——漏写一个后引号不会让整章都被读成对话。
-4. 对每句引语做说话人归属（见下）。
-5. 在旁白 / 对话范围内执行对应的替换，再按句末标点分句。
-6. 超过单段字数上限的片段继续切分。
-7. 用旧式角色规则填补归属没有判出的片段。
-8. 执行指定角色的替换，过滤纯标点片段。
-9. 生成稳定的片段 ID，解析最终音色与回退原因。
+`TextPipeline` 顺序：文本规范化 → 全文替换 → **按段落**识别引号（不跨段，未闭合至段尾） → 说话人归属 → 旁白/对话替换与分句 → 单段字数切分 → 旧式规则补缺 → 指定角色替换与纯标点过滤 → 生成稳定片段 ID 与最终音色解析。
 
 ### 角色配置的作用域
 
-| 配置 | 当前生效范围 | 持久化归属 |
+| 配置 | 生效范围与优先级 | 存储归属 |
 | --- | --- | --- |
-| 旁白 / 默认对话 | 未命中角色的对应片段；已匹配角色使用其自己的音色与倍率 | SettingsStore；不是两条可删除的全局角色规则 |
-| 全局角色 | 所有书籍均可使用，本书命名证据优先；AUTO 判断引语，旧式规则还可通过 `onlyDialogue=false` 匹配旁白 | RulesRepository 的 roles.json；统一角色页的全局页签管理 |
-| 书籍人物 / 声音池 | 当前书籍内优先；声音池只负责分配，姓名与别名负责归属 | BookRolesRepository 的 book-roles.json；显式「加入全局角色」生成独立草稿，确认保存才写全局规则 |
-| 替换规则 | 两种模式共用；全文替换在归属前，旁白/对话替换在归属后，角色定向替换在角色确定后 | replacements.json；定向目标使用稳定角色 ID |
-| 阅读方案 | 切换默认声音、倍率及启用分组，不切书、不复制人物表 | ReadingProfiles 与设置 |
+| 旁白 / 默认对话 | 未命中角色的对应片段；不可删除 | `SettingsStore` |
+| 本书人物 / 声音池 | 当前书籍最高优先，命名证据覆盖重叠全局规则；`withRules` 映射为临时 AUTO 规则 `book:<bookId>:<charId>` | `book-roles.json`（内部 schema 1） |
+| 全局角色 | 跨书生效，未选书时独立生效；「加入全局」生成独立副本 `shared:<bookId>:<charId>` | `roles.json`（schema 2） |
+| 替换规则 | 全局共用；全文在归属前，旁白/对话在 AUTO 后，角色定向在归属后 | `replacements.json`（schema 2） |
+| 全局性别提示规则 | 作用于本书与全局未指定偏好人物；仅作建议与首次池分配参考，不覆写 `voicePreference` 或已有绑定 | `gender-hints.json`（schema 1） |
+| 阅读方案 | 切换默认音色、倍率与启用分组，不切书、不复制人物表 | `ReadingProfiles` 与偏好 |
 
-全文替换可以改变姓名或引号，进而影响归属；它不直接指定声音，但并非与归属完全无关。目标不在本次有效角色集合里的定向替换不会命中，原引用保留。
+- **测试范围差异**：工作台预览携带当前书籍；全局角色/替换编辑器的草稿测试仅基于全局规则，不带入当前书籍且不落盘。
+- **说话人归属（`SpeakerAttributor` / `SpeakerEvidence`）**：只分析同段紧邻旁白，优先级为「明确说话（含主语/听者/感官辨析，前后冲突放弃） > 弱动作提及（排除听者/宾语/否定/转述） > 无归属策略（默认 `INHERIT`，可选 `DEFAULT_VOICE`） > 旧式规则 > 默认对话」。每次规划创建新判定器，不跨请求继承上下文；单次分析受 2048/512 字与 128 匹配预算保护。
+- **按书人物、声音池与候选发现**：
+  - 仅对未绑定的 `POOL` 人物分配声音：有效偏好（`人工偏好 > 用户启用性别提示规则 > 内置显性称谓与去姓氏强名部用字兜底 > 未指定`）优先匹配池内同类，缺同类仍在可用池内按最少占用与池序分配；修改偏好/规则/分类、重启或调整池均不重绑已有音色，仅显式重配保存后变更。
+  - `CharacterDiscovery` 仅扫描单次输入前 100,000 字内完整直接引语与有限说话句式，在整篇完成/系统交付/HTTP 合成成功后经 `recordCompletedCandidates` 写入候选或自动入表（下一次新计划生效），试听/预览/失败/取消不写入。
+- **规则执行隔离（`:rules`）**：用户正则（角色/替换/性别提示）始终在非导出 `:rules` 子进程编译执行（`RuleWire` 白名单序列化），预览/校验 2 s、正式规划 10 s 超时，超时先解绑再终止进程，绝不回落主进程执行；另有输入长度、单次替换与累计展开预算。
 
-工作台实际预览携带当前书籍。全局角色编辑器的 `testRoleMatch` 明确标注不含本书人物；替换编辑器的 `testReplacements` 仍只使用全局角色且未传当前无归属策略。这些隔离测试不等同当前书籍下的实际朗读预览。替换编辑器的目标选择与目标缺失提示仅查看全局角色，尚未提供书籍人物选择；对应预览收敛仍为[提案](../.agents/notes/proposed/architecture/2026-12-03-role-configuration-convergence.md)。入口与跨书复用见[统一角色决定](../.agents/notes/implemented/architecture/2026-12-03-unified-role-workspace.md)。
-
-### 说话人归属
-
-`SpeakerAttributor` 对每句引语只看**同一段内紧邻**的前后旁白；`SpeakerEvidence` 从已配置的 AUTO 人物称呼中提取有限句式证据，不创建人物、不请求模型或网络。先合并前后明确说话证据，再考虑弱依据：
-
-| 依据 | 条件 | 结果与置信 |
-| --- | --- | --- |
-| 明确说话 | 前方未结束的旁白或后方首句中，有可解析的姓名、修饰语和说话动词；「甲对乙说」归甲，「甲听见乙说」归乙 | 唯一身份为高；前后指向不同人或明确句式含无法消解的身份歧义时，AUTO 放弃 |
-| 动作或提及 | 依次检查前方冒号/逗号引出、后方旁白、前方提及，排除听者、宾语、否定和转述。遇到听见他人声音的表述时，只采纳直接命名的已配置声源；声源不明时截止该次弱证据查找 | 中；单有冒号不再判高 |
-| 沿用 | 用户选择 `INHERIT`，引语前后都没有旁白，同一请求内已有可沿用人物 | 中；避开称呼对象而回看上一位不同人物时为低 |
-| 无法确定 | 冲突、超出有界分析范围或以上均未确定 | AUTO 为 UNKNOWN，仍允许旧式规则填补，最后用默认对话音色 |
-
-证据的处理边界：
-
-- 「人物大喝」「人物大喝道」可作明确说话依据。明确说话优先于动作提及，例如「易心一怔：“没错。”许山回答。」归许山。已结束的前方旁白只作弱依据，避免把上一句归属直接当成下一句的明确引出。
-- 两句引语之间的旁白以冒号结尾时，冒号引出后句；能在逗号处识别先前归属时再分开。例如「“好。”易心说道，许山问道：“走吗？”」分别归易心、许山。省略主语只允许从紧邻分句开头唯一已知姓名延续；中间出现未知人物时中断。
-- 引语中的名字不作说话证据；开头称呼匹配的全部人物排除为说话人。同位置同称呼属于多个人时保留歧义，不按人物列表顺序选取。
-- 同一身份的字面量别名按长度优先，完整姓名覆盖其内部的短名。AUTO 的普通称呼列表可用半角 `|` 或全角 `｜` 分隔。按书覆盖和合成使用同一份称呼解析，复杂正则与显式字面量保留原义。空匹配不抢占人物。
-- 已识别的「没有回答」「沉默不语」等否定/沉默模式及「想起……说过」等转述模式阻止弱推断；句号结束的旁白也适用。词表不是完整中文语法，未收录句式仍可能误判。
-- 单次候选旁白最多分析 2048 字，单分句最多 512 字、128 个原始姓名匹配；称呼只扫描引语开头 128 字。超过相应预算放弃该证据，不截断朗读正文。这些上限不替代规则 worker 的执行隔离，也不保证任意高级正则的运行时间。
-
-每个片段保留归属类型、置信和不超过 20 字的依据句，分段预览据此显示判断理由并标出「不确定」。不确定指已配角色但置信不是高；没有角色不等于已经判对。
-
-`AUTO` 只判断引语，优先于旧式规则。多个称呼由 `RoleAliases` 编为可逆的字面量并列；真正的正则仍由高级编辑器维护。缺少 `matchScope` 的旧数据按 `SEGMENT` 读取，不自动迁移；旧式前后旁白范围保留跨段相邻旁白的语义。`AUTO` 的音色轮转每句引语推进一次，旧式规则按分句推进。
-
-有效规则先按优先级降序、分组 order、条目 sortIndex 排序，再分为 AUTO 与旧式规则。旧式匹配按这个顺序取首个命中；提高旧式规则优先级不会覆盖已经确定的 AUTO 归属。SynthesisPlanBuilder 显式传递本书角色 ID，经 RuleWork 到 SpeakerEvidence；同一位置重叠的全局命名证据让位于本书命名证据。不同人物证据冲突及同一层级的同名歧义继续保守放弃，不按列表顺序强选人物，正则仍在 worker 内执行。
-
-`unattributedDialogue` 默认 `INHERIT`，用户可选 `DEFAULT_VOICE`，保存值和三入口行为保持兼容。空行不清空沿用状态，纯旁白段落、带旁白但无法确定的引语会清空。每次文本规划创建新的判定器，不维护跨系统 TTS 请求的角色会话；真实阅读器连续性仍须另行验证。
-
-请求边界会丢失前后文：前置/后置旁白分开请求时不能归属，上一请求的说话人不会自动沿用；引语中途切开后，不带起始引号的后半段可能被当成旁白。`ReaderInputBoundaryTest` 刻画这些现状，并对样本章整段与逐段输入作对照；这些断言通过表示限制可复现，不表示已经修复。书籍 ID 用于隔离长期人物、音色绑定与待确认候选；候选收集不补充跨请求对白上下文。
-
-这是基于规则的近似：未标注说话人的问答在沿用策略下仍可能读成同一个人，代词与复杂省略不能普遍消解，词表外听者/转述句仍可能误判。引号解析继续按段处理，复杂嵌套引语未覆盖。人工构造正反例通过不代表真实小说的整体归属准确率。
-
-### 按书人物与声音池
-
-`BookLibrary` 保存当前书籍 ID，`BookRoleProfile` 保存独立书籍 ID、声音池、人物、候选、忽略称呼、发现/自动加入开关（`discoverCharacters` / `autoAdoptCharacters`）和版本令牌；`BookCharacter` 保存人物 ID、姓名、别名与绑定方式。本书人物优先，全局角色跨书参与；用户可在声音池显式点击「按池重配人物」重配所有 `POOL` 人物（保留 `FIXED` / `DEFAULT`）。`ReadingProfile` 继续表示设置/分组方案，不用作书库，也不随切换方案改变当前书籍。跨书边界见[统一角色决定](../.agents/notes/implemented/architecture/2026-12-03-unified-role-workspace.md)，默认声音与重配理由仍见[原边界决定](../.agents/notes/implemented/architecture/2026-12-02-voice-and-role-rule-boundaries.md)。
-
-- 用户从「角色 → 本书人物」手动选书；切换「全局角色」页签只改变管理界面，不改变当前书籍。系统 TTS 和 HTTP 每次规划读取同一个当前选择，不根据调用 UID 或正文猜测书名。已捕获的计划与外部阅读器已排队音频不会随切书重建。
-- 人物可选声音池分配、手动指定或始终默认。只为声音池模式且尚未绑定的人物分配：在当前可用池项中选占用最少者，平手按池顺序；已有手动/自动绑定计入占用。池空或全不可用时保持未绑定，使用已解析的默认对话音色，下一次刷新或请求可再次尝试分配。
-- 分配结果先落盘再用于规划；重启、重复请求、池重排/移除及音色停用不重配已有绑定。手动改声和重新分配须保存确认。
-- `withRules` 将本书人物映射为临时 AUTO 规则，角色 ID 为 `book:<bookId>:<characterId>`，并保留全局分组与规则，不写回配置。`DEFAULT` 或尚未绑定人物使用默认对话音色，临时规则倍率为中性值；这不等于继承默认对话的倍率设置。
-- 「加入全局角色」使用 `globalRoleDraft` 创建独立副本，派生 ID 为 `shared:<bookId>:<characterId>`；锁内校验原书版本并读取最新规则，已有草稿先处理。仅复制原绑定，DEFAULT/未绑定人物须在全局编辑器选择音色；保存复用 `upsertRole(requireNew=true)`，重复加入不能覆盖已存在的全局角色。书库不写入，两边后续独立编辑，删除书籍不删除全局副本。
-- 书籍编辑在配置锁内读取最新文件，核对打开时的书籍 ID/版本；切书后迟到保存仍作用于原书，原书已更新或删除则拒绝。新建并选中一次写入，编辑任务由 ViewModel 持有；旋转保留小体积表单与基线，失败不清草稿。
-- `BookRolesPage` 按当前书籍、声音池摘要、人物列表分层；书籍选择及人物/别名支持搜索。改名、删除、恢复和人物合并收在更多菜单，删除与恢复仍需明确确认；恢复失败在当前页面保留反馈。
-- `BookEditorSheet` 使用固定标题/保存区与中间单一滚动列表。声音池连续勾选后统一保存，已选项可展开重排/移除；已有失效音色保留并提示。人物的声音池绑定与手动音色分别保存草稿，临时切换配音方式不清除原绑定，只有显式重新分配才清空池绑定草稿。姓名/别名即时校验，存储层仍在锁内执行最终校验；未保存退出需确认，保存期间阻止重复提交。
-- 合并明确保留目标人物 ID/声音，把来源名字加入别名。删除或合并不删除、不重定向旧的定向替换；失去目标的引用保留，相关规则不再命中。删除当前书籍后回到全局模式。
-- 规划不可用时保留 `requestedVoiceId`，实际声音临时回落默认；运行中允许回落的故障仅尝试快照中的默认对话音色，不拿另一个人物当默认。默认失败按原有错误路径结束，终止错误、取消和正常零音频保持既有语义。续读快照保存原指定音色及备用音色，原声重新可用后可恢复。
-
-每本书可开启「发现候选人物」，旧配置默认关闭。`CharacterDiscovery` 仅扫描本次输入前 100000 字符内的完整直接引语与紧邻说话句式，排除已知代词/泛称、听者、否定、转述、嵌套和冲突；不跨请求补上下文。未开启自动加入时，候选只保存姓名与最多三条引语摘要，不参与配音。应用整篇播放完成、系统成功交付、HTTP 合成完成后，通过 `BookRolesRepository.recordCompletedCandidates` 共用持久化；同时开启自动加入时，新发现称呼直接以 POOL 人物入表并分配可用池音色，后续新计划才参与配音。试听、预览、失败和完成前取消不写入。写入时冻结的书籍 ID/版本必须与当前选择相同，否则丢弃；中途切走再切回且书籍版本未变时，原书结果仍可记录，不跟踪选择历史。HTTP 完成点是合成成功，不代表客户端已经播放完毕。
-
-提取支持有限语气修饰与「道」「介绍着」，将修饰从未知姓名中分离；「笑起来」须有冒号和完整引语。「神情一松」「语气不变」可跨一个逗号延续具名主体，不能跨句号、换行、其他引语或请求；任意动作、听者和多主体长叙述不适用。发现仍是有限句式匹配，不扫描全文名字表，也不依赖特定作品人物名单。
-
-书库 schema 1 可选字段 `discoverCharacters` / `autoAdoptCharacters` / `candidates` / `ignoredNames` 与应用备份共用编码；旧配置的两个开关均默认关闭。分别上限 100 候选、每人 3 摘要、1000 忽略称呼，忽略列表满时保留最近项目。人物页集中确认/编辑与忽略；确认后沿用原声音池分配，人工删除或移除旧称呼后不再次推荐，手工重新添加或「重新发现已忽略称呼」可解除忽略。编辑器基线不复制候选列表。开启自动加入不会立即批量接纳旧候选；整本扫描和跨请求归属仍未实现，决定与边界见[候选发现笔记](../.agents/notes/implemented/feature/2026-12-01-book-character-candidates.md)及[规则职责边界](../.agents/notes/implemented/architecture/2026-12-02-voice-and-role-rule-boundaries.md)。
-
-### 规则执行的隔离
-
-用户正则的编译、匹配和替换全部在非导出的 `:rules` 子进程里执行。原因是 Java 正则无法靠线程中断可靠终止，一条灾难性回溯的表达式会卡死调用线程。
-
-- 主进程保留配置、凭据和音频；子进程只接收不可变的文本与规则数据。
-- 预览与校验的总预算是 2 秒，正式合成规划是 10 秒，包含排队与绑定时间。
-- 超时后先解绑、再终止子进程，等 Binder 断开后才释放队列，避免下一个请求绑到正在退出的服务上。
-- 另有输入长度、单次替换结果、累计替换展开量三层上限，超限作为错误报告，不当成「没有匹配」；未变化的扫描文本不反复扣除展开预算。
-- 等待中的普通预览可以被新预览替换，编辑器校验不受预览代际影响。规则临时文件在请求结束及进程首次使用时清理已知残留。
-
-## 合成链路
+## 合成链路与音色注册表
 
 ### 参数
 
-最终请求参数 = 入口基础倍率 × 注册表音色默认值 × 片段角色倍率，相乘后截断到有效范围：语速 0.25–4、音调 0.25–2、音量 0–1。VoiceRegistry 已把语音包/独立在线服务的来源语速折入 `defaultSpeed` 并限制范围，合成器不再重复乘来源倍率。来源按包/服务身份区分，在线语音包仍归语音包倍率。音频缓存以最终值为键。
+最终请求参数 = 入口基础倍率 × 注册表音色默认倍率（已折入分来源语速） × 角色倍率，限幅至语速 `0.25–4`、音调 `0.25–2`、音量 `0–1`（非有限值回落 `1`）。
 
-| 入口 | 旁白选择顺序（取可用项） | 基础倍率来源 |
+| 入口 | 旁白解析顺序（取可用项） | 基础倍率来源 |
 | --- | --- | --- |
-| 工作台 | 已选旁白 → 注册表首个可用音色（由 UI 加载时解析） | 工作台全局滑块 |
-| 系统 TTS 合成 | 已选旁白 → `request.voiceName` → `systemVoice` → 可用中文音色 → 首个可用音色 | 请求语速/音调；请求音量由 Android 播放框架处理 |
-| HTTP | 显式 `voice` → 未指定时使用已选旁白 → 可用中文音色 → 首个可用音色；显式音色不存在/不可用时返回 400 | HTTP `rate` / `pitch` / `volume`，省略时均为 1 |
+| 工作台 | 已选旁白 → 首个可用音色 | 工作台滑块（`SynthesisParameters` 换算；音量由媒体音量与合成音量分开控制） |
+| 系统 TTS | 已选旁白 → `request.voiceName` → `systemVoice` → 可用中文 → 首个可用 | 请求语速/音调；请求音量由 Android 框架处理 |
+| HTTP | 显式 `voice`（无效返回 400）→ 已选旁白 → 可用中文 → 首个可用 | HTTP `rate` / `pitch` / `volume`（默认 `1`） |
 
-三入口的默认对话音色不可用时均跟随本次解析的旁白。因此 HTTP `voice` 虽直接覆盖旁白，也会影响未单独配置有效默认对话音色时的回落。共用规划和合成链路不代表工作台全局滑块覆盖外部请求参数。
+默认对话不可用时跟随本次旁白；运行期临时回落不覆写人物绑定。
 
-工作台内部值继续由 `SynthesisParameters` 换算：语速 0–50 对应 0.50–1.00 倍，50–100 对应 1.00–2.00 倍；音调 0–75 对应 0.50–2.00 倍（25 为原声），音量 0–50 对应 0–100%。界面显示实际值并仅开放有效区间；历史音调大于 75、音量大于 50 仍按原换算限幅，显示不回写配置。
-
-非有限倍率回落到 1。旧角色保存的音调 2–4 可保留原值，但有效请求仍截断到 2；用户未改该字段时不借保存其它字段改写历史值。命中人物/全局角色时使用该规则倍率，未命中时使用对应内置角色倍率，两者不再相乘；音色不可用的临时回落不重写人物绑定。
-
-系统 TTS 的语速、音调收到的是百分比，客户端没有显式设置时会继承系统值；这是平台语义，不做额外修正。客户端音量由框架应用于播放，不再次乘进 PCM；角色与音色默认音量仍保留。
-
-### 多段合成
-
-`MultiSegmentSynthesizer` 统一输出 24 kHz、16 位、单声道 PCM。常规片段先查缓存，没有就完整合成到临时文件，再分块回放。官方 MiMo 预置模型的 SSE 音频使用增量临时文件，首块写入后即可回放，连续 WSOLA 状态跨网络块保留。每个 `SpoolAttempt` 独立持有生产句柄与截止定时器，任务同时管理当前和最多一批预取，停止一并取消；完成后取消生产截止，消费背压不会误判为网络超时。
-
-三入口在共用合成入口通过 `OnlineSynthesisBatches` 合并相邻在线短段；仅同角色、同旁白/对白类型、完整音色描述、倍率、原指定音色及备用策略一致时合并，不跨输入请求。上限取 96 字（含连接换行）与用户分段上限中的较小者，原长单段不重切；标点保留，批内用换行分隔，由后端决定停顿，固定段间静音仅加在批次之间。详见[实施决定与验证边界](../.agents/notes/implemented/architecture/2026-12-04-online-speech-latency.md)。
-
-规划器、预览和续读快照保持原片段，临时批次保存索引范围；播放开始显示范围，结束后推进至范围末尾，不推测句内时间戳。显式跳段和从指定片段恢复先截取原列表再合并；批内暂停恢复可能从该批起点重读，界面提示真实恢复位置。原首段实验保留既有门槛。
-
-- **串行模式**（纯离线系统 TTS、HTTP、试听）：逐批准备。
-- **预取模式**（应用内整篇朗读、含在线音色的系统 TTS）：当前批一到手就在后台备下一批，最多一批输出、一批准备。预取失败等轮到该批时才上报；系统 pump 排空已经接收的前批 PCM 后交付普通合成错误，stop、框架拒绝、主动 fail 和账号/授权失效（401/403）仍立即清队列并取消。这只保证普通错误前已接收字节的交付，不保证平台在 error 后继续播放其自身缓冲。
-
-诊断区分原片段数、合成批次数、准备等待及 `system-first-delivery`（从系统请求进入到首次成功框架音频交付）。框架交付不是扬声器可听首音；真实延迟与听感需设备对照。
-
-未交付音频的失败按 `RetryPolicy` 在同一音色上重试，再尝试备用音色；需账号音色不自动重试同一收费请求。增量音频已开始交付后，中途失败不重试或换声重放。书籍人物只使用快照中的默认对话音色，其余片段保留从同类片段选备用的行为。缺许可证、请求非法、已取消、资源超限和后端繁忙是终止错误，不重试也不换音色。
-
-正常结束但零音频的段跳过并记录警告，继续推进段号；空结果不重试或缓存，整篇零音频也能结束。网络 / 解码失败保留错误语义。常规重试和备用切换使用可取消的有界等待；Edge 保留握手状态码，401 / 403 / 429 终止常规重试与备用切换（403 的一次时钟校正仍由后端处理）；服务端关闭与取消竞态及时结束等待。
-
-单段预算为「20 秒 + 字数 × 150 毫秒」，以用户超时为下限、300 秒为上限。同一次尝试共用单调时钟截止时间，后端排队、Edge 收包 / 校时重试、解码与 spool 等待不会各自重置预算。异常和线程中断关闭尚未交付的文件与句柄；音频内存不足按资源超限结束。
-
-### 后端
-
-| 后端 | 实现要点 |
-| --- | --- |
-| Edge | 每段新建 WebSocket，收齐全部 MP3 帧后整段解码并重采样；握手 403 时按响应时间校正时钟重试一次。音量不进 SSML，在本地 PCM 上做增益 |
-| 微软 Embedded | 从语音包内的模型目录创建配置，经有界的推流缓冲输出 PCM；缺许可证直接报错 |
-
-HTTPS 提供商通过 `OnlineEngineAdapter` 调用包所选服务，读取有界的 WAV 或 MP3 后输出同一 PCM 格式。服务账号通过 `OnlineAccounts` 绑定包和来源，受限音频跳过持久缓存。账号变更使已准备片段失效。设备码账号收到 401 最多刷新并重试一次，403 和 429 终止。包更新与授权变更使注册表快照失效。各后端均在一段备好后开始回放。
-
-独立服务当前注册 `mimo-tts`，共用 `OnlineEngineAdapter` 的调度/取消/凭据检查。`OnlineRequests` 发送 MiMo `chat/completions` JSON 与 `api-key`；风格放 `user` 消息、正文放 `assistant` 消息。仅官方完整地址与 `mimo-v2.5-tts` 选择 SSE PCM16，`MimoStream` 校验逐事件音频和有效结束；单行/事件 1 MiB、累计 SSE 48 MiB、PCM 和 spool 各 16 MiB。其他地址/模型保留 `MimoSpeech` 的完整 WAV 解码及 24 MiB JSON 限额。空音频按格式失败处理。数值语速由本地连续 WSOLA 处理，保持原声音调，音量由本地 PCM 应用，不发送未实现的数值参数。服务超时与剩余请求截止时间取更小者；`MimoNetworkTiming` 与 `RequestTiming` 在后端失败和外层超时留下不含秘密的阶段快照。细节见[实施笔记](../.agents/notes/implemented/architecture/2026-12-05-mimo-streaming-and-stage-timing.md)。
-
-### 调度与资源预算
-
-`BackendScheduler` 在整个进程内共享：最多 2 个活动的后端请求加 8 个等待，前台请求优先于预取，超出返回繁忙。取消只作用于所属请求，不会误停其他入口。
-
-每一层分配前都检查上限：单段压缩音频 16 MiB、解码后原始 PCM 64 MiB、归一化 PCM 16 MiB、临时文件 16 MiB，HTTP 单请求总输出 32 MiB。这些是保护性上限，不是性能指标。
-
-### 音频缓存
-
-缓存键是 SHA-256，包含语音包内容版本（整个 ZIP 的哈希）、后端版本、音色 ID、最终语速 / 音调 / 音量和文本。同一个包换了模型后，音色 ID 不变，缓存仍会失效。正在读写的文件由引用计数保护，淘汰和手动清理不会删到它们。三个入口共享同目录的保守占用计数；正常写入未触顶时复用计数，每 30 秒重扫捕获外部变化，超限和强制检查及时扫描。大小和修改时间在扫描时读取一次，再按快照排序。
-
-## 语音包与音色注册表
-
-语音包只**声明**音色，真正出声的是后端。安装流程是：写入临时目录 → 校验 → 解压 → 解析 → 同 ID 更新确认 → 备份旧目录 → 替换。安装提交、删除与扫描共用锁；失败尝试回滚，回滚失败明确报告并保留恢复副本。启动时清理已知临时目录，目标缺失且只有一份可解析备份时自动恢复，歧义或损坏备份保留。格式与限额见[语音包格式](VOICE_PACK_FORMAT.md)。
-
-`VoiceRegistry` 汇总所有包里受支持的音色，并叠加用户的逐音色覆盖（别名、收藏、启停、默认倍率）；另外读入独立服务音色。服务预设的参数和启停由自身配置负责，不被包覆盖层遮蔽。`packs()` 仍只返回已安装 ZIP。三个入口和试听看到相同的合并结果；服务文件损坏时显示问题并保留包音色。
-
-`OnlineService` 使用服务 UUID 和稳定预设 ID，系统身份为 `noveltts:<service-id>:mimo-tts:<preset-id>`。`ServiceDiscovery` 先验证模型目录，官方 MiMo 使用内置静态音色预设，兼容服务可指定同来源动态目录。刷新仅增补，保留已有 ID 与参数。每次保存生成新 revision，`OnlineAccounts.current` 同时核对服务存在/启用/revision 与账号 stamp，旧响应不能交付。目录载入、连接验证、非静音测试与真实听感是不同状态；完整交互与扩展路线见[在线服务](ONLINE_SERVICES.md)。
-
-百度后端固定访问语音合成 HTTPS 端点，以表单发送令牌和双重编码的正文。每次请求少于 1024 个 GBK 字节，按码点保留全文并优先在句末拆分。各片段共用截止时间，全部 WAV 解码成功后才发布归一化的 PCM。客户端标识为本次安装生成的 UUID。账号材料不进入语音包。百度返回 HTTP 200 时仍需检查 JSON 业务错误。
-
-包内批测直接调用 `EngineManager.speak`，逐次用固定文本核对非静音 PCM，绕过播放与音频缓存。语音被拒或无有效 PCM 后可重测，当次明确失败的音色在注册表暂不可用。账号、限流、服务格式和网络问题暂停队列。状态按包、修订、账号和音色标识存放在 `OnlineVoiceAccess`，停止和页面关闭会取消在途请求及后续等待。
-
-`PackYaml` 按完整内容缓存解析结果；系统 TTS 与 HTTP 的 `VoiceCatalog` 另外保留最多 5 秒的音色可用性快照，空结果也缓存。包、许可证及覆盖层变更立即使快照失效，外部文件变化在过期后重新检查。冷扫描由调用线程等待完整结果；系统服务在 IO 协程预热，基类创建阶段跳过内部默认语言扫描，实际 Binder/合成回调仍按需等待，不能伪造空目录。损坏覆盖层只让注册表回落到包默认值，编辑与备份不静默覆盖坏文件。
-
-系统音色名固定为：
-
-```
-noveltts:<packId>:<engineCode>:<voiceCode>
-```
-
-旧原版包的 `packId` 由双清单内容决定，在线新格式的 `packId` 和逐音色 code 由作者固定，revision 管理更新。VoiceId 只生成 `noveltts:`，目录按完整 ID 精确匹配。配置、草稿、方案、覆盖和当前格式备份原样保存音色引用，不转换旧前缀或合并后缀相同的键；无法解析的引用走既有缺失提示、人工选择或播放回落，不能回写覆盖原绑定。原版包解析与应用身份迁移相互独立。目录条目与安装 ZIP 的 SHA-256 相同才显示「已安装」。仅 ID 或来源 URL 相同时允许「核对更新」。同 ID 更新确认按保存的音色 ID，分别统计全局角色、所有书籍人物、书籍声音池、已存阅读方案及当前三个默认音色槽的引用。不可读的角色、书库或方案显示「未知」。用户拒绝同 ID 更新时，安装器保留旧包，界面显示取消状态；确认超时单独提示重新导入。
-
-不可用的音色（缺模型、缺许可证、被用户停用）在应用内显示并说明原因，但不会出现在系统的音色列表里，避免其他应用选中一个必然失败的音色。
-
-## 系统 TTS
-
-`NovelTtsService` 是唯一的 `TextToSpeechService` 实现和 TTS intent 服务，旧组件已移除。音色验证、加载和请求精确匹配，不转换旧 ID；外部客户端需要重新选择引擎及音色。默认音色上报与合成旁白均优先使用工作台 `narratorVoice`，仅在其未配置或不可用时回落 `request.voiceName` / `systemVoice` / 可用中文音色，防止外部阅读器缓存旧默认音色覆盖旁白。计划线程经有界队列交接 PCM，只有框架合成线程调用回调，按 `maxBufferSize` 切块。成功为 `start → audioAvailable → done`，空文本直接 `start → done`，失败为 `error → done`。平台停止不覆盖成合成错误，通知停止返回服务错误。等待期限只累计无音频活动的时间，框架消费 PCM 的背压时间不计入。
-
-两处容易出错的协议细节：
-
-- `CHECK_TTS_DATA` 返回的是去重后的 ISO3 locale（如 `zho-CHN`），不是音色 ID。两者混用会让系统设置页崩溃。
-- 服务的 intent-filter 必须带 `CATEGORY_DEFAULT`，否则系统枚举不到这个引擎。
-
-## HTTP 转发
-
-监听由前台服务持有，Activity 销毁后继续运行。默认关闭，绑定 `127.0.0.1`。服务器是自己实现的最小 HTTP/1.1，严格解析请求头与请求体，整个请求（排队、读取、合成、写出）受同一个截止时间约束。接口细节见 [HTTP 接口](HTTP_API.md)。
+- **多段合成与调度（`MultiSegmentSynthesizer` / `BackendScheduler`）**：统一输出 24 kHz 16-bit 单声道 PCM。三入口经 `OnlineSynthesisBatches` 合并相邻同属性在线短段（上限 `min(96, 单段上限)`）。进程共享调度器限 2 活动 + 8 等待（前台优先于预取）；单段预算 `20s + 字数×150ms`（夹在用户超时与 300s 间），各层设压缩 16 MiB / 原始 PCM 64 MiB / 归一化与临时文件 16 MiB / HTTP 总输出 32 MiB 上限。缓存键为全参数与内容版本 SHA-256，活动文件引用计数保护。
+- **后端要点**：
+  - **Edge**：WebSocket 收齐 MP3 后整段解码重采样，握手 403 校时重试一次；401/403/429 终止常规重试。
+  - **微软 Embedded**：模型位于 `microsoft/<voiceCode>`，按 `microsoft/<voiceCode>/license.txt` → `microsoft/license.txt` → `license.txt` → 全局加密许可证读取，SDK 与原生扩展库须同为 `1.37.0`。
+  - **独立在线服务（MiMo）与 HTTPS 语音包**：共用 `OnlineEngineAdapter` 调度与凭据核对；官方 MiMo `mimo-v2.5-tts` 走 `MimoStream` SSE 增量播放（已交付音频后中途失败不整段重放），其余走完整解码；无服务端数值语速时经 `PcmSpeedProcessor` 本地 WSOLA 无变调变速。协议细节见 [ONLINE_SERVICES](ONLINE_SERVICES.md)。
+- **音色身份与注册表（`VoiceRegistry`）**：唯一格式 `noveltts:<packId>:<engineCode>:<voiceCode>`，精确匹配，旧 `multitts:` 引用原样保留并提示失效。包内音色覆盖（`VoiceOverrides`）与独立服务 `ServiceVoice.gender` 分开持久化，互不遮蔽。`PackYaml` 按内容缓存解析，系统 TTS / HTTP 的 `VoiceCatalog` 保留 5 秒可用性快照；不可用音色不暴露给系统。格式细节见 [VOICE_PACK_FORMAT](VOICE_PACK_FORMAT.md)。
+- **系统 TTS 与 HTTP 转发**：`NovelTtsService` 仅在框架合成线程按 `maxBufferSize` 回调；`CHECK_TTS_DATA` 只返回去重 ISO3 locale（不可混入音色 ID），服务声明须含 `CATEGORY_DEFAULT`。`ForwardServer` 默认关闭、绑定 `127.0.0.1`，由前台服务持有，协议见 [HTTP_API](HTTP_API.md)。
 
 ## 数据存储
 
-| 数据 | 位置 | 说明 |
+| 数据 | 位置 | 约束 |
 | --- | --- | --- |
-| 角色规则、替换规则 | `files/config/roles.json`、`replacements.json` | schema 2，含分组；旧版本读取时自动迁移并保留 `.bak` |
-| 书籍人物与声音池 | `files/config/book-roles.json` | 内部 schema 1，含当前书籍 ID、人物绑定与版本；独立于全局规则和阅读方案 |
-| 逐音色覆盖 | `files/config/voice-overrides.json` | 按系统音色名索引 |
-| 独立在线服务 | `files/config/online-services.json` 与 `.bak` | schema 1；32 个服务、每服务 128 个预设、文件 1 MiB；不含 Key |
-| 在线服务凭据 | SharedPreferences `noveltts.online.secrets` | Keystore 加密，绑定服务 ID、认证方式与 HTTPS 来源；不随备份导出 |
-| 音色筛选偏好 | SharedPreferences `noveltts.voice.filters` / `selection` | 来源、在线状态、收藏、语言、性别与费用；非敏感，独立于合成设置与手动备份 |
-| 设置、阅读方案、续读索引、草稿 | SharedPreferences（文件名 `noveltts`） | 草稿单独保留编辑基线，恢复后仍检查并发修改 |
-| 续读快照、最近文本 | `noveltts.reading`、`noveltts.text` | 大字段单独保存，避免每次改小设置重写全文；大字段分离仍先提交再移除主设置旧键 |
-| 许可证、转发令牌 | SharedPreferences `noveltts.secrets`；新 Keystore 别名 `noveltts.credentials.v1` | AES-GCM；新 envelope 为 `noveltts:v1:` 加 Base64(iv + ciphertext)，无标记旧密文只用 `multitts.license` 读取 |
-| 凭据复制回执 | SharedPreferences `noveltts.migrations` | 仅用于旧 `multitts.secrets` 密文复制；目标值优先，目标与回执提交后才算完成，普通设置和阅读内容不迁移 |
-| 语音包 | 应用私有目录 | 每个包一个目录，附带安装元数据 |
-| 诊断日志 | `files/diagnostics/` | 按天的 JSONL，单文件 512 KB 轮转 |
-
-写入规则：
-
-- JSON 音色引用按原文读写，旧 ID 不自动转换；普通设置、正文和续读直接读取 noveltts 文件，不复制旧偏好或搬移旧内容键。旧文件保留。唯一例外是旧凭据密文按缺失键复制，独立回执防止清除后复活；失败允许重试。普通读取不重加密、不改变在线账号的密文摘要，显式保存采用新密钥。恢复事务覆盖新偏好文件，冷启动恢复历史 journal 仍先于凭据访问。设计与边界见[取消旧应用自动迁移](../.agents/notes/implemented/simplification/2026-12-05-remove-legacy-app-migration.md)。
-- 规则文件：临时文件 → 重新解析校验 → 旧文件复制为 `.bak` → 原子替换。
-- 局部变更（删除、启停、移组、排序）在配置锁内重新读盘后再应用，不用界面上的旧副本覆盖整份文件。
-- 编辑器保存时带上打开时的基线，条目已被改动或删除就拒绝保存并保留草稿。
-- 备份还原和批量写入先快照规则、书籍与在线服务主文件及 `.bak`、设置、凭据和音色覆盖。单项服务的凭据提交复用同一恢复机制，覆盖服务主文件、配置备份、在线凭据 XML 和 Android 偏好备份。普通异常回滚磁盘和内存，进程中断后冷启动先恢复再读取。服务修改继续核对 revision 并原子替换配置。
-- journal 回滚前检查全部条目，损坏日志隔离保留并报告，避免永久阻断下一次事务。规则临时文件在替换前 fsync。
-- 备份排除 Edge 端点和 HTTP 启用 / 绑定 / 端口；规则备份读回保留总大小限制，不沿用单次外部规则导入的条数限制。显式选择导出凭据时文件仍是明文。
-
-系统自动备份已关闭并配置了排除规则，避免令牌和文本被云备份或换机迁移带走。换机请使用应用内的导出。
+| 全局角色 / 替换规则 | `files/config/roles.json`、`replacements.json` | schema 2，原子写 + `.bak`；损坏保留 `.corrupt` 拒绝覆写 |
+| 全局性别提示规则 | `files/config/gender-hints.json` | schema 1（用户列表 + `builtinEnabled`），损坏隔离 |
+| 按书人物与声音池 | `files/config/book-roles.json` | 内部 schema 1（限 2 MiB / 100 书 / 5000 人物 / 64 池 / 16 别名） |
+| 逐音色覆盖 / 在线服务 | `files/config/voice-overrides.json`、`online-services.json` | schema 1；服务文件不含 Key |
+| 加密凭据 | `noveltts.secrets`、`noveltts.online.secrets` | Keystore AES-GCM（`noveltts:v1:`），只读兼容旧 `multitts` 密文 |
+| 普通偏好 / 续读 / 正文 / 筛选 | `noveltts`、`noveltts.reading`、`noveltts.text`、`noveltts.voice.filters` | 大字段分文件防抖写；`ReadingWriteQueue` 保序提交 |
+| 诊断日志 | `files/diagnostics/` | 按天 JSONL，512 KB 轮转，脱敏路径/URL/凭据/正文 |
 
 ### 配置兼容与恢复细节
 
-- 规则文件 schema 2 使用 `groups` / `items`。缺文件表示空集合；损坏、缺必要结构或更高 schema 不能伪装成空配置。重复规则 ID 归一化为带后缀的 ID，未知分组回落默认组。`EXACT` 是整段正则匹配，`LITERAL_EXACT` 才是字面相等。
-- `RuleJsonCodec` 是仓库、导入及草稿共用的字段实现，显式区分 STORAGE / IMPORT / DRAFT。缺省 ID 和未完成表单政策保持各自兼容；文件迁移/原子写归 RulesRepository，导入限制/冲突合并归 RulesImport，草稿基线归 RuleDrafts。见[纯转换归属](../.agents/notes/implemented/architecture/2026-12-01-rule-codec-and-backup-settings.md)。
-- 内置旁白/对话存于设置，不能删除；自定义角色及其倍率存于规则。全局角色统一从角色页编辑，工作台只编辑默认声音。
-- 逐音色覆盖 schema 1 按稳定 systemName 保存别名、收藏、启停和可继承的倍率；文件限 1 MiB / 5000 条。删除包不删除覆盖与用户引用，同 ID 重装可恢复；别名/收藏不改变音频缓存身份。
-- 覆盖文件损坏时注册表使用包默认值，并保留编辑写保护；显式重置保留坏文件与已有好备份。更高版本数据不自动降级。
-- 草稿同时保存原始表单和打开时的持久化基线；恢复草稿不能绕过并发检查。新分组与条目同次提交；保存失败保持表单。
-- 规则导入预览带分组/条目指纹，确认时锁内重核；过期只刷新预览并要求再次确认，整体覆盖也不例外。单次外部导入与完整备份的数量边界不同，备份不能错误套用每类 500 条的限制。
-- 应用备份只读写 schema 2，其他版本明确拒绝，不自动升级；包含规则、设置白名单、方案、可选逐音色覆盖及书籍人物/声音池，大小限 4 MB。当前格式备份缺少书籍或覆盖字段时保留本机值，显式空书库在全部覆盖时清空书籍。缺失音色沿用恢复预览的手动映射或保留引用选择。书籍按 ID 整本跳过/覆盖，不按书名去重；还原只保留仍存在的当前书籍 ID，不自动选择备份中的另一书。恢复预览记录文件指纹和版本，写入前锁内重核；损坏修复须确认，原文件另存保留。首段实验报告和开关不迁移，凭据默认不导出。
-- `BackupSettings` 在数据层维护当前设置投影及恢复归一化；SettingsStore 拥有默认值、范围与提交，BackupManager 拥有迁移白名单和类型过滤。Main 保留恢复事务和提交后 UI 更新。原始偏好快照仅用于事务回滚，不替代导出投影；缺字段/null 保留现值，显式空值按现有字段政策处理。
-- 备份可选 `onlineServices` 字段包含服务及预设，不包含 API Key；恢复设置时按服务 ID 合并，缺字段保留本机，显式空列表在全部覆盖时清空。恢复使用预览文件指纹检查并生成新 revision；损坏修复保留原始字节。换机保留音色引用后需重新填 Key。
-- 书籍内部存储限 2 MiB、100 本、每书 500 人物、合计 5000 人物、每书 64 池音色、每人 16 别名；书名限 80 字符、人物/别名限 60。数据类型、重复 ID/同书重名、音色 ID 和结构严格校验，损坏文件不当空库；可从书籍页预览并恢复 `.bak`，或者从设置导入完整备份。
-- 本机恢复候选保留已知备份/损坏副本；不能解析的候选不可用，损坏恢复仍需显式确认。配置锁仅在主进程管理文件，规则 worker 不读写配置，不需要假造跨进程文件锁。
-
-### 阅读方案与续读
-
-阅读方案引用音色、启用分组、全局与内置角色倍率、标点过滤、静音和段长，不复制模型或自定义角色规则。方案切换只影响下一份计划，缺失音色/分组先预览映射。
-
-MainViewModel 以加载状态启动，在后台完成基础设置、独立阅读内容与目录读取后开放编辑；失败可重试，外部分享正文优先。启动恢复事务仍先于凭据读取。AppPlaybackController 的 ReadingRequest 冻结文本、当前书籍、角色与倍率，不保存页面导航和整份书库；ReadingSession 保留已规划片段，续读从保存段的开头恢复。恢复时按当前注册表解析已分配音色的可用性和音色默认参数；缺失时按回落策略提示。编辑新文本或试听不直接覆盖已保存阅读快照，失败后可以重试当前段或换备用音色。快照序列化、进度、备用音色与清除由播放控制器持有的 ReadingWriteQueue 按接受顺序提交；恢复等待队列完成，相同进度去重，快照失败后阻止该会话的索引写入。失败显示保存提示，不能把入队视为已耐久保存。见[后台加载与续读决定](../.agents/notes/implemented/architecture/2026-12-01-background-loading-and-reading-writes.md)。
-
-### 诊断与数据边界
-
-诊断内存上限 500 条，按天持久化，单文件超过 512 KB 轮转，最多保留 3 个历史文件；写入失败退化为内存。相同目录的历史每进程只恢复一次。日志脱敏路径、URL 和凭据，正文只保留长度与摘要，不输出完整用户文本。
-
-阶段计时区分排队、连接、压缩数据、解码、首个 PCM、首次写 AudioTrack 和播放头推进。播放头观测受调度影响，不能宣称等于扬声器可听首音；性能或听感结论须另有证据。
+- `RuleJsonCodec` 统一承担存储、导入与草稿编解码；局部修改必须在配置锁内重读最新盘面并校验编辑基线（乐观并发）。
+- 替换导入支持 schema 2 JSON、MultiTTS YAML 与含唯一 `replaces.yaml/yml` 的 ZIP（限 1 MiB / 5000 条，角色 JSON 限 500 条）；`ReplacementConflicts` 按查找/正则/范围/目标比较冲突，支持「保留已有」「使用本次」「全部保留」并保留来源字段。
+- 应用备份仅读写 schema 2（限 4 MB），通过 `RestoreTransaction`（journal + `.bak`）全量原子还原并支持冷启动故障恢复；默认不导出凭据，系统云备份已禁用。
 
 ## 界面与播放交互契约
 
-本节是当前界面结构和行为的维护入口；使用步骤见 [README](../README.md#快速开始)，实现约束与验证方法见 [DEVELOPMENT](DEVELOPMENT.md#compose-与交互)，未实施能力见 [ROADMAP](ROADMAP.md#暂缓与待决策方向)。本节不充当设备验收表，也不把设计目标写成已验证结果。此次取舍见[朗读操作与界面维护笔记](../.agents/notes/implemented/feature/2026-12-05-reading-controls-and-ui-contract.md)。
+- **导航与页面（`NovelTtsScreen` / `PageNavigation`）**：底栏四入口为「工作台 / 角色 / 声音 / 设置」，抽屉包含替换、诊断日志与系统语音设置；`PageNavigation` 在 `MainUiState` 维护轻量来源栈（不落盘），抽屉动画期间与编辑弹层优先拦截返回键，详情页单顶栏且隐藏底栏，保留迷你播放条。
+- **播放控制（`ReadingControls`）**：工作台与迷你播放条共用状态机（空闲 / 准备中 / 朗读中 / 已暂停 / 试听中 / 可恢复失败）；`stopPreview` 仅停试听不清空暂停会话；工作台全局滑块拖动更新局部草稿、松手保存，物理音量键固定调节媒体音量。
+- **核心编辑与弹层**：
+  - `RoleConfigSheet.kt` 仅编辑旁白/默认对话；`RuleEditorSheet.kt` 为全局角色与替换共用编辑器；`BookEditorSheet.kt` 编辑书名、声音池与人物；`GenderHintRulesSheet.kt` 管理全局性别提示与实时测试；`VoicePickerSheet.kt` 共享筛选与按有效偏好排序；底部弹层统一使用 `AppModalBottomSheet`（安全区外置测量），交互行热区 ≥ 48 dp，图标统一使用 `AppIconGlyph`。
+- **设置与手动检查更新**：设置首页按「个性化 / 朗读 / 连接与声音 / 数据与高级 / 关于」分组；「关于与更新」（`SettingsDetailPage.ABOUT`）仅在用户手动点击时查询 `mrliergou/Noveltts` 最新正式版 Release（复用 OkHttp + `ETag` 304 缓存，`403/429` 限流时自动 `HEAD /releases/latest` 读取正式版标签，强制 HTTPS 与 GitHub 域白名单，零新增权限）。
 
-### 页面与入口
+## 进程、权限与关键取舍
 
-主界面为 `NovelTtsScreen`，主题为 `NovelTtsTheme`，由 `MainActivity` 调用。四个底部入口保持稳定：
-
-| 入口 | 主要任务 | 子页面与返回行为 |
-| --- | --- | --- |
-| 工作台 | 输入正文、配置默认声音、核对分段、控制朗读 | 当前书籍可直接切换，管理入口进入角色页 |
-| 角色 | 管理人物、别名、声音池及全局角色 | 本书人物 / 全局角色并列；查看全局不取消当前选书 |
-| 声音 | 导入语音包、连接在线服务、管理音色 | 两类来源以分段控件并列，显示数量；底栏点击恢复本次界面会话的上次子页 |
-| 设置 | 调整朗读、网络、背景音乐、阅读器连接、备份与系统集成 | 首页按用途分组并显示摘要，详情逐级返回来源；固定顶栏标题共用 `SettingsDetailPage` |
-
-抽屉含四个主入口，以及替换、诊断日志、系统语音设置；在线服务快捷入口位于设置首页。`open=roles` 直达全局角色，`open=books` 直达本书人物；声音内部沿用 `PACKS` / `ONLINE_SERVICES` 路由。`open`、分享与外部安装请求消费后不因重建重放。外部身份与兼容范围见[配置兼容与恢复细节](#配置兼容与恢复细节)。
-
-`PageNavigation` 在 MainUiState 内维护当前详情和轻量来源栈。主导航切换清除旧分支，替换工具、设置详情与设置内在线服务记录来源；声音内部切分保留来源。手机返回和固定顶栏返回逐级回退，非工作台主页面返回工作台，只有工作台根页交给系统。抽屉包括展开/收起动画期间优先关闭，编辑弹层先处理自身返回。详情隐藏主导航并保留活动播放器，正文不再重复导航标题。`SaveableStateHolder` 按页面保留可保存的滚动和筛选，导航历史不落盘；进程重启回到根页。取舍见[设置层级与返回路径](../.agents/notes/implemented/feature/2026-12-05-settings-navigation-and-back.md)。
-
-### 工作台与播放
-
-工作台从上到下为：全局调节摘要 → 朗读文本 → 当前书籍 → 默认声音 → 分段预览。
-
-- 全局调节保持置顶；未保存展开偏好时默认折叠，已有偏好照常读取。展开显示常用语速、实际倍率和合成音量百分比；三项滑块拖动更新局部草稿，松手保存，提供加减微调及逐项重置（语速 1.00×、音量 100%、音调 1.00×）。音量每步 2%，0% 标为静音。界面只呈现有效范围，历史值仅在显示时限幅，不改写旧设置。基础参数来源和换算由[合成参数](#参数)维护。
-- 分来源语速默认折叠，拖动连续更新显示，松手后保存并刷新目录；来源倍率也作用于系统 TTS 和 HTTP。工作台全局调节用于新开始的应用内朗读/试听，暂停后继续仍沿用冻结参数，需停止再开始才采用新值。当前响度由手机媒体音量调节，MainActivity 的音量键目标固定为媒体流。
-- 清空正文后显示一次「撤销清空」，只在当前页面内存保留原文；输入新内容、填入示例或离开页面即释放，旋转不保留撤销历史。示例覆盖非空正文仍需确认。最近文本单独持久化并防抖，预览在后台计算并忽略迟到结果；筛选不确定片段保留原始段下标。
-- 默认声音仅保留旁白/对话卡片与管理角色入口。角色文件读取失败时禁止修改全局角色，内置旁白/对话仍可调整。
-
-工作台和迷你播放条共用 `ReadingControls` 判定，按钮直接调用 `AppPlaybackController` 的对应操作：
-
-| 状态 | 主操作 | 其他操作与含义 |
-| --- | --- | --- |
-| 空闲 | 开始朗读；空白正文时禁用 | 提示先输入正文 |
-| 准备计划 | 准备朗读，暂不可暂停或跳段 | 取消仍可立即使用，不显示旧段号 |
-| 正在朗读 | 暂停朗读 | 停止、上一段、下一段；首尾禁用无效方向 |
-| 已暂停 | 继续朗读 | 停止、从头朗读、前后切段；继续从当前段开头恢复 |
-| 正在试听 | 停止试听 | 只取消试听并保留原朗读；若有暂停会话，工作台可结束试听并继续原朗读 |
-| 朗读失败且可恢复 | 继续朗读 | 工作台另有重试当前段、使用备用音色 |
-
-停止整篇朗读会清除续读会话；从头朗读使用当前工作台正文与配置。状态文本保留两行空间，朗读与暂停均保留进度。离开工作台后的主页面显示迷你播放条：段号/音色、进度、暂停/继续与停止；点摘要返回工作台，试听时仅提供停止试听。独立日志页不显示底栏。
-
-### 编辑与选择
-
-- `RoleConfigSheet` 从默认声音卡片进入，面板为屏高 70%，中部滚动、底部保存/取消固定；倍率以 0.05 微调，未改动的历史越界值保留。原自定义角色分支仍在源码，界面不提供入口。
-- 全局角色默认新建 AUTO 规则，支持高级匹配、多个音色、轮转和倍率。符号插入光标或替换选区，配对符号包住选区；书籍姓名/别名按字面录入，复制到全局时由 `RoleAliases` 编码，已有复杂正则保持。旧匹配范围仅在显式切换时迁移，AUTO 隐藏无效选项但保留历史字段。
-- 全局角色一次提交完整配置，草稿与基线复用 `RuleDrafts`；从书籍复制先核对原书版本，再打开草稿。关闭未保存面板需确认，保存失败保留草稿，创建不得覆盖已有 ID。
-- 删除角色或人物保留定向替换和原 `targetRoleId`，缺失目标显示提示并跳过。规则列表用单一 `LazyColumn`，拖动时保留边缘滚动、松手保存排序，并提供上移/下移替代操作；导入默认跳过冲突，整体替换需二次确认。
-- 旁白、人物、规则与声音池共享非敏感筛选偏好，搜索只属于当前表单；来源按包/服务 ID 分组，仅完整目录成功加载后清理失效来源。包内浏览使用局部筛选；已选列表、声音池 64 项和规则顺序分别维护。细节见[共享筛选](../.agents/notes/implemented/feature/2026-12-01-shared-voice-filters.md)。
-- 音色试听不改变选择；语言/性别来自元数据，未知不猜测。`VoiceField` 区分未选、不可用与原音色缺失，保留原 ID 并提示原因。搜索有可见标签和清空入口，选项整行可点且带选择语义。
-- 选择器的「管理声音」通过 `SoundManagementDialog` 保留底层草稿并停止试听，目标来源决定子页/展开项，关闭返回原选择；包更新确认在管理窗口之后呈现。更新先显示新旧版本和引用影响，确认状态由 ViewModel 持有；取消/超时保留旧包，提交时原目录已变化则拒绝。
-
-### 声音管理与设置
-
-- 包页使用 `LazyColumn`。导入和在线目录在操作卡内，未配置目录 URL 时默认折叠；包卡显示声明/接入/可尝试数量，主操作是浏览音色/查看声明、账号与参数，重查和删除在菜单内。未接入的后端只展示声明。
-- 在线服务使用通用入口「添加在线服务」，当前协议为 MiMo。连接与音色草稿由独立 ViewModel 持有，旋转保留；Key 不进 saved-instance-state。取消连接会取消 socket，开始落盘后防止重复保存；启停/删除不改写角色引用。进程被杀后的未保存草稿恢复未实现。音色参数、余额/限额、流式与兼容路径统一见 [ONLINE_SERVICES](ONLINE_SERVICES.md)，不在此复制协议清单。
-- 已保存 Key 默认遮罩，主动显示/复制才在 IO 取回；读取在配置锁与账号锁内核对服务 ID/revision、来源、认证和密文摘要。停用不阻止本人取回，隐藏/销毁/后台使代际失效并清除展示引用；替换草稿独立，复制带敏感标记。具体边界见[凭据管理](../.agents/notes/implemented/feature/2026-12-01-saved-api-key-management.md)。
-- 费用摘要由 `VoiceCosts` 按来源和模型提供带日期的政策说明，不能表示本人账号余额；官方 MiMo 余额由用户按需查询，详见[费用说明](ONLINE_SERVICES.md#选择音色与费用说明)。
-- 外观的明暗模式与主题颜色独立保存：白天、夜间、跟随系统；青绿（默认）、海蓝、靛蓝、玫瑰、琥珀、石墨六组浅深配色。Android 12 及以上还可使用系统壁纸配色；旧系统禁用该选项，但保留备份恢复的壁纸偏好，显示回落青绿。未知模式回落系统，未知颜色回落青绿。
-- 顶栏「主题」和设置「外观」进入同一个详情页，使用 `AppearanceSelector`，包含当前效果预览、明暗模式、带名称与选中标记的色块，以及「恢复默认：跟随系统 · 青绿」。选择立即更新并按现有偏好机制保存，不自动关闭；返回回到调用页面。设置首页显示模式和颜色摘要，详情不再叠加外层卡片。`NovelTtsTheme` 按两项偏好提供统一 MaterialTheme，按钮、选中容器、背景一起变化，告警暖橙和错误红保留；配色不重建播放所有者。
-- `themeColor` 是 schema 2 备份白名单中的非敏感字符串；缺字段或错误类型不覆盖本机，未知字符串归一化为青绿。恢复提交后由数据状态投影同时更新模式和颜色。静态配色只创建一次，系统取色按选择、明暗与配置缓存。设计取舍见[主题选色笔记](../.agents/notes/implemented/feature/2026-12-05-theme-color-selection.md)。
-- 设置首页按个性化、朗读、连接与声音、数据与高级分组，组内整行进入详情；阅读方案独立成页，首段实验位于「合成与网络 → 实验功能」。设置开关整行可操作；缓存容量松手提交，淘汰在 IO 执行。数据管理中的清空许可证、最近文本、日志需确认；导出使用 SAF 截断模式并显示结果。
-
-### 弹层与无障碍
-
-底部弹层统一使用 `AppModalBottomSheet`：顶部/水平安全区在拖动锚点测量外层处理，内容层只接收底部 inset，避免弹簧越界改变高度并触发动画循环；比例高度不能替代这一约束，键盘、滚动和业务关闭确认仍各自负责。见[弹层稳定性](../.agents/notes/implemented/bug-fix/2026-12-01-bottom-sheet-stability.md)。
-
-沿用原生 Material 点击反馈与手势，不为样式新增动画锁或模糊层。自定义交互行保留至少 48 dp 高度，展开控件提供状态语义，滑块提供名称及实际数值，装饰图标不重复朗读文字。文字随系统字号缩放，控件不靠固定宽度挤压关键值；设备验证范围按实际布局变更选择，方法见开发手册。
-
-应用内 `AudioTrack` 每次播放独立计帧，尾音等待超时只警告，不把整篇判为失败。BGM 只在应用内使用，运行中调整读当前设置，不进入系统/HTTP 音频，当前不做额外切段重播或渐变。
-
-## 首段实验契约
-
-`FirstSegmentExperiment` 只作用于应用内计划，默认关闭。它最多取首段前 96 个 UTF-16 单元，尽量按标点切分且不切断代理对；保留角色、音色、倍率与片段唯一 ID。它不是渐进解码。
-
-导入报告会先关闭开关；至少 30 组有效配对、首音中位数改善至少 10%、P95 不变差且取消/续读通过，设备相符时才允许用户手动启用。没有配对证据就不能宣称收益或伪造报告解锁。
-
-报告 JSON：`pairs` 为 `[{"controlMs":正整数,"candidateMs":正整数},…]`，另有 `cancelResumePassed`、`device`（MANUFACTURER/MODEL/SDK_INT）、`voiceId`（完整 systemName）、`voiceRevision`（完整后端/包 revision）、`parameters`（最终 rate/pitch/volume，以 `/` 分隔）。报告最多 100000 字符、1–1000 组、深度 5；缺字段拒绝。
-
-实际应用时再次比对设备、音色 ID、完整 revision 和最终参数。不同音色或模型、端点、倍率不能复用报告；报告与开关不进备份。配对测量还须保持语料与缓存条件一致。
-
-## 进程与线程
-
-| 进程 | 内容 |
-| --- | --- |
-| 主进程 | 界面、三个入口、配置、合成与播放 |
-| `:rules` | 只执行用户正则，不读配置、不初始化后端 |
-
-前台服务有两个：`PlaybackForegroundService`（朗读保活，类型 `mediaPlayback`）和 `ForwardForegroundService`（HTTP 监听，类型 `specialUse`）。「锁屏持续朗读」默认关闭，开启后只在有活动会话时续期有界的唤醒锁。
-
-应用播放通过 `PlaybackAudioPolicy` 请求音频焦点，维护 MediaSession，并处理耳机拔出。临时丢焦点后只自动恢复原整篇朗读，打断试听不触发原朗读恢复；具体中断仍受设备音频策略影响。
-
-release 构建明确关闭调试，尚未配置正式签名；暂不启用缩减，规则进程序列化按类名检查，开启混淆前必须验证保留规则和真机 IPC。构建出 unsigned APK 不代表完成发布。
-
-## 权限
-
-| 权限 | 用途 |
-| --- | --- |
-| `INTERNET` | 在线合成、发音人目录与服务授权、下载语音包、HTTP 转发 |
-| `FOREGROUND_SERVICE` 及两个子类型 | 朗读保活与 HTTP 监听 |
-| `POST_NOTIFICATIONS` | 前台服务通知 |
-| `WAKE_LOCK` | 朗读期间的唤醒锁，含可选的锁屏持续朗读 |
-| `ACCESS_WIFI_STATE`、`CHANGE_WIFI_STATE` | 在线音色朗读期间保持 Wi-Fi 连接 |
-
-微软 SDK 的清单会合并进 `RECORD_AUDIO`，本应用只做合成，已在清单里显式移除。
-
-## 主要设计取舍
-
-| 决定 | 理由 |
-| --- | --- |
-| 不用数据库 | 规则量级小，JSON 文件便于用户导入导出和手工恢复 |
-| 引号不跨段 | 网文常有漏写的引号；容错比完整支持跨段引语更重要 |
-| 当前归属只使用计划冻结时的人物/规则 | 本地发现成功后进入候选；主动开启自动加入时可直接入人物表，后续新计划才采用，不改变本次已生成音频 |
-| 正则放进子进程 | 是唯一能可靠终止失控正则的办法 |
-| 主身份 `noveltts:`，引用精确匹配 | 原版包解析保留，旧应用引用不转换；缺失音色由用户重新选择 |
-| 官方 MiMo 增量播放，其他路径保留整段交付 | 官方预置模型可提前交付 PCM；兼容地址与其他后端沿用完整响应，部分播放失败不整段重放；见多段合成与在线服务协议 |
-| 不可用音色不暴露给系统 | 系统里出现一个必然失败的音色比看不到它更糟 |
+- **双进程与服务**：主进程承载 UI/三入口/合成，`:rules` 仅执行用户正则；前台服务为 `PlaybackForegroundService`（`mediaPlayback`）与 `ForwardForegroundService`（`specialUse`）。
+- **权限**：`INTERNET`、`FOREGROUND_SERVICE*`、`POST_NOTIFICATIONS`、`WAKE_LOCK`、`ACCESS/CHANGE_WIFI_STATE`；显式 `tools:node="remove"` 移除微软 SDK 合并进来的 `RECORD_AUDIO`。
+- **不可破坏取舍**：无数据库（JSON 易备份恢复）、引号不跨段（网文容错）、正则子进程强隔离、主身份固定 `noveltts:`、不可用音色不暴露给系统。

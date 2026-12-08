@@ -10,19 +10,23 @@
 | `http_aispeech` | 思必驰样包接口（在线） | 原包 56 个发音人中有 55 个在 Android 上返回非静音 PCM，佚佚 `anonyg` 在该次测试中返回 400 |
 | `azure-speech` | Azure Speech REST（在线） | 已接入区域密钥、目录和合成，需用目标资源验收 |
 | `http-audio` | 用户指定 HTTPS 服务（在线） | 回环 HTTPS 验证目录、合成及设备码流程；每项真实服务需按权限与音频格式核对 |
-| `microsoft` | 微软 Embedded Speech（离线） | 可以，需要包内带模型目录，且用户已配置合法许可证 |
-| `bdotts` | 百度短文本在线合成 | 已接入，需自己的百度语音合成资源及对应音库权限。正式账号与真机待验 |
-| `xfpeiyin`、`bdetts` 等 | — | 不可以。语音包能安装、能在包详情里看到，但音色不会注册，也不会提供给系统 |
+| `microsoft` | 微软 Embedded Speech（离线） | 可以，需要包内带 `microsoft/<voiceCode>` 模型目录，并提供包内 `license.txt` 或全局许可证 |
+| `bdotts` | 百度短文本在线合成 | 已接入，需连接自己的百度语音合成资源与对应音库权限 |
+| `xfpeiyin`、`bdetts` 等 | — | 不支持合成；可在包详情看到声明，但音色不会注册给系统 |
 
-## 原版语音包（推荐）
+## 原版双 YAML 语音包（推荐）
 
-NovelTTS 直接读取原版 MultiTTS 的语音包。ZIP 根目录的结构：
+NovelTTS 直接支持原版 MultiTTS 的双 YAML 语音包。ZIP 根目录结构：
 
 ```
 pack.zip
-├── config.yaml      # 引擎代码 → 音色列表
-├── engines.yaml     # 引擎元数据
-└── （可选）模型目录  # microsoft 离线引擎需要
+├── config.yaml                 # 引擎代码 → 音色列表
+├── engines.yaml                # 引擎元数据
+├── license.txt                 # （可选）包级离线许可证兜底
+└── microsoft/                  # （可选）微软离线模型目录
+    ├── license.txt             # （可选）引擎级离线许可证
+    └── <voiceCode>/
+        └── license.txt         # （可选）单音色离线许可证（最高优先级）
 ```
 
 ### config.yaml
@@ -72,9 +76,18 @@ engines:
     note: 需要许可证
 ```
 
-`type` 目前只用于展示。原版的 `url/header/param/extendUI` 等引擎扩展不构成本项目的通用接口或脚本能力；不能因为保留某个清单字段就宣称对应后端可用。
+`type` 仅用于展示；原版 `url/header/param/extendUI` 等脚本或扩展字段不执行。解析前会先剥离 `!!org.nobody.multitts...` 等 Java 类型标签，再用 SnakeYAML `SafeConstructor` 解析为普通集合，不加载任何外部类。
 
-原版 YAML 里带有 `!!org.nobody.multitts...` 这类 Java 类型标签。解析前会先去掉标签，再用 SnakeYAML 的 `SafeConstructor` 读成普通的 map 和 list，不会加载任何外部类。
+### 离线许可证自动读取顺序
+
+对于 `microsoft` 离线音色，应用按就近优先级查找非空 UTF-8 许可证文件（上限 64 KB，拒绝越界路径）：
+
+1. `microsoft/<voiceCode>/license.txt`（单音色独立许可证）
+2. `microsoft/license.txt`（包内微软引擎共用许可证）
+3. `license.txt`（语音包根目录许可证）
+4. 应用「设置 → 合成与网络 → 微软离线语音许可证」（Android Keystore 加密保存的全局兜底许可证，兼容不含 `license.txt` 的原版离线包）
+
+任一层提供有效许可证且模型目录完整时，音色即标为可用；包内 `license.txt` 按需实时读取，不写入日志，也不随应用备份导出。
 
 ### 包 ID 与音色名
 
@@ -87,35 +100,7 @@ packId   = "vp-" + sha256(config.yaml + 0x00 + engines.yaml) 的前 16 位
 
 安装时还会计算整个 ZIP 的 SHA-256 作为内容版本，参与音频缓存键。YAML 不变而模型更新时，音色名不变，旧缓存会失效。直接改动已安装的模型目录不会触发新的内容版本，更新请走重新导入。
 
-NovelTTS 生成、枚举 `noveltts:` 音色名，运行时精确匹配，不接受旧 `multitts:` 名称作为别名。原版语音包的配置、类型标签和模型读取继续保留；新导入原包直接生成 NovelTTS 音色，不依赖旧规则或书籍绑定的转换。旧应用数据中的引用保留为缺失音色，由用户重新选择；当前格式备份可以原样保存这些引用。包 ID、引擎与音色 code 的生成规则保持，包作者按本文协议制作新包。
-
-## 旧版语音包（兼容）
-
-旧版 `pack.json` 只是「音色声明加系统引擎绑定」，不包含 NovelTTS 的合成音源：
-
-```json
-{
-  "id": "legacy-example",
-  "name": "旧格式示例",
-  "version": "1.0.0",
-  "author": "Example",
-  "description": "旧版语音包格式示例",
-  "voices": [
-    {
-      "id": "external-default",
-      "name": "外部系统音色",
-      "locale": "zh-CN",
-      "engine": "com.example.tts",
-      "voiceName": null,
-      "requiresNetwork": false
-    }
-  ]
-}
-```
-
-- `id` 必须匹配 `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`。
-- 这类包可以安装和展示，但**不会**注册系统音色。
-- 新的语音包请使用上面的 YAML 格式。
+NovelTTS 统一生成并精确匹配 `noveltts:` 音色名，不把旧 `multitts:` 前缀视为别名；旧应用引用保留为缺失提示供用户重选。
 
 ## 在线目录
 
@@ -148,6 +133,7 @@ NovelTTS 生成、枚举 `noveltts:` 音色名，运行时精确匹配，不接�
 | 解压后总大小 | 1.5 GB |
 | 解压条目数 | 5000 |
 | 单份 YAML / JSON 清单、在线目录 | 4 MB |
+| 包内 `license.txt` | 64 KB |
 | JSON 嵌套深度 | 16 层 |
 | 可用空间 | 不少于包体的 3 倍 |
 
@@ -182,7 +168,7 @@ adb shell am start -n app.noveltts/.MainActivity --es open voicepacks
 
 - 没有发布者签名校验。`sha256` 只能发现传输损坏和简单篡改，不能证明来源，请只安装可信来源的语音包。
 - 应用允许明文 HTTP，以便使用局域网或自建服务；公网分发请使用 HTTPS 并提供 `sha256`。
-- 微软离线包必须随包提供模型目录，许可证由用户自行填写。缺许可证的音色在应用内标为「缺许可证」，不会出现在系统音色列表里。
+- 微软离线包需随包提供 `microsoft/<voiceCode>` 模型目录，并在包内放置 `license.txt` 或在设置中配置全局许可证；缺少模型或许可证的音色不会暴露给系统 TTS。
 - 删除语音包后，引用它的角色和阅读方案不会被自动删除；应用会提示音色不可用并回落，重新安装同 ID 的包即可恢复。
 
 ## 在线语音包制作
@@ -196,8 +182,8 @@ ZIP 根目录只放 `online.yaml`。可以使用 YAML 或 JSON 语法。包声�
 3. 在项目根目录用 PowerShell 7.4 或以上执行下列命令。第一条生成可导入的包，第二条演示用 UTF-8 CSV 批量替换音色及默认倍率。输出目录须已存在。工具校验清单并输出 ZIP 的 SHA-256，同名文件会提示另选文件名。[制包工具](../tools/New-OnlineVoicePack.ps1) · [清单校验规范](../tools/online-pack.schema.json) · [CSV 示例](../examples/online/voices.csv)
 
 ```powershell
-.\tools\New-OnlineVoicePack.ps1 -Manifest .\examples\online\aispeech-zh.json -OutFile .\语音包\我的思必驰-r1.zip
-.\tools\New-OnlineVoicePack.ps1 -Manifest .\examples\online\azure-zh.json -VoicesCsv .\examples\online\voices.csv -Revision 2 -OutFile .\语音包\我的Azure-r2.zip
+.\tools\New-OnlineVoicePack.ps1 -Manifest .\examples\online\aispeech-zh.json -OutFile (Join-Path $env:TEMP '我的思必驰-r1.zip')
+.\tools\New-OnlineVoicePack.ps1 -Manifest .\examples\online\azure-zh.json -VoicesCsv .\examples\online\voices.csv -Revision 2 -OutFile (Join-Path $env:TEMP '我的Azure-r2.zip')
 ```
 
 4. 在手机「语音包 → 导入本地 zip」选择输出。包卡显示声明数、后端已接入数和当前可尝试数。打开「浏览音色 → 配置别名、启停和默认倍率」，用「试听当前参数」比较同一句话。需要账号的包从「在线服务与制包」连接自己的密钥、令牌或设备码账号。
