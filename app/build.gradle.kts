@@ -12,8 +12,8 @@ android {
         minSdk = 26
         targetSdk = 35
         testInstrumentationRunner = "app.noveltts.rules.RulesProcessProbe"
-        versionCode = 15
-        versionName = "1.2.4-beta.3"
+        versionCode = 16
+        versionName = "1.2.4"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
