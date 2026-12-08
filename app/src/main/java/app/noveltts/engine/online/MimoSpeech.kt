@@ -30,9 +30,6 @@ internal object MimoSpeech {
             .put("audio", JSONObject().put("format", if (streaming) "pcm16" else "wav").put("voice", voice)).toString()
     }
 
-    fun decode(body: ResponseBody, volume: Float, checkActive: () -> Unit): ByteArray =
-        decodeWithUsage(body, volume, checkActive).pcm
-
     fun decodeWithUsage(body: ResponseBody, volume: Float, checkActive: () -> Unit,
         timing: app.noveltts.engine.RequestTiming? = null): DecodedAudio {
         timing?.enter("mimo-full-read")

@@ -1,10 +1,5 @@
 package app.noveltts.ui.online
 
-import android.content.ClipData
-import android.content.ClipDescription
-import android.content.ClipboardManager
-import android.content.Context
-import android.os.PersistableBundle
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -15,6 +10,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.noveltts.data.online.*
+import app.noveltts.ui.common.copyToClipboard
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
@@ -58,7 +54,7 @@ internal fun SavedKeyControls(identity: SavedKeyIdentity, vm: OnlineServicesView
     }
     fun read(copy: Boolean) {
         val stamp = info?.stamp ?: return
-        if (!active || !vm.ownsSavedKey(identity)) return
+        if (!active) return
         val ticket = gate.next()
         reading = true
         message = ""
@@ -71,11 +67,7 @@ internal fun SavedKeyControls(identity: SavedKeyIdentity, vm: OnlineServicesView
                 revealed = null
                 info = SavedKeyInfo(result.status)
             } else if (copy) {
-                val copied = runCatching {
-                    val clip = ClipData.newPlainText("API Key", value)
-                    clip.description.extras = PersistableBundle().apply { putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true) }
-                    (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(clip)
-                }.isSuccess
+                val copied = copyToClipboard(context, "API Key", value, sensitive = true)
                 message = if (copied) "已复制，可粘贴到自己的密码管理器。" else "复制失败，请重试。"
             } else revealed = value
         }

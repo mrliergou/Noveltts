@@ -1,16 +1,13 @@
 package app.noveltts.data.cache
 
+import app.noveltts.data.AtomicFiles
+import app.noveltts.domain.sha256Hex
 import java.io.File
 import java.io.FileInputStream
 import java.io.InputStream
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
-import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 
-data class CacheMetrics(val hits: Long = 0, val misses: Long = 0) {
-    val hitPercent: Int get() = if (hits + misses == 0L) 0 else (hits * 100 / (hits + misses)).toInt()
-}
+data class CacheMetrics(val hits: Long = 0, val misses: Long = 0)
 
 class CacheReadLease internal constructor(
     val file: File, val input: InputStream, private val protection: AutoCloseable,
@@ -56,8 +53,8 @@ class AudioCache(
     }
 
     fun beginWrite(key: String): File = synchronized(lock) {
-        require(key.matches(Regex("[A-Za-z0-9_-]{1,128}"))) { "Invalid cache key" }
-        check(dir.isDirectory || dir.mkdirs()) { "Cannot create audio cache directory" }
+        require(key.matches(Regex("[A-Za-z0-9_-]{1,128}"))) { "缓存键格式无效" }
+        check(dir.isDirectory || dir.mkdirs()) { "无法创建音频缓存目录" }
         val tmp = File.createTempFile("$key-cache-", ".tmp", dir)
         pending[tmp] = ActiveAudioFiles.protect(tmp)
         tmp
@@ -71,13 +68,7 @@ class AudioCache(
             val growth = (tmp.length() - target.length()).coerceAtLeast(0L)
             // Preserve an existing reader's file; two complete writers may safely share the first result.
             if (ActiveAudioFiles.isProtected(target)) return@synchronized false
-            val committed = runCatching {
-                try { Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE,
-                    StandardCopyOption.REPLACE_EXISTING) }
-                catch (_: java.nio.file.AtomicMoveNotSupportedException) {
-                    Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
-                }
-            }.isSuccess
+            val committed = runCatching { AtomicFiles.moveAtomically(tmp, target) }.isSuccess
             if (committed) {
                 val state = trimStates.getOrPut(rootKey) { TrimState() }
                 // Keep a conservative count across every cache instance; deletion only overestimates it.
@@ -116,7 +107,7 @@ class AudioCache(
     }
 
     private fun fileFor(key: String): File {
-        require(key.matches(Regex("[A-Za-z0-9_-]{1,128}"))) { "Invalid cache key" }
+        require(key.matches(Regex("[A-Za-z0-9_-]{1,128}"))) { "缓存键格式无效" }
         return File(dir, "$key.pcm")
     }
     private fun cacheFiles(): List<File> = buildList {
@@ -148,10 +139,5 @@ internal fun cacheKey(voice: String, rate: Int, pitch: Int, volume: Int, text: S
     // Length prefixes avoid ambiguous boundaries even when a field contains NUL.
     val payload = listOf("pcm24-v2", revision, voice, rate.toString(), pitch.toString(), volume.toString(), text)
         .joinToString("") { "${it.length}:$it" }
-    val digest = MessageDigest.getInstance("SHA-256").digest(payload.toByteArray(Charsets.UTF_8))
-    val hex = "0123456789abcdef"
-    return buildString(64) { digest.forEach { byte ->
-        val value = byte.toInt() and 255
-        append(hex[value ushr 4]); append(hex[value and 15])
-    } }
+    return payload.sha256Hex()
 }

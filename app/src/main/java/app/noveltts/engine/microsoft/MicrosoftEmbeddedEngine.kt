@@ -10,29 +10,43 @@ import com.microsoft.cognitiveservices.speech.SpeechSynthesizer
 import com.microsoft.cognitiveservices.speech.audio.AudioConfig
 import app.noveltts.data.settings.SettingsStore
 import app.noveltts.data.voicepack.VoiceDescriptor
+import app.noveltts.data.voicepack.readEmbeddedLicense
 import app.noveltts.engine.Category
 import app.noveltts.engine.DiagnosticsLog
+import app.noveltts.engine.EngineAdapter
+import app.noveltts.engine.api.AudioBudget
+import app.noveltts.engine.api.BoundedAudioBuffer
+import app.noveltts.engine.api.PcmAudio
+import app.noveltts.engine.api.ResourceLimitException
+import app.noveltts.engine.api.Ssml
 import app.noveltts.engine.api.SynthesisError
 import app.noveltts.engine.api.SynthesisHandle
 import app.noveltts.engine.api.SynthesisListener
 import app.noveltts.engine.api.SynthesisRequest
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * 微软嵌入式语音。模型目录来自导入的原版离线语音包；许可证必须由用户在设置中提供，
- * 不从原版 APK 或模型包中复制任何授权信息。
+ * 微软嵌入式离线语音引擎：优先读取语音包自带的 `license.txt`，无包内许可证时回退到设置中的全局许可证。
  */
 class MicrosoftEmbeddedEngine(
     private val settings: SettingsStore,
-) {
+) : EngineAdapter {
+    override val engineCode: String = CODE
     private val executor: ExecutorService = Executors.newCachedThreadPool { runnable ->
         Thread(runnable, "noveltts-embedded").apply { isDaemon = true }
     }
     private val closed = AtomicBoolean(false)
+
+    override fun isAvailable(): Boolean = true
+
+    override fun synthesize(
+        descriptor: VoiceDescriptor,
+        request: SynthesisRequest,
+        listener: SynthesisListener,
+    ): SynthesisHandle = speak(descriptor, request, listener)
 
     fun speak(
         descriptor: VoiceDescriptor,
@@ -58,12 +72,12 @@ class MicrosoftEmbeddedEngine(
             listener.onError(SynthesisError.BAD_REQUEST, "离线语音模型目录不存在")
             return handle
         }
-        val license = settings.license()
+        val license = readEmbeddedLicense(descriptor.licenseFile) ?: settings.license()
         if (license.isNullOrBlank()) {
             DiagnosticsLog.warn(Category.ENGINE, "离线音色缺少许可证：${descriptor.systemName}")
             listener.onError(
                 SynthesisError.LICENSE_REQUIRED,
-                "该离线音色需要 Microsoft Embedded Speech 许可证，请先在设置中配置",
+                "离线音色缺少许可证，请在语音包放入 license.txt 或在设置中填写",
             )
             return handle
         }
@@ -73,8 +87,8 @@ class MicrosoftEmbeddedEngine(
             var synthesizer: SpeechSynthesizer? = null
             var outputStream: com.microsoft.cognitiveservices.speech.audio.AudioOutputStream? = null
             var outputConfig: AudioConfig? = null
-            val pcmBuffer = app.noveltts.engine.api.BoundedAudioBuffer()
-            val limitFailure = AtomicReference<app.noveltts.engine.api.ResourceLimitException?>(null)
+            val pcmBuffer = BoundedAudioBuffer()
+            val limitFailure = AtomicReference<ResourceLimitException?>(null)
             try {
                 config = EmbeddedSpeechConfig.fromPath(modelDirectory.absolutePath)
                 config.setSpeechSynthesisVoice(descriptor.param, license)
@@ -86,7 +100,7 @@ class MicrosoftEmbeddedEngine(
                         override fun write(data: ByteArray): Int {
                             if (cancelled.get() || closed.get() || limitFailure.get() != null) return 0
                             return try { pcmBuffer.write(data) }
-                            catch (error: app.noveltts.engine.api.ResourceLimitException) {
+                            catch (error: ResourceLimitException) {
                                 limitFailure.compareAndSet(null, error)
                                 runCatching { synthesizerRef.get()?.StopSpeakingAsync() }
                                 0
@@ -117,8 +131,8 @@ class MicrosoftEmbeddedEngine(
                     }
 
                     val raw = pcmBuffer.toByteArray()
-                    app.noveltts.engine.api.AudioBudget.check(0, raw.size.toLong(), app.noveltts.engine.api.AudioBudget.NORMALIZED_PCM, "离线 PCM")
-                    val pcm = applyGain(raw, request.volume)
+                    AudioBudget.check(0, raw.size.toLong(), AudioBudget.NORMALIZED_PCM, "离线 PCM")
+                    val pcm = PcmAudio.applyGain(raw, request.volume)
                     if (pcm.isEmpty()) {
                         listener.onError(SynthesisError.NO_AUDIO, "嵌入式语音正常结束但没有音频")
                         return@execute
@@ -138,7 +152,7 @@ class MicrosoftEmbeddedEngine(
             } catch (error: OutOfMemoryError) {
                 runCatching { synthesizerRef.get()?.StopSpeakingAsync() }
                 if (!cancelled.get()) listener.onError(SynthesisError.RESOURCE_LIMIT, "离线音频内存不足")
-            } catch (error: app.noveltts.engine.api.ResourceLimitException) {
+            } catch (error: ResourceLimitException) {
                 runCatching { synthesizerRef.get()?.StopSpeakingAsync() }
                 if (!cancelled.get()) listener.onError(SynthesisError.RESOURCE_LIMIT, error.message)
             } catch (error: Throwable) {
@@ -161,60 +175,27 @@ class MicrosoftEmbeddedEngine(
         return handle
     }
 
-    fun shutdown() {
+    override fun shutdown() {
         if (!closed.compareAndSet(false, true)) return
         executor.shutdownNow()
     }
 
     private fun buildSsml(descriptor: VoiceDescriptor, request: SynthesisRequest): String {
-        val rate = signedPercent(((request.rate.coerceIn(0.25f, 4f) - 1f) * 100).toInt())
-        val pitch = signedPercent(((request.pitch.coerceIn(0.25f, 2f) - 1f) * 50).toInt())
+        val rate = Ssml.ratePercent(request.rate)
+        val pitch = Ssml.pitchPercent(request.pitch, scale = 50f)
         return "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' " +
-            "xml:lang='${escapeXml(descriptor.localeTag)}'>" +
-            "<voice name='${escapeXml(descriptor.param)}'>" +
-            "<prosody rate='$rate' pitch='$pitch'>${escapeXml(request.text)}</prosody>" +
+            "xml:lang='${Ssml.escapeXml(descriptor.localeTag)}'>" +
+            "<voice name='${Ssml.escapeXml(descriptor.param)}'>" +
+            "<prosody rate='$rate' pitch='$pitch'>${Ssml.escapeXml(request.text)}</prosody>" +
             "</voice></speak>"
     }
 
-    private fun signedPercent(value: Int): String =
-        if (value >= 0) "+$value%" else "$value%"
-
-    private fun applyGain(pcm: ByteArray, volume: Float): ByteArray {
-        if (volume >= 1f) return pcm
-        val gain = volume.coerceIn(0f, 1f)
-        val output = pcm.copyOf()
-        var index = 0
-        while (index + 1 < output.size) {
-            val sample = ((output[index].toInt() and 0xFF) or
-                (output[index + 1].toInt() shl 8)).toShort().toInt()
-            val scaled = (sample * gain).toInt().coerceIn(-32768, 32767).toShort()
-            output[index] = (scaled.toInt() and 0xFF).toByte()
-            output[index + 1] = ((scaled.toInt() shr 8) and 0xFF).toByte()
-            index += 2
-        }
-        return output
-    }
-
-    private fun escapeXml(value: String): String = buildString(value.length) {
-        value.forEach { char ->
-            when (char) {
-                '&' -> append("&amp;")
-                '<' -> append("&lt;")
-                '>' -> append("&gt;")
-                '"' -> append("&quot;")
-                '\'' -> append("&apos;")
-                else -> append(char)
-            }
-        }
-    }
-
-    private companion object {
-        const val TAG = "MicrosoftEmbeddedEngine"
-        const val CHUNK_BYTES = 8 * 1024
+    companion object {
+        const val CODE = "microsoft"
+        private const val TAG = "MicrosoftEmbeddedEngine"
+        private const val CHUNK_BYTES = 8 * 1024
 
         init {
-            // 微软 SDK 的原生库依赖 libc++_shared 的符号；不预加载时 dlopen 会报
-            // "cannot locate symbol _ZNKSt6__ndk1..."。库不存在时静默跳过。
             runCatching { System.loadLibrary("c++_shared") }
         }
     }

@@ -1,21 +1,19 @@
 package app.noveltts.data.online
 
 import android.content.Context
+import app.noveltts.data.AtomicFiles
 import app.noveltts.data.JsonInput
 import app.noveltts.data.voicepack.OnlineConnection
 import app.noveltts.data.voicepack.OnlinePack
 import app.noveltts.data.voicepack.PackInput
+import app.noveltts.engine.Category
+import app.noveltts.engine.DiagnosticsLog
 import app.noveltts.engine.online.OnlineRequests
 import app.noveltts.engine.online.onlineClient
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import org.json.JSONObject
 import java.io.File
-import java.io.FileOutputStream
-import java.nio.file.AtomicMoveNotSupportedException
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption.ATOMIC_MOVE
-import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.time.LocalDate
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -168,11 +166,12 @@ internal class OnlineUsageStore(private val directory: File) {
                     requests = obj.optInt("requests", 0).coerceAtLeast(0),
                 )
             }
+        }.onFailure {
+            DiagnosticsLog.warn(Category.STORAGE, "在线用量统计读取失败", it.javaClass.simpleName)
         }.getOrDefault(emptyMap())
     }
 
     private fun writeAll(values: Map<String, ServiceDailyUsage>) {
-        directory.mkdirs()
         val services = JSONObject()
         values.forEach { (id, usage) ->
             services.put(
@@ -185,14 +184,7 @@ internal class OnlineUsageStore(private val directory: File) {
             )
         }
         val bytes = JSONObject().put("schema", 1).put("services", services).toString().toByteArray(Charsets.UTF_8)
-        val temp = File.createTempFile("online-usage-", ".tmp", directory)
-        try {
-            FileOutputStream(temp).use { it.write(bytes); it.fd.sync() }
-            try { Files.move(temp.toPath(), file.toPath(), ATOMIC_MOVE, REPLACE_EXISTING) }
-            catch (_: AtomicMoveNotSupportedException) { Files.move(temp.toPath(), file.toPath(), REPLACE_EXISTING) }
-        } finally {
-            temp.delete()
-        }
+        AtomicFiles.writeBytes(file, bytes)
     }
 
     companion object {
@@ -214,11 +206,6 @@ internal object OnlineBudgetGuard {
     fun updateBalance(serviceId: String, balance: ServiceBalance) {
         cachedBalances[serviceId] = balance
         requestsSinceBalanceCheck.computeIfAbsent(serviceId) { AtomicInteger(0) }.set(0)
-    }
-
-    fun clearBalance(serviceId: String) {
-        cachedBalances.remove(serviceId)
-        requestsSinceBalanceCheck.remove(serviceId)
     }
 
     /**

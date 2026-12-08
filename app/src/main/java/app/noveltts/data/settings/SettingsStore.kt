@@ -28,29 +28,6 @@ class SettingsStore(context: Context) {
         else { preferences.edit().putBoolean("notificationPermissionRequested", true).apply(); true }
     }
 
-    /** Default off. A passing, device-specific evidence report is required before enabling. */
-    val firstSegmentEnabled: Boolean
-        get() = synchronized(CONFIGURATION_LOCK) {
-            preferences.getBoolean("firstSegmentEnabled", false) && firstSegmentEvidence()?.accepted == true
-        }
-    fun firstSegmentEvidence(): app.noveltts.domain.FirstSegmentEvidence? = synchronized(CONFIGURATION_LOCK) {
-        runCatching { preferences.getString("firstSegmentEvidence", null)?.let(app.noveltts.domain.FirstSegmentEvidence::parse) }.getOrNull()
-    }
-    fun setFirstSegmentEvidence(report: String) {
-        app.noveltts.domain.FirstSegmentEvidence.parse(report)
-        commitValues(mapOf("firstSegmentEvidence" to report, "firstSegmentEnabled" to false))
-    }
-    fun firstSegmentDeviceMatches(): Boolean = firstSegmentEvidence()?.device == "${android.os.Build.MANUFACTURER}/${android.os.Build.MODEL}/${android.os.Build.VERSION.SDK_INT}"
-    fun firstSegmentApplies(voiceId: String, voiceRevision: String, parameters: String): Boolean = synchronized(CONFIGURATION_LOCK) {
-        preferences.getBoolean("firstSegmentEnabled", false) && firstSegmentEvidence()?.matches(
-            "${android.os.Build.MANUFACTURER}/${android.os.Build.MODEL}/${android.os.Build.VERSION.SDK_INT}", voiceId, voiceRevision, parameters,
-        ) == true
-    }
-    fun enableFirstSegmentExperiment(enabled: Boolean) {
-        require(!enabled || firstSegmentEvidence()?.accepted == true && firstSegmentDeviceMatches()) { "尚未达到首段实验启用门槛：至少 30 组配对，首音中位数改善 10%，P95 不变差且取消续读通过" }
-        commitValues(mapOf("firstSegmentEnabled" to enabled))
-    }
-
     var keepAwake: Boolean
         get() = synchronized(CONFIGURATION_LOCK) { preferences.getBoolean("keepAwake", false) }
         set(value) = commitValues(mapOf("keepAwake" to value))
@@ -107,22 +84,13 @@ class SettingsStore(context: Context) {
     var edgeEndpoint: String
         get() = synchronized(CONFIGURATION_LOCK) {
             preferences.getString(KEY_EDGE_ENDPOINT, DEFAULT_EDGE_ENDPOINT)
-            .orEmpty()
-            .takeIf { it.isNotBlank() && it != LEGACY_EDGE_ENDPOINT }
-            ?: DEFAULT_EDGE_ENDPOINT
+                ?.takeIf { it.isNotBlank() }
+                ?: DEFAULT_EDGE_ENDPOINT
         }
         set(value) = synchronized(CONFIGURATION_LOCK) {
             val endpoint = value.trim().ifBlank { DEFAULT_EDGE_ENDPOINT }
             require(isSecureEdgeEndpoint(endpoint)) { "Edge 端点必须使用有效的 WSS 地址" }
             preferences.edit().putString(KEY_EDGE_ENDPOINT, endpoint).apply()
-        }
-
-    var compatibilityProxy: Boolean
-        get() = synchronized(CONFIGURATION_LOCK) {
-            preferences.getBoolean(KEY_COMPATIBILITY_PROXY, false)
-        }
-        set(value) = synchronized(CONFIGURATION_LOCK) {
-            preferences.edit().putBoolean(KEY_COMPATIBILITY_PROXY, value).apply()
         }
 
     // ---- 外观 ---------------------------------------------------------------
@@ -301,28 +269,14 @@ class SettingsStore(context: Context) {
     /** 外部调用访问令牌；空串表示尚未生成。 */
     var forwardToken: String
         get() = synchronized(CONFIGURATION_LOCK) {
-            if (preferences.contains(KEY_FORWARD_TOKEN)) {
-                val legacy = preferences.getString(KEY_FORWARD_TOKEN, "").orEmpty()
-                if (secrets.encryptedValue(KEY_FORWARD_TOKEN) == null && legacy.isNotBlank()) secrets.put(KEY_FORWARD_TOKEN, legacy)
-                check(preferences.edit().remove(KEY_FORWARD_TOKEN).commit()) { "旧令牌迁移失败" }
-            }
             val encrypted = secrets.encryptedValue(KEY_FORWARD_TOKEN)
             if (encrypted == null) "" else secrets.get(KEY_FORWARD_TOKEN)
                 ?: throw IllegalStateException("访问令牌无法解密，请重新设置")
         }
         set(value) = synchronized(CONFIGURATION_LOCK) {
             secrets.put(KEY_FORWARD_TOKEN, value.trim())
-            check(preferences.edit().remove(KEY_FORWARD_TOKEN).commit()) { "旧令牌清理失败" }
         }
 
-    // ---- 阶段 5：本地系统 TTS 桥接 -------------------------------------------
-
-    /**
-     * 用户配置的本地系统 TTS 引擎包名；空串表示不桥接。
-     *
-     * 语音包里的引擎代码写成 "android-<包名>" 时，合成会委托给该本地引擎。
-     * 本应用自身的包名会被拒绝，避免合成递归回自己。
-     */
     /** 语音包整体语速倍率（0.5–2.0），与在线服务独立调节，三入口生效。 */
     var packSpeedMultiplier: Float
         get() = synchronized(CONFIGURATION_LOCK) {
@@ -344,18 +298,6 @@ class SettingsStore(context: Context) {
         set(value) = synchronized(CONFIGURATION_LOCK) {
             val safe = if (value.isFinite()) value.coerceIn(SOURCE_SPEED_RANGE) else 1f
             preferences.edit().putFloat(KEY_ONLINE_SERVICE_SPEED_MULTIPLIER, safe).apply()
-            app.noveltts.data.voicepack.VoicePackEvents.invalidate()
-        }
-
-    var localTtsEnginePackage: String
-        get() = synchronized(CONFIGURATION_LOCK) {
-            preferences.getString(KEY_LOCAL_TTS_ENGINE_PACKAGE, "").orEmpty().trim()
-        }
-        set(value) = synchronized(CONFIGURATION_LOCK) {
-            val trimmed = value.trim()
-            // 本应用自己的包名一律落库为空：否则合成会递归回自己。
-            val safe = if (trimmed == appContext.packageName) "" else trimmed
-            preferences.edit().putString(KEY_LOCAL_TTS_ENGINE_PACKAGE, safe).apply()
             app.noveltts.data.voicepack.VoicePackEvents.invalidate()
         }
 
@@ -394,7 +336,7 @@ class SettingsStore(context: Context) {
     fun synthesisSnapshot(): SynthesisSettings = withConfigurationLock {
         SynthesisSettings(narratorVoice, dialogueVoice, systemVoice, punctuationFilter, maxSegmentChars,
             maxRetryCount, silenceBetweenSegmentsMs, cacheEnabled, cacheMaxMb, hasLicense(),
-            EngineRequestOptions(edgeEndpoint, requestTimeoutSec, localTtsEnginePackage), builtInRoles(),
+            EngineRequestOptions(edgeEndpoint, requestTimeoutSec), builtInRoles(),
             UnattributedPolicy.fromStorage(unattributedDialogue))
     }
 
@@ -415,13 +357,13 @@ class SettingsStore(context: Context) {
             is Float -> editor.putFloat(key, value)
             is String -> editor.putString(key, value)
             is Set<*> -> editor.putStringSet(key, value.filterIsInstance<String>().toSet())
-            else -> throw IllegalArgumentException("Unsupported setting: $key")
+            else -> throw IllegalArgumentException("不支持的设置项类型：$key")
         } }
         if (!editor.commit()) {
             previousCredentials?.let(secrets::restoreEncryptedSnapshot)
             error("设置写入失败")
         }
-        if (replace || KEY_LOCAL_TTS_ENGINE_PACKAGE in values) app.noveltts.data.voicepack.VoicePackEvents.invalidate()
+        if (replace) app.noveltts.data.voicepack.VoicePackEvents.invalidate()
         if ("keepAwake" in values && app.noveltts.service.PlaybackSession.activeCount() > 0)
             runCatching { appContext.startForegroundService(android.content.Intent(appContext, app.noveltts.service.PlaybackForegroundService::class.java)) }
     }
@@ -449,10 +391,6 @@ class SettingsStore(context: Context) {
          */
         const val DEFAULT_EDGE_ENDPOINT =
             "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1"
-
-        /** 曾经写进默认值/用户设置的旧端点，读取时按"未设置"处理。 */
-        private const val LEGACY_EDGE_ENDPOINT =
-            "wss://api.msedgeservices.com/tts/cognitiveservices/websocket/v1"
 
         /** 主题模式的三个取值；写入前会归一，读到未知值时按 [DEFAULT_THEME_MODE] 处理。 */
         const val THEME_MODE_LIGHT = "LIGHT"
@@ -524,7 +462,6 @@ class SettingsStore(context: Context) {
         private const val KEY_DIALOGUE = "dialogueVoice"
         private const val KEY_SYSTEM_VOICE = "systemVoice"
         private const val KEY_EDGE_ENDPOINT = "edgeEndpoint"
-        private const val KEY_COMPATIBILITY_PROXY = "compatibilityProxy"
         private const val KEY_LICENSE = "embeddedSpeechLicense"
         private const val KEY_MAX_RETRY_COUNT = "maxRetryCount"
         private const val KEY_REQUEST_TIMEOUT_SEC = "requestTimeoutSec"
@@ -541,6 +478,5 @@ class SettingsStore(context: Context) {
         private const val KEY_FORWARD_PORT = "forwardPort"
         private const val KEY_FORWARD_BIND = "forwardBind"
         private const val KEY_FORWARD_TOKEN = "forwardToken"
-        private const val KEY_LOCAL_TTS_ENGINE_PACKAGE = "localTtsEnginePackage"
     }
 }

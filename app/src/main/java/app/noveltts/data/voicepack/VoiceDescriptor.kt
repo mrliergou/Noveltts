@@ -22,6 +22,7 @@ data class VoiceDescriptor(
     val licenseRequired: Boolean,
     val usable: Boolean,
     val modelDirectory: File?,
+    val licenseFile: File? = null,
     val unusableReason: String? = null,
     val contentRevision: String = "",
     val favorite: Boolean = false,

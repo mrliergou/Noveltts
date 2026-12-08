@@ -15,12 +15,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import app.noveltts.audio.BgmPlayer
 import app.noveltts.data.backup.BackupRestorePreview
-import app.noveltts.data.cache.CacheUsage
 import app.noveltts.data.config.ReadingProfile
+import app.noveltts.domain.BookLibrary
 import app.noveltts.domain.BookRoleProfile
 import app.noveltts.domain.BookCharacter
 import app.noveltts.data.config.ReadingProfiles
@@ -33,6 +31,9 @@ import app.noveltts.data.config.RulesKind
 import app.noveltts.data.config.RulesImportApplyResult
 import app.noveltts.data.config.RulesStoreException
 import app.noveltts.data.settings.SettingsStore
+import app.noveltts.data.update.AppUpdateChecker
+import app.noveltts.data.update.CachedReleaseResponse
+import app.noveltts.data.update.UpdateCheckCache
 import app.noveltts.ui.theme.ThemeMode
 import app.noveltts.data.voicepack.CatalogEntry
 import app.noveltts.data.voicepack.VoiceDescriptor
@@ -49,7 +50,6 @@ import app.noveltts.service.PlaybackSession
 import java.util.concurrent.atomic.AtomicBoolean
 import app.noveltts.forward.ForwardConfig
 import app.noveltts.forward.ForwardController
-import java.util.UUID
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val preferences by lazy { app.noveltts.data.settings.AppPreferences.open(application) }
@@ -73,23 +73,46 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var previewJob: Job? = null
     private var previewGeneration = 0L
-    private val ruleWriteMutex = Mutex()
-    private fun enqueueRuleChange(action: () -> Unit) {
-        viewModelScope.launch { ruleWriteMutex.withLock { withContext(Dispatchers.IO) { action() } } }
-    }
 
-    private val _uiState = MutableStateFlow(MainUiState(startupLoading = true))
+    private val appVersionName: String = runCatching {
+        application.packageManager.getPackageInfo(application.packageName, 0).versionName.orEmpty()
+    }.getOrDefault("")
+
+    private val _uiState = MutableStateFlow(MainUiState(startupLoading = true, appVersion = appVersionName))
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
+
+    private val updateChecker by lazy {
+        AppUpdateChecker(
+            cache = object : UpdateCheckCache {
+                override fun load(): CachedReleaseResponse? {
+                    val etag = preferences.getString(PREF_UPDATE_ETAG, null).orEmpty()
+                    val body = preferences.getString(PREF_UPDATE_BODY, null).orEmpty()
+                    return if (etag.isNotBlank() && body.isNotBlank()) CachedReleaseResponse(etag, body) else null
+                }
+
+                override fun save(entry: CachedReleaseResponse) {
+                    preferences.edit()
+                        .putString(PREF_UPDATE_ETAG, entry.etag)
+                        .putString(PREF_UPDATE_BODY, entry.body)
+                        .apply()
+                }
+
+                override fun clear() {
+                    preferences.edit().remove(PREF_UPDATE_ETAG).remove(PREF_UPDATE_BODY).apply()
+                }
+            },
+        )
+    }
 
     private val configurationFiles by lazy { ConfigurationFiles(application) }
     private val configurationTransaction by lazy { ConfigurationTransaction(application, rulesRepository, bookRepository, voiceOverrides, settings) }
-    private val ruleOperations by lazy { RuleOperations(viewModelScope, _uiState.rulesUiState(), preferences, rulesRepository, ::refreshPreview, configurationFiles) }
-    private val bookOperations by lazy { BookOperations(viewModelScope, _uiState.booksUiState(), preferences, rulesRepository, bookRepository, registry, settings, ::refreshBooks, configurationTransaction) }
-    private val packOperationsDelegate = lazy { PackOperations(application, viewModelScope, _uiState.packsUiState(), preferences, rulesRepository, bookRepository, packStore, settings, ::refreshVoices) }
+    private val ruleOperations by lazy { RuleOperations(viewModelScope, _uiState, preferences, rulesRepository, ::refreshPreview, ::recomputeGenderHints, configurationFiles) }
+    private val bookOperations by lazy { BookOperations(viewModelScope, _uiState, preferences, rulesRepository, bookRepository, registry, settings, ::refreshBooks, configurationTransaction) }
+    private val packOperationsDelegate = lazy { PackOperations(application, viewModelScope, _uiState, preferences, rulesRepository, bookRepository, packStore, settings, ::refreshVoices) }
     private val packOperations by packOperationsDelegate
-    private val dataOperations by lazy { DataOperations(application, viewModelScope, _uiState.dataUiState(), preferences, rulesRepository, bookRepository, voiceOverrides, settings, ::refreshAll, configurationTransaction, configurationFiles) }
-    private val cacheOperations by lazy { CacheOperations(application, viewModelScope, _uiState.cacheUiState()) }
-    private val playback = AppPlaybackController(application, viewModelScope, dependencies, _uiState.playbackUiState(), initialLoad,
+    private val dataOperations by lazy { DataOperations(application, viewModelScope, _uiState, preferences, rulesRepository, bookRepository, voiceOverrides, settings, ::refreshAll, configurationTransaction, configurationFiles) }
+    private val cacheOperations by lazy { CacheOperations(application, viewModelScope, _uiState) }
+    private val playback = AppPlaybackController(application, viewModelScope, dependencies, _uiState, initialLoad,
         request = { _uiState.value.readingRequest() },
         onBooksLoaded = { library -> _uiState.update { it.copy(bookLibrary = library, booksLoadError = null) } },
         refreshCacheUsage = ::refreshCacheUsage)
@@ -143,8 +166,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         rulesRepository.withConfigurationLock {
-            val result = runCatching { bookRepository.prepare(_uiState.value.usableVoices.mapTo(HashSet()) { it.systemName }) }
-            _uiState.update { it.copy(bookLibrary = result.getOrDefault(it.bookLibrary), booksLoadError = result.exceptionOrNull()?.message) }
+            val hints = runCatching { rulesRepository.loadGenderHints() }.getOrDefault(_uiState.value.genderHints)
+            val result = runCatching { _uiState.value.usableVoices.associate { it.systemName to it.gender }.let { bookRepository.prepare(it.keys, it, hints) } }
+            val nextLibrary = result.getOrDefault(_uiState.value.bookLibrary)
+            val bookHints = computeBookHints(nextLibrary, hints)
+            _uiState.update { it.copy(bookLibrary = nextLibrary, booksLoadError = result.exceptionOrNull()?.message, bookCharacterHints = bookHints) }
         }
         refreshPreview()
     }
@@ -155,24 +181,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun prepareGlobalRole(book: BookRoleProfile, character: BookCharacter) = bookOperations.prepareGlobalRole(book, character)
 
-    fun createBook(operationId: String, book: BookRoleProfile) = bookOperations.createBook(operationId, book)
+    suspend fun createBook(book: BookRoleProfile): Result<Unit> = bookOperations.createBook(book)
 
     fun selectBook(id: String, expectedRevision: String) = bookOperations.selectBook(id, expectedRevision)
 
-    fun updateBook(operationId: String, expected: BookRoleProfile, name: String, pool: List<String>) = bookOperations.updateBook(operationId, expected, name, pool)
+    suspend fun updateBook(expected: BookRoleProfile, name: String, pool: List<String>): Result<Unit> = bookOperations.updateBook(expected, name, pool)
 
-    fun saveBookCharacter(operationId: String, expected: BookRoleProfile, character: BookCharacter) = bookOperations.saveBookCharacter(operationId, expected, character)
+    suspend fun saveBookCharacter(expected: BookRoleProfile, character: BookCharacter): Result<Unit> = bookOperations.saveBookCharacter(expected, character)
 
-    fun deleteBook(operationId: String, expected: BookRoleProfile) = bookOperations.deleteBook(operationId, expected)
+    suspend fun deleteBook(expected: BookRoleProfile): Result<Unit> = bookOperations.deleteBook(expected)
     fun setBookDiscovery(expected: BookRoleProfile, enabled: Boolean) = bookOperations.setBookDiscovery(expected, enabled)
     fun setBookAutoAdopt(expected: BookRoleProfile, enabled: Boolean) = bookOperations.setBookAutoAdopt(expected, enabled)
     fun reassignBookPoolCharacters(expected: BookRoleProfile) = bookOperations.reassignBookPoolCharacters(expected)
     fun ignoreBookCandidate(expected: BookRoleProfile, name: String) = bookOperations.ignoreBookCandidate(expected, name)
     fun resetIgnoredBookNames(expected: BookRoleProfile) = bookOperations.resetIgnoredBookNames(expected)
-    fun deleteBookCharacter(operationId: String, expected: BookRoleProfile, id: String) = bookOperations.deleteBookCharacter(operationId, expected, id)
-    fun mergeBookCharacters(operationId: String, expected: BookRoleProfile, source: String, target: String) = bookOperations.mergeBookCharacters(operationId, expected, source, target)
+    suspend fun deleteBookCharacter(expected: BookRoleProfile, id: String): Result<Unit> = bookOperations.deleteBookCharacter(expected, id)
+    suspend fun mergeBookCharacters(expected: BookRoleProfile, source: String, target: String): Result<Unit> = bookOperations.mergeBookCharacters(expected, source, target)
     suspend fun bookRecoveryPreview(): Result<Pair<String, Int>> = bookOperations.bookRecoveryPreview()
-    fun recoverBooks(operationId: String, fingerprint: String) = bookOperations.recoverBooks(operationId, fingerprint)
+    suspend fun recoverBooks(fingerprint: String): Result<Unit> = bookOperations.recoverBooks(fingerprint)
 
     fun updateText(value: String) {
         textEdited.set(true)
@@ -212,13 +238,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshAll()
     }
 
-    fun selectNarrator(voiceId: String) = selectBuiltInVoice(BuiltInRole.NARRATOR, voiceId)
-
-    fun selectDialogue(voiceId: String) = selectBuiltInVoice(BuiltInRole.DIALOGUE, voiceId)
-
-    private fun selectBuiltInVoice(role: BuiltInRole, voiceId: String) =
-        updateBuiltInRole(role, _uiState.value.builtInRoles[role].copy(voiceId = voiceId))
-
     fun updateBuiltInRole(role: BuiltInRole, settings: RolePlaybackSettings) {
         val saved = settings.normalized()
         this.settings.commitBuiltInRole(role, saved)
@@ -243,12 +262,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         _uiState.update { it.copy(globalControlsExpanded = expanded) }
     }
-
-    /** Save a complete sheet draft once; the ViewModel owns the operation across rotation. */
-    suspend fun saveConfiguredRole(rule: RoleRule, isNew: Boolean, expected: RoleRule? = null): Result<RoleRule> = ruleOperations.saveConfiguredRole(rule, isNew, expected)
-
-    /** Delete only the role; targeted replacements retain their original binding. */
-    fun removeRolePreservingReplacements(roleId: String): Result<String> = ruleOperations.removeRolePreservingReplacements(roleId)
 
     fun selectSystemVoice(voiceId: String) {
         settings.systemVoice = voiceId
@@ -298,11 +311,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun setCompatibilityProxy(enabled: Boolean) {
-        settings.compatibilityProxy = enabled
-        _uiState.update { it.copy(compatibilityProxy = enabled) }
-    }
-
     fun setThemeMode(mode: ThemeMode) {
         if (_uiState.value.themeMode == mode) return
         settings.themeMode = mode.name
@@ -321,33 +329,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             themeColor = app.noveltts.data.settings.ThemeColor.DEFAULT) }
     }
 
-    /** 本地系统 TTS 包名：语音包里写 "android-<包名>" 的引擎代码会委托给它。 */
-    fun setLocalTtsEnginePackage(value: String) {
-        settings.localTtsEnginePackage = value.trim()
-        val saved = settings.localTtsEnginePackage
-        // 音色的可用性跟着包名变：改完立刻重算，别让界面继续显示旧状态。
-        refreshAll()
-        _uiState.update {
-            it.copy(
-                localTtsEnginePackage = saved,
-                statusMessage = if (saved.isBlank()) {
-                    "已清除本地引擎包名。"
-                } else {
-                    "本地引擎包名已保存，下一次合成生效。"
-                },
-            )
-        }
-    }
-
-    fun importFirstSegmentEvidence(uri: Uri) { viewModelScope.launch {
-        val result = withContext(Dispatchers.IO) { runCatching { settings.setFirstSegmentEvidence(readBackupText(uri)) } }
-        refreshAll()
-        _uiState.update { it.copy(statusMessage = result.exceptionOrNull()?.message ?: "测量报告已导入；达到门槛且匹配设备后可启用，当前仍为关闭") }
-    } }
-    fun setFirstSegmentExperiment(enabled: Boolean) {
-        runCatching { settings.enableFirstSegmentExperiment(enabled) }.onFailure { error -> _uiState.update { it.copy(statusMessage = error.message.orEmpty()) } }
-        refreshAll()
-    }
     fun setKeepAwake(enabled: Boolean) {
         settings.keepAwake = enabled
         _uiState.update { it.copy(keepAwake = enabled) }
@@ -428,18 +409,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val onlyVoices = voicesOnly && initialLoad.isCompleted
             if (!baseLoaded) {
                 val base = loadBaseState()
-                playback.restoreProgress(base.toPlaybackUiState())
+                playback.restoreProgress(base)
                 _uiState.update { current -> base.copy(startupLoading = true, section = current.section,
+                    settingsDetail = current.settingsDetail, navigationBackStack = current.navigationBackStack,
                     text = if (textEdited.get()) current.text else base.text,
                     engineHealth = current.engineHealth, forwardRunning = current.forwardRunning,
                     forwardApplying = current.forwardApplying, forwardError = current.forwardError,
-                    forwardActiveRequests = current.forwardActiveRequests, forwardQueuedRequests = current.forwardQueuedRequests) }
+                    forwardActiveRequests = current.forwardActiveRequests, forwardQueuedRequests = current.forwardQueuedRequests,
+                    appVersion = appVersionName, updateChecking = current.updateChecking,
+                    updateResult = current.updateResult, updateCheckedAt = current.updateCheckedAt) }
                 // Cache directories and engine adapters also belong to background initialization.
                 synthesizer
                 baseLoaded = true
             }
             val packs = packStore.installed()
-            val voices = registry.voices(settings.hasLicense(), settings.localTtsEnginePackage)
+            val voices = registry.voices(settings.hasLicense())
             val narrator = voices.firstOrNull {
                 it.usable && it.systemName == settings.narratorVoice
             } ?: voices.firstOrNull { it.usable }
@@ -452,8 +436,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val profiles = if (onlyVoices) null else runCatching { ReadingProfiles.decode(preferences.getString(ReadingProfiles.KEY, null)) }
             val roles = if (onlyVoices) null else loadRules { rulesRepository.loadRoles() }
             val replacements = if (onlyVoices) null else loadRules { rulesRepository.loadReplacements() }
-            val books = runCatching { bookRepository.prepare(voices.filter { it.usable }.mapTo(HashSet()) { it.systemName }) }
+            val genderHintsResult = if (onlyVoices) null else runCatching { rulesRepository.loadGenderHints() }
+            val activeGenderHints = genderHintsResult?.getOrNull() ?: _uiState.value.genderHints
+            val books = runCatching { bookRepository.prepare(voices.filter { it.usable }.mapTo(HashSet()) { it.systemName }, voices.associate { it.systemName to it.gender }, activeGenderHints) }
             val overrides = runCatching { voiceOverrides.load() }
+            val effectiveLibrary = books.getOrNull() ?: _uiState.value.bookLibrary
+            val effectiveRoles = roles?.getOrNull()?.items ?: _uiState.value.roles
+            val bookHints = computeBookHints(effectiveLibrary, activeGenderHints)
+            val roleHints = computeRoleHints(effectiveRoles, activeGenderHints)
             _uiState.update {
                 it.copy(
                     recoveryWarning = app.noveltts.data.backup.ConfigurationRecovery.lastError,
@@ -462,22 +452,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     voiceOverrides = overrides.getOrDefault(emptyMap()),
                     voiceOverridesError = overrides.exceptionOrNull()?.message,
                     keepAwake = settings.keepAwake,
-                    firstSegmentEnabled = settings.firstSegmentEnabled,
-                    firstSegmentReady = settings.firstSegmentEvidence()?.accepted == true && settings.firstSegmentDeviceMatches(),
                     readingProfiles = profiles?.getOrNull() ?: it.readingProfiles,
                     profilesLoadError = if (profiles == null) it.profilesLoadError else profiles.exceptionOrNull()?.message,
-                    bookLibrary = books.getOrNull() ?: it.bookLibrary,
+                    bookLibrary = effectiveLibrary,
                     booksLoadError = books.exceptionOrNull()?.message,
                     activeProfileId = preferences.getString("activeProfileId", "").orEmpty(),
                     voices = voices,
                     voiceCatalogLoaded = true,
                     voiceSourceKeys = registry.sourceKeys,
-                    roles = roles?.getOrNull()?.items ?: it.roles,
+                    roles = effectiveRoles,
                     roleGroups = roles?.getOrNull()?.groups ?: it.roleGroups,
                     rolesLoadError = if (roles == null) it.rolesLoadError else roles.exceptionOrNull()?.message,
                     replacements = replacements?.getOrNull()?.items ?: it.replacements,
                     replacementGroups = replacements?.getOrNull()?.groups ?: it.replacementGroups,
                     replacementsLoadError = if (replacements == null) it.replacementsLoadError else replacements.exceptionOrNull()?.message,
+                    genderHints = activeGenderHints,
+                    genderHintsLoadError = if (genderHintsResult == null) it.genderHintsLoadError else genderHintsResult.exceptionOrNull()?.message,
+                    bookCharacterHints = bookHints,
+                    globalRoleHints = roleHints,
                     builtInRoles = settings.builtInRoles().withVoices(narrator?.systemName, dialogue?.systemName),
                     systemVoiceId = systemVoice?.systemName.orEmpty(),
                     punctuationFilter = settings.punctuationFilter,
@@ -485,8 +477,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     licenseConfigured = settings.hasLicense(),
                     licenseMask = settings.licenseMask(),
                     edgeEndpoint = settings.edgeEndpoint,
-                    compatibilityProxy = settings.compatibilityProxy,
-                    localTtsEnginePackage = settings.localTtsEnginePackage,
                     maxRetryCount = settings.maxRetryCount,
                     requestTimeoutSec = settings.requestTimeoutSec,
                     maxSegmentChars = settings.maxSegmentChars,
@@ -545,7 +535,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setCatalogUrl(url: String) {
         _uiState.update { it.copy(catalogUrl = url) }
-        enqueueRuleChange { rulesRepository.withConfigurationLock { preferences.edit().putString(KEY_CATALOG_URL, url.trim()).apply() } }
+        viewModelScope.launch(Dispatchers.IO) {
+            rulesRepository.withConfigurationLock { preferences.edit().putString(KEY_CATALOG_URL, url.trim()).apply() }
+        }
     }
 
     fun importPack(uri: Uri) = packOperations.importPack(uri)
@@ -559,10 +551,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun confirmPackUpdate(accepted: Boolean) = packOperations.confirmPackUpdate(accepted)
 
     fun removePack(pack: VoicePack) = packOperations.removePack(pack)
-
-    fun voiceDisplayName(voiceId: String?): String =
-        _uiState.value.voices.firstOrNull { it.systemName == voiceId }?.displayName
-            ?: "未选择"
 
     override fun onCleared() {
         if (packOperationsDelegate.isInitialized()) packOperations.close()
@@ -618,24 +606,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // ---- 规则：分组 / 拖拽排序 / 导入导出（阶段 2） --------------------------
 
-    /** 新建或重命名角色分组。 */
-    fun saveRoleGroup(group: RuleGroup) = ruleOperations.saveRoleGroup(group)
+    fun saveRuleGroup(kind: RulesKind, group: RuleGroup) = ruleOperations.saveGroup(kind, group)
 
-    /** 删除分组，组内规则移到默认分组而不是一起删除。 */
-    fun deleteRoleGroup(group: RuleGroup) = ruleOperations.deleteRoleGroup(group)
+    fun toggleReplacementGroupItems(groupId: String, enabled: Boolean) = ruleOperations.toggleReplacementGroupItems(groupId, enabled)
 
-    fun saveReplacementGroup(group: RuleGroup) = ruleOperations.saveReplacementGroup(group)
+    fun deleteRuleGroup(kind: RulesKind, group: RuleGroup) = ruleOperations.deleteGroup(kind, group)
 
-    fun deleteReplacementGroup(group: RuleGroup) = ruleOperations.deleteReplacementGroup(group)
-
-    /** 拖拽落点：把规则移动到 [targetGroupId] 的第 [targetIndex] 个位置（含跨组）。 */
-    fun moveRole(ruleId: String, targetGroupId: String, targetIndex: Int) = ruleOperations.moveRole(ruleId, targetGroupId, targetIndex)
-
-    fun moveReplacement(ruleId: String, targetGroupId: String, targetIndex: Int) = ruleOperations.moveReplacement(ruleId, targetGroupId, targetIndex)
-
-    fun rulesExportJson(): String = ruleOperations.rulesExportJson()
-
-    fun replacementsExportJson(): String = ruleOperations.replacementsExportJson()
+    fun moveRule(kind: RulesKind, ruleId: String, targetGroupId: String, targetIndex: Int) =
+        ruleOperations.moveRule(kind, ruleId, targetGroupId, targetIndex)
 
     /** 导出建议文件名，如 roles-export-20261115.json。 */
     fun exportFileName(kind: RulesKind): String = ruleOperations.exportFileName(kind)
@@ -654,6 +632,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /** 用"已保存"的角色规则跑一次测试，列出命中的角色与音色（编辑中的内容不参与）。 */
     fun testRoleMatch(text: String, draft: RoleRule? = null, includeSaved: Boolean = true): String = ruleOperations.testRoleMatch(text, draft, includeSaved)
+
+    fun saveGenderHintRule(rule: app.noveltts.domain.GenderHintRule, expected: app.noveltts.domain.GenderHintRule? = null): Boolean =
+        ruleOperations.saveGenderHintRule(rule, expected)
+    fun deleteGenderHintRule(id: String) = ruleOperations.deleteGenderHintRule(id)
+    fun toggleGenderHintRule(id: String, enabled: Boolean) = ruleOperations.toggleGenderHintRule(id, enabled)
+    fun moveGenderHintRule(id: String, delta: Int) = ruleOperations.moveGenderHintRule(id, delta)
+    fun setBuiltinGenderHintEnabled(enabled: Boolean) = ruleOperations.setBuiltinGenderHintEnabled(enabled)
+    fun restoreDefaultGenderHints() = ruleOperations.restoreDefaultGenderHints()
+    fun resetCorruptGenderHints() = ruleOperations.resetCorruptGenderHints()
+    fun testGenderHint(names: List<String>, draft: app.noveltts.domain.GenderHintRule? = null): app.noveltts.domain.GenderHintMatch? =
+        ruleOperations.testGenderHint(names, draft)
+
+    private fun recomputeGenderHints(hints: app.noveltts.domain.GenderHintSet) {
+        viewModelScope.launch(Dispatchers.Default) {
+            val state = _uiState.value
+            val bookHints = computeBookHints(state.bookLibrary, hints)
+            val roleHints = computeRoleHints(state.roles, hints)
+            _uiState.update { it.copy(bookCharacterHints = bookHints, globalRoleHints = roleHints) }
+        }
+    }
+
+    private fun computeBookHints(library: BookLibrary, hints: app.noveltts.domain.GenderHintSet): Map<String, app.noveltts.domain.GenderHintMatch> =
+        runCatching {
+            val targets = library.activeBook?.characters.orEmpty().associate { it.id to it.names }
+            app.noveltts.domain.GenderHintMatcher.resolveBatch(targets, hints)
+        }.getOrDefault(emptyMap())
+
+    private fun computeRoleHints(roles: List<RoleRule>, hints: app.noveltts.domain.GenderHintSet): Map<String, app.noveltts.domain.GenderHintMatch> =
+        runCatching {
+            val targets = roles.mapNotNull { role ->
+                val names = app.noveltts.domain.GenderHintMatcher.roleTargetNames(role)
+                if (names.isEmpty()) null else role.id to names
+            }.toMap()
+            app.noveltts.domain.GenderHintMatcher.resolveBatch(targets, hints)
+        }.getOrDefault(emptyMap())
 
     fun setMaxRetryCount(value: Int) = saveIntSetting(
         value = value,
@@ -776,18 +789,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             message
         }
     }
-    fun setForwardEnabled(enabled: Boolean) { viewModelScope.launch {
-        applyForwardConfig(ForwardController.configured(getApplication()).copy(enabled = enabled)) } }
-    fun setForwardPort(port: Int) { viewModelScope.launch {
-        applyForwardConfig(ForwardController.configured(getApplication()).copy(port = port)) } }
-    fun setForwardBind(address: String) { viewModelScope.launch {
-        applyForwardConfig(ForwardController.configured(getApplication()).copy(bindAddress = address)) } }
-    fun ensureForwardToken(): String = settings.forwardToken.ifBlank { regenerateForwardToken() }
-    fun regenerateForwardToken(): String {
-        val token = UUID.randomUUID().toString()
-        viewModelScope.launch { applyForwardConfig(ForwardController.configured(getApplication()).copy(token = token)) }
-        return token
-    }
     private fun refreshForwardServer() { ForwardController.startConfigured(getApplication()) }
     fun legadoJson(): String = app.noveltts.forward.LegadoIntegration.configJson(ForwardController.configured(getApplication()))
     suspend fun exportLegadoTo(uri: Uri): Result<String> = withContext(Dispatchers.IO) {
@@ -814,9 +815,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
     fun backupFileName(): String = dataOperations.backupFileName()
 
-    /** 生成备份 JSON；[includeSensitive] 为 false 时不写许可证与访问令牌。 */
-    fun backupJson(includeSensitive: Boolean): String = dataOperations.backupJson(includeSensitive)
-
     /** 导出到 SAF 选定的文件；失败以 Result 返回，由 UI 提示。 */
     suspend fun exportBackupTo(uri: Uri, includeSensitive: Boolean): Result<String> = dataOperations.exportBackupTo(uri, includeSensitive)
 
@@ -839,9 +837,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshRecoveryCandidates() = dataOperations.refreshRecoveryCandidates()
     fun restoreRuleCandidate(candidate: RuleRecoveryCandidate): Result<String> = dataOperations.restoreRuleCandidate(candidate)
     fun refreshCacheUsage() = cacheOperations.refreshCacheUsage()
-
-    /** 统计 API：UI 打开数据管理页时可直接查询一次。 */
-    suspend fun cacheUsage(): CacheUsage = cacheOperations.cacheUsage()
 
     /** 只删 *.mp3 / *.tmp 与 audiocache 下的 *.pcm；语音包、spool 与 SharedPreferences 不在删除范围内。 */
     fun clearCache() = cacheOperations.clearCache()
@@ -866,11 +861,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { render(it, value) }
     }
 
-    private fun readBackupText(uri: Uri): String = configurationFiles.readBackupText(uri)
-
     private fun writeJsonTo(uri: Uri, json: String) = configurationFiles.writeJsonTo(uri, json)
 
     private fun loadBaseState(): MainUiState = MainUiState(
+        appVersion = appVersionName,
         isPaused = readingPreferences.contains("readingSnapshot"),
         playbackError = readingPreferences.contains("readingSnapshot") && preferences.getBoolean("readingError", false),
         currentSegmentIndex = preferences.getInt("readingIndex", -1),
@@ -889,7 +883,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         unattributedPolicy = UnattributedPolicy.fromStorage(settings.unattributedDialogue),
 
         edgeEndpoint = settings.edgeEndpoint,
-        compatibilityProxy = settings.compatibilityProxy,
         themeMode = ThemeMode.fromStorage(settings.themeMode),
         themeColor = app.noveltts.data.settings.ThemeColor.fromStorage(settings.themeColor),
         catalogUrl = preferences.getString(KEY_CATALOG_URL, "").orEmpty(),
@@ -910,6 +903,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * [BgmPlayer.play] 对同一个 uri 只更新参数、不重建播放器，所以设置项连续变化
      * （例如拖动音量滑块）不会反复解码；换文件或停止后再次朗读才真正重建。
      */
+    fun checkAppUpdate() {
+        if (_uiState.value.updateChecking) return
+        val version = _uiState.value.appVersion
+        _uiState.update { it.copy(updateChecking = true) }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) { updateChecker.check(version) }
+            val checkedAt = java.time.LocalTime.now()
+                .format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"))
+            _uiState.update {
+                it.copy(
+                    updateChecking = false,
+                    updateResult = result,
+                    updateCheckedAt = checkedAt,
+                )
+            }
+        }
+    }
+
     private fun refreshBgm() = playback.refreshBgm()
 
     private companion object {
@@ -927,5 +938,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         const val KEY_GLOBAL_CONTROLS_EXPANDED = "globalControlsExpanded"
 
         const val KEY_CATALOG_URL = "catalogUrl"
+        const val PREF_UPDATE_ETAG = "updateCheckEtag"
+        const val PREF_UPDATE_BODY = "updateCheckBody"
     }
 }

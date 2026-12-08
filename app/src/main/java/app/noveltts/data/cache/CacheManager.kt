@@ -7,8 +7,6 @@ data class CacheUsage(val bytes: Long, val fileCount: Int) {
     companion object {
         val EMPTY = CacheUsage(0L, 0)
     }
-
-    val isClean: Boolean get() = fileCount == 0
 }
 
 /**

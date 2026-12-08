@@ -71,23 +71,24 @@ object OnlinePack {
         }
         val names = HashSet<String>()
         val entries = root["voices"] as? List<*> ?: error("需要 voices 列表")
-        require(entries.size in 1..5000) { "需要 1 至 5000 个发音人" }
+        require(entries.size in 1..5000) { "需要 1 至 5000 个音色" }
         val voices = entries.map { row ->
             val v = row.obj()
             v.only("code", "providerVoiceId", "name", "locale", "defaults", "styles")
             val code = v.str("code")
             require(VoicePack.isValidId(code) && names.add(code)) { "音色 code 非法或重复" }
             val remote = v.str("providerVoiceId")
-            if (provider == BAIDU) require(remote.matches(Regex("0|[1-9][0-9]{0,8}"))) { "百度发音人需要数字 per" }
+            if (provider == BAIDU) require(remote.matches(Regex("0|[1-9][0-9]{0,8}"))) { "百度音色需要数字 per" }
             val locale = v.str("locale")
-            Locale.Builder().setLanguageTag(locale)
+            try { Locale.Builder().setLanguageTag(locale) }
+            catch (_: Exception) { throw IllegalArgumentException("音色语言标签无效：$locale") }
             val defaults = if ("defaults" in v) v["defaults"].obj() else emptyMap<String, Any>()
             defaults.only("rate", "pitch", "volume", "style")
             val styles = if ("styles" in v) {
                 require(provider == AZURE) { "此服务未实现风格参数" }
                 checkedStyles(v["styles"] as? List<*> ?: error("styles 需要列表"))
             } else emptyList()
-            val style = if ("style" in defaults) defaults.str("style").also { require(it in styles) { "风格需要出现在发音人能力列表" } } else null
+            val style = if ("style" in defaults) defaults.str("style").also { require(it in styles) { "风格需要出现在音色能力列表" } } else null
             fun multiplier(key: String, range: ClosedFloatingPointRange<Float>): Float {
                 if (key !in defaults) return 1f
                 val value = (defaults[key] as? Number)?.toFloat()
@@ -114,7 +115,8 @@ object OnlinePack {
 
     private fun http(cfg: Map<*, *>): OnlineConnection {
         cfg.only("origin", "auth", "synthesis", "catalog", "device")
-        val origin = cfg.str("origin").toHttpUrl()
+        val origin = try { cfg.str("origin").toHttpUrl() }
+        catch (_: IllegalArgumentException) { throw IllegalArgumentException("origin 不是合法的 URL") }
         require(origin.isHttps && origin.username.isEmpty() && origin.password.isEmpty() &&
             origin.encodedPath == "/" && origin.query == null && origin.fragment == null) { "需要 HTTPS 服务来源" }
         val auth = cfg.str("auth")
@@ -135,13 +137,13 @@ object OnlinePack {
             require(!k.matches(Regex("authorization|cookie|password|secret|client_secret|api[-_]?key|access[-_]?token|refresh[-_]?token|subscription[-_]?key", RegexOption.IGNORE_CASE))) {
                 "凭据不能放在请求字段中"
             }
-            require(v is String || v is Boolean || (v is Number && v.toDouble().isFinite())) { "参数只接受标量" }
+            require(v is String || v is Boolean || (v is Number && v.toDouble().isFinite())) { "请求参数仅支持字符串、数字或布尔值" }
             if (v is String && ('{' in v || '}' in v)) {
                 require(v in setOf("{text}", "{providerVoiceId}", "{rate}", "{pitch}", "{volume}")) { "未知占位符" }
             }
             k to v
         }.toMap()
-        require("{text}" in fields.values && "{providerVoiceId}" in fields.values) { "缺少正文或发音人占位符" }
+        require("{text}" in fields.values && "{providerVoiceId}" in fields.values) { "缺少正文或音色占位符" }
         val response = synth["response"].obj()
         response.only("format")
         val format = response.str("format")
@@ -162,7 +164,7 @@ object OnlinePack {
             value.split('/').none { it == "." || it == ".." }) { "需要同来源绝对路径" }
         return value
     }
-    private fun Any?.obj(): Map<*, *> = this as? Map<*, *> ?: throw IllegalArgumentException("需要映射")
+    private fun Any?.obj(): Map<*, *> = this as? Map<*, *> ?: throw IllegalArgumentException("配置节点必须是键值对对象")
     private fun Map<*, *>.str(key: String): String = (this[key] as? String)?.takeIf {
         it.isNotBlank() && it.length <= 512 && it.none { ch -> ch.isISOControl() }
     } ?: throw IllegalArgumentException("字段 $key 需要非空字符串")

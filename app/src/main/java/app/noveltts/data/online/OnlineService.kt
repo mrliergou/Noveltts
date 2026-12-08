@@ -20,6 +20,7 @@ data class ServiceVoice(
     val enabled: Boolean = true,
     val speed: Float = 1f,
     val pitch: Float = 1f,
+    val gender: Int = -1,
 )
 
 data class OnlineService(
@@ -64,6 +65,7 @@ data class OnlineService(
         }
         require(voices.size in 1..128 && voices.map { it.id }.distinct().size == voices.size) { "需要 1–128 个不同的音色预设" }
         voices.forEach {
+            require(it.gender in setOf(-1, 1, 2)) { "声音分类无效" }
             require(VoicePack.isValidId(it.id)) { "音色预设标识无效" }
             require(it.remoteId.isNotBlank() && it.remoteId.length <= 128 && it.remoteId.none(Char::isISOControl)) { "音色 ID 无效" }
             require(it.name.isNotBlank() && it.name.length <= 80) { "音色名称需要 1–80 个字符" }
@@ -91,7 +93,6 @@ data class OnlineService(
 object MimoDefaults {
     const val ENDPOINT = "https://api.xiaomimimo.com/v1/chat/completions"
     const val MODEL = "mimo-v2.5-tts"
-    const val CATALOG_VERSION = "2026-11-28"
     val voices = listOf(
         ServiceVoice("baihua", "白桦", "白桦 · 推荐旁白", instruction = "平稳自然地朗读，咬字清晰，保持同一种声音。"),
         ServiceVoice("bingtang", "冰糖", "冰糖 · 推荐对话", instruction = "自然地朗读人物对白，语气随内容变化，保持同一种声音。"),
@@ -137,7 +138,7 @@ object OnlineServiceJson {
                     .put("voices", JSONArray().apply { s.voices.forEach { v ->
                         put(JSONObject().put("id", v.id).put("remoteId", v.remoteId).put("name", v.name).put("locale", v.locale)
                             .put("instruction", v.instruction).put("volume", v.volume.toDouble()).put("enabled", v.enabled)
-                            .put("speed", v.speed.toDouble()).put("pitch", v.pitch.toDouble()))
+                            .put("speed", v.speed.toDouble()).put("pitch", v.pitch.toDouble()).put("gender", v.gender))
                     } }))
             }
         }).toString(2)
@@ -169,7 +170,8 @@ object OnlineServiceJson {
                         if (v.has("instruction")) v.string("instruction") else "",
                         (v.get("volume") as? Number)?.toFloat() ?: error("音量需要数字"), v.boolean("enabled"),
                         if (v.has("speed")) (v.get("speed") as? Number)?.toFloat() ?: error("语速需要数字") else 1f,
-                        if (v.has("pitch")) (v.get("pitch") as? Number)?.toFloat() ?: error("音调需要数字") else 1f)
+                        if (v.has("pitch")) (v.get("pitch") as? Number)?.toFloat() ?: error("音调需要数字") else 1f,
+                        if (v.has("gender")) (v.get("gender") as? Int) ?: error("声音分类需要整数") else -1)
                 }).validate()
         }
         require(result.map { it.id }.distinct().size == result.size) { "在线服务标识重复" }

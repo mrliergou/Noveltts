@@ -12,7 +12,6 @@ object PlaybackSession {
     const val EXTRA_SESSION_ID = "sessionId"
     private data class Session(val network: Boolean, val stop: () -> Unit)
     private val sessions = linkedMapOf<String, Session>()
-    private val legacy = java.util.ArrayDeque<AutoCloseable>()
 
     @Synchronized
     fun open(context: Context, requiresNetwork: Boolean, onStop: () -> Unit): AutoCloseable {
@@ -26,10 +25,6 @@ object PlaybackSession {
         } }
     }
 
-    @Synchronized fun begin(context: Context, requiresNetwork: Boolean) {
-        legacy.addLast(open(context, requiresNetwork) {})
-    }
-    @Synchronized fun end(context: Context) { legacy.pollFirst()?.close() }
     @Synchronized fun activeCount(): Int = sessions.size
     @Synchronized fun currentId(): String? = sessions.keys.lastOrNull()
     @Synchronized fun requiresNetwork(): Boolean = sessions.values.any { it.network }

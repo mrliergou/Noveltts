@@ -217,8 +217,8 @@ fun NovelTtsScreen(
                         },
                     )
 
-                    AppSection.BOOKS -> app.noveltts.ui.books.BookRolesPage(state.toBooksUiState(), state.toRulesUiState(), viewModel)
-                    AppSection.REPLACEMENTS -> ReplacementsPage(state = state.toRulesUiState(), viewModel = viewModel)
+                    AppSection.BOOKS -> app.noveltts.ui.books.BookRolesPage(state, viewModel)
+                    AppSection.REPLACEMENTS -> ReplacementsPage(state = state, viewModel = viewModel)
                     AppSection.SETTINGS -> SettingsPage(
                         state = state,
                         viewModel = viewModel,

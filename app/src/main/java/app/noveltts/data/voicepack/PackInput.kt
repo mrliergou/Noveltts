@@ -14,6 +14,7 @@ internal object PackInput {
     const val MAX_ARCHIVE_BYTES = 1_073_741_824L
     const val MAX_MANIFEST_BYTES = 4L * 1024 * 1024
     const val MAX_CATALOG_BYTES = 4L * 1024 * 1024
+    const val MAX_LICENSE_BYTES = 64L * 1024
 
     fun checkLength(length: Long, maxBytes: Long) {
         if (length > maxBytes) throw IOException("文件超过大小限制（${maxBytes / 1024} KB）")
@@ -44,6 +45,20 @@ internal object PackInput {
         return output.toByteArray()
     }
 
+    fun readUtf8(input: InputStream, maxBytes: Int, exceedMessage: String): String {
+        val buffer = ByteArray(16 * 1024)
+        val output = ByteArrayOutputStream()
+        var total = 0
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            total += read
+            if (total > maxBytes) throw IllegalArgumentException(exceedMessage)
+            output.write(buffer, 0, read)
+        }
+        return output.toByteArray().toString(Charsets.UTF_8)
+    }
+
     fun readJson(file: File): JSONObject = JsonInput.parseObject(readFile(file).toString(Charsets.UTF_8))
 
     fun readFile(file: File, maxBytes: Long = MAX_MANIFEST_BYTES): ByteArray {
@@ -59,4 +74,25 @@ internal fun embeddedModelDirectory(packDirectory: File, voiceCode: String): Fil
     val models = File(pack, "microsoft").canonicalFile
     if (!models.path.startsWith(pack.path + File.separator)) return null
     File(models, voiceCode).canonicalFile.takeIf { it.path.startsWith(models.path + File.separator) }
+}.getOrNull()
+
+internal fun embeddedLicenseFile(packDirectory: File, modelDirectory: File?): File? = runCatching {
+    val pack = packDirectory.canonicalFile
+    val candidates = buildList {
+        if (modelDirectory != null) add(File(modelDirectory, "license.txt"))
+        add(File(pack, "microsoft/license.txt"))
+        add(File(pack, "license.txt"))
+    }
+    candidates.firstOrNull { candidate ->
+        val canonical = candidate.canonicalFile
+        canonical.path.startsWith(pack.path + File.separator) &&
+            canonical.isFile &&
+            canonical.length() in 1..PackInput.MAX_LICENSE_BYTES &&
+            canonical.readText(Charsets.UTF_8).isNotBlank()
+    }?.canonicalFile
+}.getOrNull()
+
+internal fun readEmbeddedLicense(licenseFile: File?): String? = runCatching {
+    val file = licenseFile?.takeIf { it.isFile && it.length() in 1..PackInput.MAX_LICENSE_BYTES } ?: return null
+    file.readText(Charsets.UTF_8).trim().takeIf { it.isNotEmpty() }
 }.getOrNull()

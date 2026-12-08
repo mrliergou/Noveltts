@@ -6,6 +6,8 @@ import android.media.AudioFormat
 import android.media.AudioTrack
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import app.noveltts.audio.BgmPlayer
@@ -35,7 +37,7 @@ internal class AppPlaybackController(
     private val application: Application,
     private val scope: kotlinx.coroutines.CoroutineScope,
     private val dependencies: app.noveltts.runtime.EntryDependencies,
-    private val _uiState: UiStateAccess<PlaybackUiState>,
+    private val _uiState: MutableStateFlow<MainUiState>,
     private val initialLoad: kotlinx.coroutines.CompletableDeferred<Unit>,
     private val request: () -> ReadingRequest,
     private val onBooksLoaded: (BookLibrary) -> Unit,
@@ -68,8 +70,8 @@ internal class AppPlaybackController(
     private val readingWrites = app.noveltts.data.config.ReadingWriteQueue { error ->
         _uiState.update { it.copy(readingSaveError = "续读进度未保存：${error.message}") }
     }
-    private fun usableBookVoices() = dependencies.usableVoiceIds()
-    fun restoreProgress(state: PlaybackUiState) {
+    private fun usableBookVoices() = dependencies.voices().filter { it.usable }.associate { it.systemName to it.gender }
+    fun restoreProgress(state: MainUiState) {
         readingHadError = state.playbackError
         hasReadingSnapshot = state.isPaused
         readingIndex = state.currentSegmentIndex.coerceAtLeast(0)
@@ -102,7 +104,9 @@ internal class AppPlaybackController(
             statusMessage = "正在准备朗读计划…") }
         scope.launch {
             val snapshot = withContext(Dispatchers.IO) { runCatching { rulesRepository.withConfigurationLock {
-                val books = bookRepository.prepare(usableBookVoices())
+                val books = usableBookVoices().let {
+                    bookRepository.prepare(it.keys, it, rulesRepository.loadGenderHints())
+                }
                 onBooksLoaded(books)
                 state.copy(book = books.activeBook, booksLoadError = null)
             } } }
@@ -161,19 +165,7 @@ internal class AppPlaybackController(
         )
     }
 
-    fun buildPlan(state: ReadingRequest): BuiltSynthesisPlan = with(state.buildPlan()) {
-        val first = segments.firstOrNull()
-        val effective = first?.let {
-            val rate = app.noveltts.engine.api.SynthesisParameters.rate(sliderToRate(state.speed) * it.voice.defaultSpeed * it.segment.speechRate)
-            val pitch = app.noveltts.engine.api.SynthesisParameters.pitch(sliderToPitch(state.pitch) * it.voice.defaultPitch * it.segment.speechPitch)
-            val volume = app.noveltts.engine.api.SynthesisParameters.volume(sliderToVolume(state.volume) * it.voice.defaultVolume * it.segment.speechVolume)
-            "$rate/$pitch/$volume"
-        }
-        val options = app.noveltts.engine.api.EngineRequestOptions(state.edgeEndpoint, state.requestTimeoutSec, state.localTtsEnginePackage)
-        app.noveltts.domain.FirstSegmentExperiment.apply(this, first != null && settings.firstSegmentApplies(
-            first.voice.systemName, engines.cacheRevision(first.voice, options), effective.orEmpty(),
-        ))
-    }
+    fun buildPlan(state: ReadingRequest): BuiltSynthesisPlan = state.buildPlan()
 
     private fun playSegments(
         segments: List<PlannedSegment>, issues: List<PipelineIssue> = emptyList(), status: String,
@@ -218,7 +210,7 @@ internal class AppPlaybackController(
             sliderToPitch(playbackState.pitch), sliderToVolume(playbackState.volume),
             requestId = requestId,
             listener = playbackListener(generation, isPreview, finished, requestId, writtenFrames),
-            options = app.noveltts.engine.api.EngineRequestOptions(playbackState.edgeEndpoint, playbackState.requestTimeoutSec, playbackState.localTtsEnginePackage),
+            options = app.noveltts.engine.api.EngineRequestOptions(playbackState.edgeEndpoint, playbackState.requestTimeoutSec),
             onProgress = { index, _, _ ->
                 // 预取不改上一段的播放状态，避免合成提示覆盖正在播放的内容。
                 updatePlaybackState(generation) { _uiState.update {
@@ -365,7 +357,8 @@ internal class AppPlaybackController(
         if (completedReading?.book?.discoverCharacters == true) {
             scope.launch(Dispatchers.IO) {
                 val usableIds = usableBookVoices()
-                bookRepository.recordCompletedCandidates(completedReading.book, completedReading.text, usableIds)
+                val hints = runCatching { rulesRepository.loadGenderHints() }.getOrDefault(app.noveltts.domain.GenderHintSet())
+                bookRepository.recordCompletedCandidates(completedReading.book, completedReading.text, usableIds.keys, usableIds, hints)
                 rulesRepository.withConfigurationLock {
                     runCatching { bookRepository.load() }.onSuccess { library -> onBooksLoaded(library) }
                 }
@@ -389,7 +382,7 @@ internal class AppPlaybackController(
             statusMessage = if (resumable) "试听已停止，可继续原来的朗读" else "试听已停止") }
     }
 
-    private fun PlaybackUiState.withReadingProgress(): PlaybackUiState {
+    private fun MainUiState.withReadingProgress(): MainUiState {
         val session = readingSession ?: return this
         return copy(totalSegments = session.segments.size, currentSegmentIndex = readingIndex, completedSegments = readingIndex)
     }
@@ -433,11 +426,9 @@ internal class AppPlaybackController(
         scope.launch {
             val result = withContext(Dispatchers.IO) { runCatching {
                 readingWrites.awaitIdle()
-                val session = cached ?: restoreReadingSnapshot()
-                val currentVoices = _uiState.value.voices
-                session.copy(segments = app.noveltts.data.config.ReadingSnapshot.decode(
-                    app.noveltts.data.config.ReadingSnapshot.encode(session.segments), currentVoices,
-                    session.state.narratorVoiceId, session.state.dialogueVoiceId))
+                if (cached == null) restoreReadingSnapshot()
+                else cached.copy(segments = app.noveltts.data.config.ReadingSnapshot.rebind(
+                    cached.segments, _uiState.value.voices, cached.state.narratorVoiceId, cached.state.dialogueVoiceId))
             } }
             if (generation != playbackGeneration.get()) return@launch
             val session = result.getOrNull()
@@ -463,8 +454,7 @@ internal class AppPlaybackController(
         val alternative = if (current.useDefaultStandby) _uiState.value.voices.firstOrNull {
             it.usable && it.systemName == current.standbyVoice?.systemName && it.systemName != current.voice.systemName
         } else _uiState.value.voices.firstOrNull {
-            it.usable && it.systemName != current.voice.systemName && it.localeTag == current.voice.localeTag &&
-                (!it.engineCode.startsWith("android-") || it.engineCode == "android-${session.state.localTtsEnginePackage}")
+            it.usable && it.systemName != current.voice.systemName && it.localeTag == current.voice.localeTag
         }
         if (alternative == null) {
             _uiState.update { it.copy(isSpeaking = false, isPaused = true, statusMessage = "没有可用的备用音色") }
@@ -500,7 +490,7 @@ internal class AppPlaybackController(
             .put("bgmEnabled", state.bgmEnabled).put("bgmUri", state.bgmUri).put("bgmVolume", state.bgmVolume)
             .put("bgmLoop", state.bgmLoop).put("bgmDuck", state.bgmDuck)
             .put("cacheEnabled", state.cacheEnabled).put("cacheMaxMb", state.cacheMaxMb)
-            .put("edgeEndpoint", state.edgeEndpoint).put("localEngine", state.localTtsEnginePackage)
+            .put("edgeEndpoint", state.edgeEndpoint)
             .put("segments", app.noveltts.data.config.ReadingSnapshot.encode(segments))
         rulesRepository.withConfigurationLock {
             check(readingPreferences.edit().putString("readingSnapshot", root.toString()).commit()) { "朗读快照保存失败" }
@@ -550,7 +540,7 @@ internal class AppPlaybackController(
             bgmEnabled = root.optBoolean("bgmEnabled"), bgmUri = root.optString("bgmUri"), bgmVolume = root.optInt("bgmVolume", 30),
             bgmLoop = root.optBoolean("bgmLoop", true), bgmDuck = root.optBoolean("bgmDuck", true),
             cacheEnabled = root.optBoolean("cacheEnabled", true), cacheMaxMb = root.optInt("cacheMaxMb", 100),
-            edgeEndpoint = root.optString("edgeEndpoint", SettingsStore.DEFAULT_EDGE_ENDPOINT), localTtsEnginePackage = root.optString("localEngine"))
+            edgeEndpoint = root.optString("edgeEndpoint", SettingsStore.DEFAULT_EDGE_ENDPOINT))
         val frozen = root.optJSONArray("segments")?.let {
             app.noveltts.data.config.ReadingSnapshot.decode(it, state.voices, state.narratorVoiceId, state.dialogueVoiceId)
         } ?: buildPlan(state).segments

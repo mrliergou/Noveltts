@@ -57,7 +57,7 @@ fun VoiceField(
             Column(modifier = Modifier.weight(1f)) {
                 Text(label, style = MaterialTheme.typography.labelSmall, color = Muted)
                 Text(
-                    text = selected?.displayName ?: if (voiceId.isBlank()) "未选择" else "原音色暂不可用",
+                    text = selected?.displayName ?: if (voiceId.isBlank()) "暂未分配" else "$voiceId · 不可用",
                     fontWeight = FontWeight.SemiBold,
                     color = Ink,
                 )

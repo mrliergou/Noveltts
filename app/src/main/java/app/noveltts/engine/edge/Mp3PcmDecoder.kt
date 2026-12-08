@@ -3,15 +3,16 @@ package app.noveltts.engine.edge
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import app.noveltts.engine.api.AudioBudget
+import app.noveltts.engine.api.PcmAudio
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
-/** 使用平台 MediaCodec 把 Edge 返回的 MP3 解成 24 kHz 单声道 PCM16。 */
+/** 使用平台 MediaCodec 把 MP3 解成 24 kHz 单声道 PCM16。 */
 internal object Mp3PcmDecoder {
-    private const val TARGET_SAMPLE_RATE = 24_000
     private const val TIMEOUT_US = 10_000L
 
     fun decodeToPcm16(file: File, gain: Float, deadlineNanos: Long? = null, cancelled: () -> Boolean = { false }): ByteArray {
@@ -27,7 +28,7 @@ internal object Mp3PcmDecoder {
             val inputFormat = extractor.getTrackFormat(trackIndex)
             val mime = inputFormat.getString(MediaFormat.KEY_MIME)
                 ?: throw IOException("MP3 轨道缺少 MIME")
-            var sampleRate = inputFormat.intOrDefault(MediaFormat.KEY_SAMPLE_RATE, TARGET_SAMPLE_RATE)
+            var sampleRate = inputFormat.intOrDefault(MediaFormat.KEY_SAMPLE_RATE, PcmAudio.TARGET_SAMPLE_RATE)
             var channels = inputFormat.intOrDefault(MediaFormat.KEY_CHANNEL_COUNT, 1)
             var encoding = inputFormat.intOrDefault(
                 MediaFormat.KEY_PCM_ENCODING,
@@ -82,7 +83,7 @@ internal object Mp3PcmDecoder {
                             if (outputBuffer != null) {
                                 outputBuffer.position(bufferInfo.offset)
                                 outputBuffer.limit(bufferInfo.offset + bufferInfo.size)
-                                app.noveltts.engine.api.AudioBudget.check(raw.size().toLong(), bufferInfo.size.toLong(), app.noveltts.engine.api.AudioBudget.RAW_PCM, "解码 PCM")
+                                AudioBudget.check(raw.size().toLong(), bufferInfo.size.toLong(), AudioBudget.RAW_PCM, "解码 PCM")
                                 val chunk = ByteArray(bufferInfo.size)
                                 outputBuffer.get(chunk)
                                 raw.write(chunk)
@@ -116,44 +117,24 @@ internal object Mp3PcmDecoder {
             android.media.AudioFormat.ENCODING_PCM_16BIT -> 2
             else -> throw IOException("不支持的解码输出格式：$encoding")
         }
-        require(channels in 1..32 && sourceRate in 1..384_000) { "Invalid decoded audio format" }
+        require(channels in 1..32 && sourceRate in 1..384_000) { "解码后的音频参数无效" }
         val frameBytes = channels * bytesPerSample
         val sourceFrames = data.size / frameBytes
         if (sourceFrames <= 0) throw IOException("MP3 解码结果为空")
         val buffer = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
-        val outputBytes = app.noveltts.engine.api.AudioBudget.normalizedBytes(sourceFrames.toLong(), sourceRate)
-        app.noveltts.engine.api.AudioBudget.check(0, sourceFrames.toLong() * 4, app.noveltts.engine.api.AudioBudget.RAW_PCM, "混音缓冲区")
-        val samples = FloatArray(sourceFrames)
-        for (frame in 0 until sourceFrames) {
+        return PcmAudio.resampleTo24kPcm16(sourceFrames, sourceRate, gain) { frame ->
             var mixed = 0f
-            for (channel in 0 until channels.coerceAtLeast(1)) {
-                val offset = frame * frameBytes + channel * bytesPerSample
-                mixed += when (bytesPerSample) {
-                    2 -> buffer.getShort(offset) / 32768f
-                    else -> buffer.getFloat(offset)
+            val base = frame * frameBytes
+            for (channel in 0 until channels) {
+                val offset = base + channel * bytesPerSample
+                mixed += if (bytesPerSample == 2) {
+                    buffer.getShort(offset).toFloat()
+                } else {
+                    buffer.getFloat(offset).coerceIn(-1f, 1f) * 32767f
                 }
             }
-            samples[frame] = mixed / channels.coerceAtLeast(1)
+            mixed / channels
         }
-
-        val outputFrames = outputBytes / 2
-        val output = ByteArray(outputBytes)
-        val outputBuffer = ByteBuffer.wrap(output).order(ByteOrder.LITTLE_ENDIAN)
-        val safeGain = gain.coerceIn(0f, 1f)
-        for (frame in 0 until outputFrames) {
-            val sample = if (sourceRate == TARGET_SAMPLE_RATE) {
-                samples[frame]
-            } else {
-                val position = frame.toDouble() * sourceRate / TARGET_SAMPLE_RATE
-                val left = position.toInt().coerceIn(0, sourceFrames - 1)
-                val right = (left + 1).coerceAtMost(sourceFrames - 1)
-                val fraction = (position - left).toFloat()
-                samples[left] * (1f - fraction) + samples[right] * fraction
-            }
-            val value = (sample * safeGain).coerceIn(-1f, 1f)
-            outputBuffer.putShort((value * 32767f).toInt().toShort())
-        }
-        return output
     }
 
     private fun MediaFormat.intOrDefault(key: String, fallback: Int): Int =

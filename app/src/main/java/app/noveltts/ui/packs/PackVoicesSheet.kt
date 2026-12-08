@@ -28,14 +28,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import app.noveltts.data.voicepack.VoiceDescriptor
 import app.noveltts.data.voicepack.VoicePack
-import app.noveltts.data.voicepack.VoiceConnectivity
-import app.noveltts.data.voicepack.UNKNOWN_VOICE_LOCALE
-import app.noveltts.data.voicepack.VoiceCostInfo
-import app.noveltts.ui.PacksUiState
+import app.noveltts.ui.MainUiState
 import app.noveltts.ui.MainViewModel
 import app.noveltts.ui.common.AppIcon
 import app.noveltts.ui.common.AppIconGlyph
 import app.noveltts.ui.common.EmptyState
+import app.noveltts.ui.common.FilterChipRow
 import app.noveltts.ui.common.PackHeader
 import app.noveltts.ui.common.SearchField
 import app.noveltts.ui.common.VoiceFilterControls
@@ -53,7 +51,7 @@ import kotlinx.coroutines.launch
 @Composable
 internal fun PackVoicesSheet(
     pack: VoicePack,
-    state: PacksUiState,
+    state: MainUiState,
     viewModel: MainViewModel,
     onDismiss: () -> Unit,
 ) {
@@ -61,11 +59,14 @@ internal fun PackVoicesSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
     var query by rememberSaveable { mutableStateOf("") }
+    var onlyUsable by rememberSaveable { mutableStateOf(false) }
     val filters = rememberVoiceFilters(shared = false)
     var editingId by rememberSaveable { mutableStateOf<String?>(null) }
 
     val voices = remember(state.voices, pack.id) { state.voices.filter { it.packId == pack.id } }
-    val visible = remember(voices, query, filters.value) { voices.filter { filters.value.matches(it, query) } }
+    val visible = remember(voices, query, filters.value, onlyUsable) {
+        voices.filter { (!onlyUsable || it.usable) && filters.value.matches(it, query) }
+    }
     // 按引擎分组：组顺序取音色原始出现顺序，组内可用优先、再按名称。
     val groups: List<Pair<String, List<VoiceDescriptor>>> = remember(visible) {
         visible.map { it.engineCode }.distinct().map { engine ->
@@ -114,7 +115,16 @@ internal fun PackVoicesSheet(
                 SearchField(value = query, onValueChange = { query = it }, placeholder = "搜索音色或引擎")
             }
             item(key = "filter") {
-                VoiceFilterControls(voices, filters, allowSource = false, scopeLabel = "仅浏览：${pack.name}")
+                FilterChipRow(
+                    options = listOf(false to "全部音色", true to "仅看可用"),
+                    selected = onlyUsable,
+                    onSelect = { onlyUsable = it },
+                )
+                VoiceFilterControls(voices, filters, allowSource = false, scopeLabel = "当前包：${pack.name}")
+            }
+            item(key = "classification") {
+                Text("男声 ${voices.count { it.gender == 1 }} · 女声 ${voices.count { it.gender == 2 }} · 未标注 ${voices.count { it.gender !in 1..2 }}",
+                    style = MaterialTheme.typography.labelMedium, color = Muted)
             }
             item(key = "count") {
                 // 试听状态固定占一行：出现或消失时不让整个列表上下错位。
@@ -127,27 +137,21 @@ internal fun PackVoicesSheet(
                     overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = "${visible.size} / ${voices.size} 个音色" +
-                        if (unlisted > 0) "，另有 $unlisted 个声明待接入" else "",
+                    text = "可用 ${voices.count { it.usable }} / 共 ${pack.voices.size} 个音色（当前显示 ${visible.size} 个）",
                     style = MaterialTheme.typography.labelSmall,
                     color = Muted,
                 )
             }
-            if (unlisted > 0) {
+            if (unlisted > 0 && !onlyUsable) {
                 val registered = voices.mapTo(HashSet()) { it.systemName }
                 val declared = pack.voices.filter { voice ->
                     app.noveltts.data.voicepack.VoiceRegistry.systemName(pack.id, voice.engineCode.orEmpty(), voice.code) !in registered &&
-                        (voice.name.contains(query, true) || voice.code.contains(query, true)) &&
-                        (filters.value.locale.isEmpty() || filters.value.locale == voice.locale || (filters.value.locale == UNKNOWN_VOICE_LOCALE && voice.locale.isBlank())) &&
-                        (filters.value.gender == -2 || if (filters.value.gender == -1) voice.gender !in 1..2 else voice.gender == filters.value.gender) &&
-                        !filters.value.favorites &&
-                        VoiceCostInfo("费用未确认", "声明尚未接入，费用需核实").matches(filters.value.cost) &&
-                        (filters.value.connectivity == VoiceConnectivity.ALL || voice.isOnline == (filters.value.connectivity == VoiceConnectivity.ONLINE))
+                        filters.value.matchesDeclared(voice, query)
                 }
                 items(declared.size) { i ->
                     val v = declared[i]
-                    val reason = if (pack.connection?.auth == "baidu-token") "百度发音人映射待核对" else "后端未接入"
-                    Text("${v.name} · ${v.engineCode ?: v.engine ?: "旧格式"} · $reason", color = Muted)
+                    val reason = if (pack.connection?.auth == "baidu-token") "百度音色映射待核对" else "暂未支持此引擎"
+                    Text("${v.name} · ${v.engineCode ?: v.engine ?: "未知引擎"} · $reason", color = Muted)
                 }
             }
             if (visible.isEmpty() && unlisted == 0) {
@@ -182,7 +186,7 @@ internal fun PackVoicesSheet(
                             if (voice.onlineStatus == 200) "本次运行已成功合成" else "尚待音色测试",
                             style = MaterialTheme.typography.labelSmall, color = Muted)
                         TextButton(onClick = { editingId = voice.systemName }, enabled = state.voiceOverridesError == null) {
-                            Text((if (voice.favorite) "已收藏 · " else "") + "配置别名、启停和默认倍率")
+                            Text((if (voice.favorite) "已收藏 · " else "") + "发音人设置")
                         }
                     }
                 }

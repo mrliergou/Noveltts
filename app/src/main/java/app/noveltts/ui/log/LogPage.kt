@@ -1,9 +1,5 @@
 package app.noveltts.ui.log
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
-import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -55,6 +51,7 @@ import app.noveltts.ui.common.AppIconGlyph
 import app.noveltts.ui.common.Badge
 import app.noveltts.ui.common.EmptyState
 import app.noveltts.ui.common.FilterChipRow
+import app.noveltts.ui.common.copyToClipboard
 import app.noveltts.ui.theme.Accent
 import app.noveltts.ui.theme.Ink
 import app.noveltts.ui.theme.Muted
@@ -77,7 +74,7 @@ internal fun Level.label(): String = when (this) {
 /** 日志类别的中文名，页面与事件条共用。 */
 internal fun Category.label(): String = when (this) {
     Category.ENGINE -> "引擎"
-    Category.PACK -> "音色包"
+    Category.PACK -> "语音包"
     Category.PIPELINE -> "流水线"
     Category.SPEECH -> "合成"
     Category.UI -> "界面"
@@ -113,7 +110,7 @@ private fun buildLogText(entries: List<LogEntry>, timeFormat: SimpleDateFormat):
     return buildString {
         appendLine("NovelTTS 诊断日志")
         appendLine("导出时间：$stamp")
-        appendLine("共 ${entries.size} 条 · 只含文本长度与前缀哈希，不含朗读原文与许可证")
+        appendLine("共 ${entries.size} 条 · 已脱敏，不含朗读正文、本地路径与密钥")
         appendLine()
         entries.forEach { entry ->
             append(timeFormat.format(Date(entry.timeMillis)))
@@ -188,17 +185,14 @@ fun LogPage(onBack: () -> Unit = {}) {
         }
     }
 
-    val copyToClipboard = {
-        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        if (clipboard == null) {
-            statusLine = "当前设备不支持剪贴板"
-        } else {
-            clipboard.setPrimaryClip(
-                ClipData.newPlainText("NovelTTS 诊断日志", buildLogText(filtered, timeFormat)),
-            )
-            Toast.makeText(context, "已复制 ${filtered.size} 条日志", Toast.LENGTH_SHORT).show()
-            statusLine = "已复制 ${filtered.size} 条日志到剪贴板"
-        }
+    val copyLogsToClipboard = {
+        val copied = copyToClipboard(
+            context = context,
+            label = "NovelTTS 诊断日志",
+            text = buildLogText(filtered, timeFormat),
+            toastMessage = "已复制 ${filtered.size} 条日志",
+        )
+        statusLine = if (copied) "已复制 ${filtered.size} 条日志到剪贴板" else "当前设备不支持剪贴板"
     }
 
     val exportToFile = {
@@ -303,7 +297,7 @@ fun LogPage(onBack: () -> Unit = {}) {
                     Text("清空")
                 }
                 OutlinedButton(
-                    onClick = copyToClipboard,
+                    onClick = copyLogsToClipboard,
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                 ) {
                     AppIconGlyph(
@@ -337,7 +331,7 @@ fun LogPage(onBack: () -> Unit = {}) {
                 )
             }
             Text(
-                text = "日志只记录文本长度与前缀哈希，不含朗读原文、音色包绝对路径或许可证。",
+                text = "日志已脱敏，不含朗读正文、本地路径与密钥。",
                 style = MaterialTheme.typography.labelSmall,
                 color = Muted,
             )

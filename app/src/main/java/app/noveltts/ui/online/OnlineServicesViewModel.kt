@@ -136,11 +136,8 @@ class OnlineServicesViewModel(application: Application) : AndroidViewModel(appli
     internal suspend fun savedKeyInfo(identity: SavedKeyIdentity): SavedKeyInfo =
         withContext(Dispatchers.IO) { accounts.savedKeyInfo(identity) }
 
-    internal suspend fun readSavedKey(identity: SavedKeyIdentity, stamp: String): SavedKeyResult {
-        if (!ownsSavedKey(identity)) return SavedKeyResult(SavedKeyStatus.STALE)
-        val result = withContext(Dispatchers.IO) { accounts.readSavedKey(identity, stamp) }
-        return if (ownsSavedKey(identity)) result else SavedKeyResult(SavedKeyStatus.STALE)
-    }
+    internal suspend fun readSavedKey(identity: SavedKeyIdentity, stamp: String): SavedKeyResult =
+        withContext(Dispatchers.IO) { accounts.readSavedKey(identity, stamp) }
 
     fun closeEditor() {
         if (state.value.saving) return

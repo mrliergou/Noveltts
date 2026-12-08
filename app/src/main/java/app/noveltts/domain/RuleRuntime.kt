@@ -10,9 +10,12 @@ internal data class RuleWork(
     val policy: UnattributedPolicy = UnattributedPolicy.DEFAULT,
     val validation: String? = null,
     val preferredRoleIds: List<String> = emptyList(),
+    val genderHints: GenderHintSet = GenderHintSet(),
+    val genderTargets: Map<String, List<String>> = emptyMap(),
 ) : Serializable
 internal data class RuleReply(val pipeline: TextPipelineResult? = null, val validation: String? = null,
-    val error: String? = null) : Serializable
+    val error: String? = null, val validations: List<String?> = emptyList(),
+    val genderMatches: Map<String, GenderHintMatch> = emptyMap()) : Serializable
 
 /** Android installs a remote executor at Application startup. JVM tests use the pure implementation. */
 object RuleRuntime {
@@ -31,6 +34,9 @@ object RuleRuntime {
     internal fun local(work: RuleWork): RuleReply = when (work.validation) {
         "role" -> RuleReply(validation = RuleValidation.localRoleError(work.roles.single()))
         "replacement" -> RuleReply(validation = RuleValidation.localReplacementError(work.replacements.single()))
+        "replacements" -> RuleReply(validations = work.replacements.map(RuleValidation::localReplacementError))
+        "genderRule" -> RuleReply(validation = RuleValidation.localGenderRuleError(work.genderHints.rules.single()))
+        "genderBatch" -> RuleReply(genderMatches = GenderHintMatcher.resolveBatchLocal(work.genderTargets, work.genderHints))
         else -> RuleReply(pipeline = TextPipeline.buildLocal(work.text, work.builtIn, work.roles, work.replacements,
             work.punctuation, work.roleGroups, work.replacementGroups, work.maxSegmentChars, work.policy, work.preferredRoleIds))
     }

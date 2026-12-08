@@ -26,7 +26,6 @@ internal class VoiceFilterState(initial: VoiceFilters = VoiceFilters(), val save
     var value by mutableStateOf(initial)
         private set
     var ready by mutableStateOf(save == null)
-    var notice by mutableStateOf("")
     fun update(next: VoiceFilters) { value = next; save?.invoke(next) }
 }
 
@@ -51,7 +50,7 @@ internal fun ProvideVoiceFilters(sourceKeys: Set<String>, catalogComplete: Boole
     LaunchedEffect(filters.ready, sourceKeys, catalogComplete) {
         if (filters.ready) {
             val next = filters.value.reconcile(sourceKeys, catalogComplete)
-            if (next != filters.value) { filters.update(next); filters.notice = "上次筛选的来源已移除，已恢复全部来源" }
+            if (next != filters.value) filters.update(next)
         }
     }
     CompositionLocalProvider(LocalSharedVoiceFilters provides filters, content = content)
@@ -164,7 +163,7 @@ internal fun VoiceFilterControls(voices: List<VoiceDescriptor>, filters: VoiceFi
                 },
             )
             if (hasAnyFilter) {
-                TextButton({ filters.update(VoiceFilters()); filters.notice = "" }, enabled = active) { Text("清空筛选") }
+                TextButton({ filters.update(VoiceFilters()) }, enabled = active) { Text("清空筛选") }
             }
         }
         if (!expanded && detailCount > 0) {
@@ -186,7 +185,7 @@ internal fun VoiceFilterControls(voices: List<VoiceDescriptor>, filters: VoiceFi
                         enabled = active, label = { Text("$label ×") })
                 }
                 if (value.gender != -2) {
-                    val label = when (value.gender) { 1 -> "男声"; 2 -> "女声"; else -> "未知性别" }
+                    val label = when (value.gender) { 1 -> "男声"; 2 -> "女声"; else -> "未标注" }
                     InputChip(selected = true, onClick = { filters.update(value.copy(gender = -2)) },
                         enabled = active, label = { Text("$label ×") })
                 }
@@ -201,11 +200,10 @@ internal fun VoiceFilterControls(voices: List<VoiceDescriptor>, filters: VoiceFi
                 { filters.update(value.copy(cost = it)) }, enabled = active)
             FilterChipRow(listOf("" to "全部语言") + voices.map { it.localeTag }.distinct().sorted().map { it.ifBlank { UNKNOWN_VOICE_LOCALE } to it.ifBlank { "未知" } },
                 value.locale, { filters.update(value.copy(locale = it)) }, enabled = active)
-            FilterChipRow(listOf(-2 to "全部性别", 1 to "男声", 2 to "女声", -1 to "未知"), value.gender,
+            FilterChipRow(listOf(-2 to "全部分类", 1 to "男声", 2 to "女声", -1 to "未标注"), value.gender,
                 { filters.update(value.copy(gender = it)) }, enabled = active)
         }
-        if (value.cost != VoiceCostFilter.ALL) Text("${value.cost.label} · 以音源说明中的日期、额度与许可条件为准", style = MaterialTheme.typography.labelSmall)
-        if (filters.notice.isNotEmpty()) Text(filters.notice, style = MaterialTheme.typography.bodySmall)
+        if (value.cost != VoiceCostFilter.ALL) Text("${value.cost.label} · 以提供方公布的价格与授权说明为准", style = MaterialTheme.typography.labelSmall)
     }
     if (showSources) {
         var query by rememberSaveable { mutableStateOf("") }

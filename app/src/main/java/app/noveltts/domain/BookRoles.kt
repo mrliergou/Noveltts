@@ -12,6 +12,7 @@ data class BookCharacter(
     val aliases: List<String> = emptyList(),
     val voiceId: String = "",
     val voiceMode: BookVoiceMode = BookVoiceMode.POOL,
+    val voicePreference: VoicePreference = VoicePreference.UNSPECIFIED,
 ) {
     val names: List<String> get() = (listOf(name) + aliases).distinct()
 }
@@ -40,18 +41,33 @@ data class BookRoleProfile(
             voiceIds = if (character.voiceMode == BookVoiceMode.DEFAULT) emptyList()
                 else listOf(character.voiceId).filter(String::isNotBlank),
             matchScope = RoleMatchScope.AUTO,
+            voicePreference = character.voicePreference,
         )
     }
 
     /** Bind only unassigned pool characters. Temporary availability never changes a saved binding. */
-    fun assignPending(usableIds: Set<String>): BookRoleProfile {
+    fun assignPending(
+        usableIds: Set<String>,
+        voiceGenders: Map<String, Int> = emptyMap(),
+        genderHints: GenderHintSet = GenderHintSet(),
+    ): BookRoleProfile {
         val available = voicePool.filter { it in usableIds }
         if (available.isEmpty()) return this
+        val pendingTargets = characters.filter {
+            it.voiceMode == BookVoiceMode.POOL && it.voiceId.isBlank() && it.voicePreference == VoicePreference.UNSPECIFIED
+        }.associate { it.id to it.names }
+        val hinted = if (pendingTargets.isEmpty()) emptyMap()
+        else GenderHintMatcher.resolveBatch(pendingTargets, genderHints)
         val counts = characters.filter { it.voiceMode != BookVoiceMode.DEFAULT && it.voiceId.isNotBlank() }
             .groupingBy { it.voiceId }.eachCount().toMutableMap()
         val assigned = characters.map { character ->
             if (character.voiceMode != BookVoiceMode.POOL || character.voiceId.isNotBlank()) character else {
-                val voice = available.minBy { counts[it] ?: 0 }
+                val effective = if (character.voicePreference != VoicePreference.UNSPECIFIED) character.voicePreference
+                else hinted[character.id]?.preference ?: VoicePreference.UNSPECIFIED
+                val preferred = effective.gender?.let { gender ->
+                    available.filter { voiceGenders[it] == gender }
+                }.orEmpty()
+                val voice = preferred.ifEmpty { available }.minBy { counts[it] ?: 0 }
                 counts[voice] = (counts[voice] ?: 0) + 1
                 character.copy(voiceId = voice)
             }
@@ -60,13 +76,17 @@ data class BookRoleProfile(
     }
 
     /** Explicitly re-bind all POOL characters using the current usable voice pool; keeps FIXED and DEFAULT untouched. */
-    fun reassignPoolCharacters(usableIds: Set<String>): BookRoleProfile {
+    fun reassignPoolCharacters(
+        usableIds: Set<String>,
+        voiceGenders: Map<String, Int> = emptyMap(),
+        genderHints: GenderHintSet = GenderHintSet(),
+    ): BookRoleProfile {
         val available = voicePool.filter { it in usableIds }
         if (available.isEmpty()) return this
         val cleared = characters.map { character ->
             if (character.voiceMode == BookVoiceMode.POOL) character.copy(voiceId = "") else character
         }
-        return copy(characters = cleared).assignPending(usableIds)
+        return copy(characters = cleared).assignPending(usableIds, voiceGenders, genderHints)
     }
 
     /** Compose a request snapshot; evidence precedence is passed separately by SynthesisPlanBuilder. */

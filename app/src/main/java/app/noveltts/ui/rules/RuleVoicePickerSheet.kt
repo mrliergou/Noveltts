@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -44,7 +45,9 @@ import app.noveltts.ui.common.VoiceCostSummary
 import app.noveltts.ui.common.AppIcon
 import app.noveltts.ui.common.AppIconGlyph
 import app.noveltts.ui.common.Badge
+import app.noveltts.ui.common.BatchVoiceSelectionRow
 import app.noveltts.ui.common.SearchField
+import app.noveltts.ui.common.SelectedVoiceReorderRow
 import app.noveltts.ui.theme.Accent
 import app.noveltts.ui.theme.Ink
 import app.noveltts.ui.theme.Muted
@@ -64,6 +67,7 @@ internal fun RuleVoicePickerSheet(
     onDismiss: () -> Unit,
     onPreview: ((VoiceDescriptor) -> Unit)? = null,
     onStopPreview: (() -> Unit)? = null,
+    preferredGender: Int? = null,
 ) {
     DisposableEffect(Unit) { onDispose { onStopPreview?.invoke() } }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -76,11 +80,12 @@ internal fun RuleVoicePickerSheet(
     val hideThenDismiss: () -> Unit = {
         scope.launch { sheetState.hide() }.invokeOnCompletion { onDismiss() }
     }
-    val ordered = remember(voices, draft) {
+    val ordered = remember(voices, draft, preferredGender) {
         val pickedIndex = draft.withIndex().associate { it.value to it.index }
         voices.sortedWith(
             compareBy<VoiceDescriptor> { pickedIndex[it.systemName] ?: Int.MAX_VALUE }
                 .thenByDescending { it.usable }
+                .thenByDescending { preferredGender != null && it.gender == preferredGender }
                 .thenBy { it.displayName },
         )
     }
@@ -116,18 +121,25 @@ internal fun RuleVoicePickerSheet(
                 ManageSoundsButton(filters.value.source) { onStopPreview?.invoke() }
             }
             item(key = "selection-actions") {
-                Row {
-                    TextButton({ savedDraft = addVisibleVoices(draft, visible).ids.joinToString("\n") }, enabled = visible.any { it.usable && it.systemName !in draft }) { Text("加入当前结果") }
-                    TextButton({ savedDraft = removeVisibleVoices(draft, visible).joinToString("\n") }, enabled = visible.any { it.systemName in draft }) { Text("移除当前结果") }
-                }
-                TextButton({ showSelected = !showSelected }) { Text(if (showSelected) "收起已选" else "查看全部已选（${draft.size}）") }
+                val addition = addVisibleVoices(draft, visible)
+                BatchVoiceSelectionRow(
+                    selectedIds = draft,
+                    addition = addition,
+                    canRemoveVisible = visible.any { it.systemName in draft },
+                    onAddVisible = { savedDraft = addition.ids.joinToString("\n") },
+                    onRemoveVisible = { savedDraft = removeVisibleVoices(draft, visible).joinToString("\n") },
+                    expanded = showSelected,
+                    onToggleExpanded = { showSelected = !showSelected },
+                )
             }
-            if (showSelected) items(draft, key = { "selected:$it" }) { id ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    val voice = voices.firstOrNull { it.systemName == id }
-                    Text("${draft.indexOf(id) + 1}. ${voice?.displayName ?: "原音色暂不可用"}", modifier = Modifier.weight(1f))
-                    TextButton({ savedDraft = (draft - id).joinToString("\n") }) { Text("移除") }
-                }
+            if (showSelected) itemsIndexed(draft, key = { _, id -> "selected:$id" }) { index, id ->
+                SelectedVoiceReorderRow(
+                    index = index,
+                    totalCount = draft.size,
+                    voice = voices.firstOrNull { it.systemName == id },
+                    ids = draft,
+                    onChange = { savedDraft = it.joinToString("\n") },
+                )
             }
             item(key = "count") {
                 Text(
@@ -181,7 +193,7 @@ internal fun RuleVoicePickerSheet(
                                 }
                             }
                             Text(
-                                text = voice.packName + " · " + if (voice.isOnline) "在线" else "离线",
+                                text = app.noveltts.ui.common.voiceSubtitle(voice),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = Muted,
                             )

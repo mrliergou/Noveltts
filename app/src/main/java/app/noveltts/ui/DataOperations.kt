@@ -3,12 +3,15 @@ package app.noveltts.ui
 import android.app.Application
 import android.net.Uri
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import app.noveltts.data.backup.BackupCredentials
 import app.noveltts.data.backup.BackupManager
 import app.noveltts.data.backup.BackupSettings
 import app.noveltts.data.backup.BackupRestorePreview
+import app.noveltts.data.backup.ConfigurationRecovery
 import app.noveltts.data.config.ReadingProfile
 import app.noveltts.data.config.BookRolesRepository
 import app.noveltts.domain.BookLibrary
@@ -18,19 +21,78 @@ import app.noveltts.data.config.RuleRecoveryCandidate
 import app.noveltts.data.config.RulesImport
 import app.noveltts.data.config.RuleImportStrategy
 import app.noveltts.data.config.RulesRepository
+import app.noveltts.data.online.OnlineServiceStore
 import app.noveltts.data.settings.SettingsStore
 import app.noveltts.ui.theme.ThemeMode
+import app.noveltts.data.voicepack.VoiceOverrides
 import app.noveltts.data.voicepack.VoicePackEvents
 import app.noveltts.domain.RuleGroup
+import java.io.File
+
+internal class ConfigurationFiles(private val application: Application) {
+    fun importFileName(uri: Uri): String = application.contentResolver.query(
+        uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null,
+    )?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+        ?.takeIf { it.isNotBlank() } ?: "导入规则"
+
+    fun readBackupText(uri: Uri): String {
+        val stream = application.contentResolver.openInputStream(uri) ?: throw IllegalStateException("无法读取所选文件")
+        return stream.use { BackupManager.readText(it) }
+    }
+
+    fun readImportText(uri: Uri): String {
+        val stream = application.contentResolver.openInputStream(uri) ?: throw IllegalStateException("无法读取所选文件")
+        return stream.use { RulesImport.readText(it) }
+    }
+
+    fun readReplacementImportText(uri: Uri): String {
+        val stream = application.contentResolver.openInputStream(uri) ?: throw IllegalStateException("无法读取所选文件")
+        return stream.use { RulesImport.readReplacementText(it) }
+    }
+
+    fun writeJsonTo(uri: Uri, json: String) {
+        val stream = application.contentResolver.openOutputStream(uri, "wt") ?: throw IllegalStateException("无法写入所选文件")
+        stream.use { it.write(json.toByteArray(Charsets.UTF_8)) }
+    }
+}
+
+internal class ConfigurationTransaction(
+    private val application: Application,
+    private val rulesRepository: RulesRepository,
+    private val bookRepository: BookRolesRepository,
+    private val voiceOverrides: VoiceOverrides,
+    private val settings: SettingsStore,
+) {
+    fun run(apply: () -> Unit) = rulesRepository.withConfigurationLock {
+        settings.flush()
+        val settingsBefore = settings.snapshot()
+        val credentialsBefore = settings.credentialSnapshot()
+        val shared = File(application.applicationInfo.dataDir, "shared_prefs")
+        ConfigurationRecovery.transaction(application).run(
+            rulesRepository.transactionFiles() + bookRepository.files() + voiceOverrides.files() +
+                OnlineServiceStore(application).files() + listOf(
+                    File(shared, "noveltts.xml"),
+                    File(shared, "noveltts.xml.bak"),
+                    File(shared, "noveltts.secrets.xml"),
+                    File(shared, "noveltts.secrets.xml.bak"),
+                ),
+            rollbackMemory = {
+                settings.commitValues(settingsBefore, replace = true)
+                settings.restoreCredentialSnapshot(credentialsBefore)
+            },
+            apply = apply,
+        )
+    }
+}
 
 internal class DataOperations(
     private val application: Application,
     private val scope: kotlinx.coroutines.CoroutineScope,
-    private val _uiState: UiStateAccess<DataUiState>,
+    private val _uiState: MutableStateFlow<MainUiState>,
     private val preferences: android.content.SharedPreferences,
     private val rulesRepository: RulesRepository,
     private val bookRepository: BookRolesRepository,
-    private val voiceOverrides: app.noveltts.data.voicepack.VoiceOverrides,
+    private val voiceOverrides: VoiceOverrides,
     private val settings: SettingsStore,
     private val refreshAll: () -> Unit,
     private val transaction: ConfigurationTransaction,
@@ -52,6 +114,7 @@ internal class DataOperations(
         profiles = ReadingProfiles.decode(preferences.getString(ReadingProfiles.KEY, null)),
         bookLibrary = bookRepository.load(),
         onlineServices = app.noveltts.data.online.OnlineServiceStore(application).load(),
+        genderHints = rulesRepository.loadGenderHints(),
         voiceHints = _uiState.value.voices.associate { it.systemName to it.displayName },
         credentials = if (includeSensitive) {
             BackupCredentials(settings.license(), settings.forwardToken)
@@ -151,7 +214,12 @@ internal class DataOperations(
                     "现有规则已变化，请重新导入备份并核对预览；未写入任何配置"
                 }
             }
-            rulesRepository.restoreAll(roles, replacements)
+            val mergedGenderHints = mapped.backup.genderHints?.let { incoming ->
+                val currentHints = if (repairCorrupt) runCatching { rulesRepository.loadGenderHints() }.getOrDefault(app.noveltts.domain.GenderHintSet())
+                else rulesRepository.loadGenderHints()
+                BackupManager.mergeGenderHints(currentHints, incoming, strategy)
+            }
+            rulesRepository.restoreAll(roles, replacements, mergedGenderHints)
             if (applySettings) {
                 mapped.backup.onlineServices?.let { incoming ->
                     app.noveltts.data.online.OnlineServiceStore(application).restore(

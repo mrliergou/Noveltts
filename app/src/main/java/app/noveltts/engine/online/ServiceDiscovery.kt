@@ -6,11 +6,11 @@ import app.noveltts.data.online.OnlineService
 import app.noveltts.data.online.ServiceVoice
 import app.noveltts.data.voicepack.PackInput
 import app.noveltts.data.voicepack.SpeakerCatalogSpec
+import app.noveltts.domain.sha256Hex
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.*
 import org.json.JSONObject
 import java.io.IOException
-import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -39,7 +39,7 @@ internal object ServiceDiscovery {
         return ServiceDiscoveryResult(voices.map { s ->
             val known = MimoDefaults.voices.firstOrNull { it.remoteId == s.id }
             known?.copy(name = s.name, locale = s.locale) ?: ServiceVoice(
-                "v-" + MessageDigest.getInstance("SHA-256").digest(s.id.toByteArray()).take(12).joinToString("") { "%02x".format(it) },
+                "v-" + s.id.sha256Hex(12),
                 s.id, s.name, s.locale)
         }, "连接成功；已从服务获取 ${voices.size} 个音色，已有预设和参数已保留。")
     }

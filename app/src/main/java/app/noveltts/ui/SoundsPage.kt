@@ -54,9 +54,9 @@ internal fun SoundsPage(state: MainUiState, viewModel: MainViewModel, section: A
         }
         HorizontalDivider()
         key(section) {
-            if (section == AppSection.ONLINE_SERVICES) OnlineServicesPage(state.toPacksUiState(), viewModel,
+            if (section == AppSection.ONLINE_SERVICES) OnlineServicesPage(state, viewModel,
                 initialServiceId = source.takeIf { it.startsWith("service:") }?.substringAfter(':'))
-            else PacksPage(state.toPacksUiState(), viewModel, onImport, initialPackId = source.takeIf { it.startsWith("pack:") }?.substringAfter(':'))
+            else PacksPage(state, viewModel, onImport, initialPackId = source.takeIf { it.startsWith("pack:") }?.substringAfter(':'))
         }
     }
 }

@@ -64,6 +64,7 @@ fun VoicePickerSheet(
     previewStatus: String = "",
     previewError: String? = null,
     sharedFilters: Boolean = true,
+    preferredGender: Int? = null,
 ) {
     DisposableEffect(Unit) { onDispose { onStopPreview?.invoke() } }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -72,13 +73,14 @@ fun VoicePickerSheet(
     val filters = rememberVoiceFilters(sharedFilters)
     val visible = remember(voices, query, filters.value) { voices.filter { filters.value.matches(it, query) } }
     // 按语音包分组：组顺序取音色原始出现顺序，组内「当前」置顶、可用优先、再按名称。
-    val groups: List<Pair<String, List<VoiceDescriptor>>> = remember(visible, selectedId) {
+    val groups: List<Pair<String, List<VoiceDescriptor>>> = remember(visible, selectedId, preferredGender) {
         visible.map { it.sourceKey }.distinct().map { pack ->
             pack to visible
                 .filter { it.sourceKey == pack }
                 .sortedWith(
                     compareByDescending<VoiceDescriptor> { it.systemName == selectedId }
                         .thenByDescending { it.usable }
+                        .thenByDescending { preferredGender != null && it.gender == preferredGender }
                         .thenByDescending { it.favorite }
                         .thenBy { it.displayName },
                 )
@@ -241,8 +243,4 @@ internal fun VoiceOptionCard(
             }
         }
     }
-}
-
-internal fun VoiceDescriptor.matchesQuery(query: String): Boolean {
-    return matchesVoiceQuery(query)
 }

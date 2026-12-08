@@ -1,5 +1,6 @@
 package app.noveltts.data.backup
 
+import app.noveltts.data.AtomicFiles
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.file.Files
@@ -68,7 +69,6 @@ class RestoreTransaction(private val dataRoot: File, private val journal: File) 
             restore(manifest)
             writeManifest(manifest.put("phase", "committed"))
         }
-        else require(manifest.getString("phase") == "committed") { "还原日志阶段无效" }
         clearJournal()
         true
     }
@@ -85,16 +85,13 @@ class RestoreTransaction(private val dataRoot: File, private val journal: File) 
         }
     }
     private fun restore(manifest: JSONObject) {
-        validateBackups(manifest)
         val entries = manifest.getJSONArray("entries")
         for (index in 0 until entries.length()) {
             val entry = entries.getJSONObject(index)
             val target = checked(entry.getString("path"))
             val backupName = entry.getString("backup")
-            require(backupName.matches(Regex("[0-9]+\\.bak"))) { "还原备份名称无效" }
             if (entry.getBoolean("existed")) {
                 val backup = File(journal, backupName)
-                check(backup.isFile) { "还原日志缺少备份" }
                 target.parentFile?.mkdirs()
                 Files.copy(backup.toPath(), target.toPath(), REPLACE_EXISTING)
                 FileOutputStream(target, true).use { it.fd.sync() }
@@ -102,17 +99,11 @@ class RestoreTransaction(private val dataRoot: File, private val journal: File) 
         }
     }
     private fun writeManifest(value: JSONObject) {
-        val pending = File(journal, "manifest.tmp")
-        FileOutputStream(pending).use { it.write(value.toString().toByteArray(Charsets.UTF_8)); it.fd.sync() }
-        try { Files.move(pending.toPath(), File(journal, "manifest.json").toPath(),
-            java.nio.file.StandardCopyOption.ATOMIC_MOVE, REPLACE_EXISTING) }
-        catch (_: java.nio.file.AtomicMoveNotSupportedException) {
-            Files.move(pending.toPath(), File(journal, "manifest.json").toPath(), REPLACE_EXISTING)
-        }
+        AtomicFiles.writeText(File(journal, "manifest.json"), value.toString())
     }
     private fun clearJournal() {
         journal.listFiles()?.filter { it.isFile && (it.name.matches(Regex("[0-9]+\\.bak")) ||
-            it.name in setOf("manifest.json", "manifest.tmp")) }?.forEach { check(it.delete()) { "无法清理还原日志" } }
+            it.name == "manifest.json" || it.name.startsWith("manifest.json.")) }?.forEach { check(it.delete()) { "无法清理还原日志" } }
         journal.delete()
     }
     companion object { private val LOCK = Any() }

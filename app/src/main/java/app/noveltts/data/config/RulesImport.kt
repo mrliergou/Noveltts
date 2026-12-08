@@ -1,16 +1,17 @@
 package app.noveltts.data.config
 
-import app.noveltts.data.stringOrDefault
-
-import app.noveltts.data.config.RuleJsonCodec.DecodePolicy
 import app.noveltts.data.JsonInput
+import app.noveltts.data.config.RuleJsonCodec.DecodePolicy
+import app.noveltts.data.stringOrDefault
+import app.noveltts.data.voicepack.PackInput
 import app.noveltts.domain.ReplacementRule
 import app.noveltts.domain.RoleRule
 import app.noveltts.domain.RuleGroup
 import app.noveltts.domain.RuleSet
+import app.noveltts.domain.RuleValidation
+import app.noveltts.domain.sha256Hex
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.time.Instant
 import java.time.LocalDate
@@ -26,6 +27,8 @@ enum class RuleImportConflict(val label: String) {
     NONE("新增"),
     SAME_ID("同 ID"),
     SAME_NAME("同名"),
+    SAME_CONTENT("内容重复"),
+    SAME_FIND("查找相同、结果不同"),
 }
 
 /** 冲突处理策略；[REPLACE_ALL] 会整体替换当前规则与分组。 */
@@ -41,6 +44,8 @@ data class RuleImportEntry<T>(
     val conflict: RuleImportConflict,
     /** 冲突时将被覆盖的现有规则名称。 */
     val existingName: String? = null,
+    val position: Int = 0,
+    val matches: List<ReplacementImportMatch> = emptyList(),
 )
 
 data class RulesImportPreview<T>(
@@ -53,13 +58,29 @@ data class RulesImportPreview<T>(
     val baseFingerprint: String = "",
     val sourceText: String? = null,
     val suggestedStrategy: RuleImportStrategy? = null,
+    val detectedCount: Int = entries.size,
+    val failures: List<RuleImportFailure> = emptyList(),
+    val sourceFormat: String = "NovelTTS JSON",
+    val compareReplacementContent: Boolean = false,
+    val keepBoth: Boolean = false,
 ) {
     val newCount: Int get() = entries.count { it.conflict == RuleImportConflict.NONE }
     val sameIdCount: Int get() = entries.count { it.conflict == RuleImportConflict.SAME_ID }
     val sameNameCount: Int get() = entries.count { it.conflict == RuleImportConflict.SAME_NAME }
-    val conflictCount: Int get() = sameIdCount + sameNameCount
-    val hasConflict: Boolean get() = conflictCount > 0
+    val conflictCount: Int get() = entries.count { it.conflict != RuleImportConflict.NONE }
 }
+
+data class RulesImportReport(
+    val detected: Int,
+    val imported: Int,
+    val overwritten: Int,
+    val skipped: List<RuleImportFailure>,
+    val failures: List<RuleImportFailure>,
+) {
+    val summary: String get() = "检测到 $detected 条 · 导入 $imported 条 · 失败 ${failures.size} 条 · 跳过 ${skipped.size} 条"
+}
+
+internal data class RulesImportMerge<T>(val configuration: RuleSet<T>, val report: RulesImportReport)
 
 /**
  * 规则导入导出的纯数据层：解析、校验、冲突预览与合并，不依赖 Android 与 Compose，可直接单测。
@@ -82,11 +103,8 @@ object RulesImport {
 
     fun rolesFingerprint(set: RuleSet<RoleRule>): String = fingerprint(exportRoles(set))
     fun replacementsFingerprint(set: RuleSet<ReplacementRule>): String = fingerprint(exportReplacements(set))
-    private fun fingerprint(json: String): String {
-        val stable = JSONObject(json).apply { remove("exportedAt") }.toString()
-        return java.security.MessageDigest.getInstance("SHA-256").digest(stable.toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it.toInt() and 255) }
-    }
+    private fun fingerprint(json: String): String =
+        JSONObject(json).apply { remove("exportedAt") }.toString().sha256Hex()
 
     // ---- 导出 ---------------------------------------------------------------
 
@@ -122,7 +140,7 @@ object RulesImport {
         externalImport = externalImport,
         currentGroups = currentGroups,
         existing = existing,
-        decode = { item, index, schema -> RuleJsonCodec.decodeRole(item, index, schema, DecodePolicy.IMPORT) },
+        decode = { item, index -> RuleJsonCodec.decodeRole(item, index, DecodePolicy.IMPORT) },
         idOf = RoleRule::id,
         nameOf = RoleRule::name,
         groupOf = RoleRule::groupId,
@@ -135,13 +153,14 @@ object RulesImport {
         currentGroups: List<RuleGroup>,
         existing: List<ReplacementRule>,
         externalImport: Boolean = true,
-    ): RulesImportPreview<ReplacementRule> = previewOf(
+        sourceName: String = "导入规则",
+    ): RulesImportPreview<ReplacementRule> = if (externalImport) previewReplacementDocument(text, currentGroups, existing, sourceName) else previewOf(
         kind = RulesKind.REPLACEMENT,
         text = text,
         externalImport = externalImport,
         currentGroups = currentGroups,
         existing = existing,
-        decode = { item, index, schema -> RuleJsonCodec.decodeReplacement(item, index, schema, DecodePolicy.IMPORT) },
+        decode = { item, index -> RuleJsonCodec.decodeReplacement(item, index, DecodePolicy.IMPORT) },
         idOf = ReplacementRule::id,
         nameOf = ReplacementRule::name,
         groupOf = ReplacementRule::groupId,
@@ -149,13 +168,71 @@ object RulesImport {
         withGroup = { rule, groupId -> rule.copy(groupId = groupId) },
     )
 
+    private fun previewReplacementDocument(
+        text: String, currentGroups: List<RuleGroup>, existing: List<ReplacementRule>, sourceName: String,
+    ): RulesImportPreview<ReplacementRule> {
+        val document = ReplacementImport.parse(text)
+        val sourceId = text.sha256Hex().take(16)
+        val failures = document.failures.toMutableList()
+        val errors = RuleValidation.replacementErrors(document.rules.map { it.rule })
+        val valid = document.rules.zip(errors).mapNotNull { (item, error) ->
+            if (error == null) item else {
+                failures += RuleImportFailure(item.position, item.rule.name, error)
+                null
+            }
+        }
+        val groups = normalizeRuleGroups(document.groups)
+        val groupIds = groups.mapTo(HashSet()) { it.id }
+        val seen = HashSet<String>()
+        val conflicts = ReplacementConflicts(existing)
+        val incomingConflicts = ReplacementConflicts(emptyList())
+        val entries = valid.map { item ->
+            val rule = item.rule.copy(
+                id = claimUniqueRuleId(seen, item.rule.id, "imported"),
+                groupId = item.rule.groupId.takeIf { it in groupIds } ?: RuleGroup.DEFAULT_ID,
+                importSourceId = item.rule.importSourceId.ifBlank { sourceId },
+                importSourceName = item.rule.importSourceName.ifBlank { sourceName },
+            )
+            val previous = incomingConflicts.entry(rule, groups, item.position)
+            conflicts.entry(rule, groups, item.position).let { stored ->
+                val matches = stored.matches + previous.matches
+                stored.copy(matches = matches, conflict = ReplacementConflicts.conflict(matches))
+            }.also { incomingConflicts.add(rule, inFile = true) }
+        }
+        val newGroups = groups.filter { group -> currentGroups.none { it.id == group.id } }
+        return RulesImportPreview(
+            kind = RulesKind.REPLACEMENT, entries = entries, groups = groups, newGroups = newGroups,
+            existingGroups = groups.filterNot { it in newGroups }, warnings = document.warnings,
+            baseFingerprint = replacementsFingerprint(RuleSet(currentGroups, existing)), sourceText = text,
+            detectedCount = document.detectedCount, failures = failures.sortedBy { it.position }, sourceFormat = document.format,
+            compareReplacementContent = true,
+        )
+    }
+
+    /** Refresh conflicts without re-reading the file or re-running validated expressions while holding the storage lock. */
+    internal fun refreshReplacements(
+        preview: RulesImportPreview<ReplacementRule>, current: RuleSet<ReplacementRule>,
+    ): RulesImportPreview<ReplacementRule> {
+        val index = ReplacementConflicts(current.items)
+        val incoming = ReplacementConflicts(emptyList())
+        val entries = preview.entries.map { entry ->
+            index.entry(entry.rule, preview.groups, entry.position).let { stored ->
+                val matches = stored.matches + incoming.entry(entry.rule, preview.groups, entry.position).matches
+                stored.copy(matches = matches, conflict = ReplacementConflicts.conflict(matches))
+            }.also { incoming.add(entry.rule, inFile = true) }
+        }
+        val newGroups = preview.groups.filter { group -> current.groups.none { it.id == group.id } }
+        return preview.copy(entries = entries, baseFingerprint = replacementsFingerprint(current),
+            newGroups = newGroups, existingGroups = preview.groups.filterNot { it in newGroups })
+    }
+
     private fun <T> previewOf(
         kind: RulesKind,
         text: String,
         externalImport: Boolean,
         currentGroups: List<RuleGroup>,
         existing: List<T>,
-        decode: (JSONObject, Int, Int) -> T?,
+        decode: (JSONObject, Int) -> T?,
         idOf: (T) -> String,
         nameOf: (T) -> String,
         groupOf: (T) -> String,
@@ -163,7 +240,7 @@ object RulesImport {
         withGroup: (T, String) -> T,
     ): RulesImportPreview<T> {
         val root = parseRoot(text, kind, externalImport)
-        val schema = schemaOf(root)
+        checkSchema(root)
         val rawItems = items(root)
         if (externalImport && rawItems.size > MAX_ITEMS) {
             throw IllegalArgumentException("文件包含 ${rawItems.size} 条规则，超过 ${MAX_ITEMS} 条上限，请拆分后再导入")
@@ -173,7 +250,7 @@ object RulesImport {
         val seenIds = HashSet<String>()
         var dropped = 0
         val normalized = rawItems.mapIndexedNotNull { index, item ->
-            val rule = decode(item, index, schema)
+            val rule = decode(item, index)
             if (rule == null) {
                 dropped++
                 null
@@ -181,7 +258,7 @@ object RulesImport {
                 rule
             }
         }.map { rule ->
-            val unique = withId(rule, claimId(seenIds, idOf(rule)))
+            val unique = withId(rule, claimUniqueRuleId(seenIds, idOf(rule), "imported"))
             if (groupOf(unique) in knownGroups) unique else withGroup(unique, RuleGroup.DEFAULT_ID)
         }
         val entries = normalized.map { rule -> buildEntry(rule, importedGroups, existing, idOf, nameOf, groupOf) }
@@ -244,7 +321,11 @@ object RulesImport {
         preview: RulesImportPreview<RoleRule>,
         current: RuleSet<RoleRule>,
         strategy: RuleImportStrategy,
-    ): RuleSet<RoleRule> = merge(
+    ): RuleSet<RoleRule> = mergeRolesResult(preview, current, strategy).configuration
+
+    internal fun mergeRolesResult(
+        preview: RulesImportPreview<RoleRule>, current: RuleSet<RoleRule>, strategy: RuleImportStrategy,
+    ): RulesImportMerge<RoleRule> = merge(
         preview = preview,
         current = current,
         strategy = strategy,
@@ -261,7 +342,11 @@ object RulesImport {
         preview: RulesImportPreview<ReplacementRule>,
         current: RuleSet<ReplacementRule>,
         strategy: RuleImportStrategy,
-    ): RuleSet<ReplacementRule> = merge(
+    ): RuleSet<ReplacementRule> = mergeReplacementsResult(preview, current, strategy).configuration
+
+    internal fun mergeReplacementsResult(
+        preview: RulesImportPreview<ReplacementRule>, current: RuleSet<ReplacementRule>, strategy: RuleImportStrategy,
+    ): RulesImportMerge<ReplacementRule> = if (preview.compareReplacementContent) ReplacementConflicts.merge(preview, current, strategy) else merge(
         preview = preview,
         current = current,
         strategy = strategy,
@@ -285,14 +370,21 @@ object RulesImport {
         withGroup: (T, String) -> T,
         withSort: (T, Int) -> T,
         sortIndexOf: (T) -> Int,
-    ): RuleSet<T> {
+    ): RulesImportMerge<T> {
         val currentGroups = normalizeRuleGroups(current.groups)
+        var imported = 0
+        var overwritten = 0
+        val skipped = mutableListOf<RuleImportFailure>()
+        fun result(set: RuleSet<T>) = RulesImportMerge(set, RulesImportReport(
+            preview.detectedCount, imported, overwritten, skipped, preview.failures,
+        ))
         if (strategy == RuleImportStrategy.REPLACE_ALL) {
             val groups = normalizeRuleGroups(if (preview.groups.isEmpty()) currentGroups else preview.groups)
-            return RuleSet(
+            imported = preview.entries.size
+            return result(RuleSet(
                 groups = groups,
                 items = reindex(preview.entries.map { it.rule }, groups, groupOf, withGroup, withSort, sortIndexOf),
-            )
+            ))
         }
 
         val groups = currentGroups.toMutableList()
@@ -311,27 +403,37 @@ object RulesImport {
         }
 
         val items = current.items.toMutableList()
-        preview.entries.forEach { entry ->
+        preview.entries.forEachIndexed { sourceIndex, entry ->
             val targetGroup = groupRemap[groupOf(entry.rule)] ?: RuleGroup.DEFAULT_ID
             val rule = withGroup(entry.rule, targetGroup)
-            when (buildEntry(rule, preview.groups, items, idOf, nameOf, groupOf).conflict) {
-                RuleImportConflict.NONE -> items += rule
+            val conflict = buildEntry(rule, preview.groups, items, idOf, nameOf, groupOf).conflict
+            when (conflict) {
+                RuleImportConflict.NONE -> {
+                    items += rule
+                    imported++
+                }
                 RuleImportConflict.SAME_ID -> if (strategy == RuleImportStrategy.OVERWRITE) {
                     val index = items.indexOfFirst { idOf(it) == idOf(rule) }
                     if (index >= 0) items[index] = withId(rule, idOf(items[index]))
+                    imported++; overwritten++
                 }
 
                 RuleImportConflict.SAME_NAME -> if (strategy == RuleImportStrategy.OVERWRITE) {
                     val index = items.indexOfFirst { nameOf(it).trim() == nameOf(rule).trim() }
                     if (index >= 0) items[index] = withId(rule, idOf(items[index]))
+                    imported++; overwritten++
                 }
+                else -> error("未知规则冲突")
+            }
+            if (conflict != RuleImportConflict.NONE && strategy == RuleImportStrategy.SKIP) {
+                skipped += RuleImportFailure(entry.position.takeIf { it > 0 } ?: sourceIndex + 1, nameOf(rule), "${conflict.label}规则已存在，按选择跳过")
             }
         }
         val mergedGroups = normalizeRuleGroups(groups)
-        return RuleSet(
+        return result(RuleSet(
             groups = mergedGroups,
             items = reindex(items, mergedGroups, groupOf, withGroup, withSort, sortIndexOf),
-        )
+        ))
     }
 
     /** 按分组 order + 名称排好分组，再按组内 sortIndex 重排；未知分组回落到默认分组。 */
@@ -355,7 +457,7 @@ object RulesImport {
 
     // ---- 校验与解码 ---------------------------------------------------------
 
-    private fun parseRoot(text: String, kind: RulesKind, externalImport: Boolean): JSONObject {
+    internal fun parseRoot(text: String, kind: RulesKind, externalImport: Boolean): JSONObject {
         if (text.isBlank()) throw IllegalArgumentException("文件是空的")
         if (text.toByteArray(Charsets.UTF_8).size > if (externalImport) MAX_FILE_BYTES else 32 * 1024 * 1024) throw IllegalArgumentException("导入文件超过 1 MB 上限，请拆分后再导入")
         JsonInput.checkDepth(text, MAX_DEPTH)
@@ -373,68 +475,31 @@ object RulesImport {
         return root
     }
 
-    private fun schemaOf(root: JSONObject): Int {
-        if (!root.has("schema")) return 1
+    internal fun checkSchema(root: JSONObject) {
         val schema = root.optInt("schema", -1)
-        if (schema < 1) throw IllegalArgumentException("文件的 schema 无效")
-        if (schema > SCHEMA) throw IllegalArgumentException("文件来自更新版本（schema $schema），当前仅支持 $SCHEMA")
-        return schema
+        if (schema != SCHEMA) {
+            throw IllegalArgumentException("文件的 schema 不兼容（读取到 $schema，当前仅支持 $SCHEMA）")
+        }
     }
 
     private fun items(root: JSONObject): List<JSONObject> {
         val array = root.getJSONArray("items")
-        return (0 until array.length()).mapNotNull { index ->
-            val item = array.optJSONObject(index) ?: throw IllegalArgumentException("items[$index] 不是对象，文件结构不合法")
-            item
+        return (0 until array.length()).map { index ->
+            array.optJSONObject(index) ?: throw IllegalArgumentException("items[$index] 不是对象，文件结构不合法")
         }
     }
 
     internal fun decodeRoleDraft(item: JSONObject): RoleRule =
-        requireNotNull(RuleJsonCodec.decodeRole(item, 0, SCHEMA, DecodePolicy.DRAFT))
+        requireNotNull(RuleJsonCodec.decodeRole(item, 0, DecodePolicy.DRAFT))
 
     internal fun decodeReplacementDraft(item: JSONObject): ReplacementRule =
-        requireNotNull(RuleJsonCodec.decodeReplacement(item, 0, SCHEMA, DecodePolicy.DRAFT))
+        requireNotNull(RuleJsonCodec.decodeReplacement(item, 0, DecodePolicy.DRAFT))
 
     // ---- 通用工具 -----------------------------------------------------------
 
     /** 以流的方式读取导入文件，超过 [MAX_FILE_BYTES] 立即失败，避免把整块大文件读进内存。 */
-    fun readText(input: InputStream, maximumBytes: Int = MAX_FILE_BYTES): String {
-        val buffer = ByteArray(16 * 1024)
-        val output = ByteArrayOutputStream()
-        var total = 0
-        while (true) {
-            val read = input.read(buffer)
-            if (read < 0) break
-            total += read
-            if (total > maximumBytes) throw IllegalArgumentException("导入文件超过 1 MB 上限，请拆分后再导入")
-            output.write(buffer, 0, read)
-        }
-        return String(output.toByteArray(), Charsets.UTF_8)
-    }
+    fun readText(input: InputStream, maximumBytes: Int = MAX_FILE_BYTES): String =
+        PackInput.readUtf8(input, maximumBytes, "导入文件超过 1 MB 上限，请拆分后再导入")
 
-    private fun claimId(seen: MutableSet<String>, id: String): String {
-        val base = id.ifBlank { "imported" }
-        if (seen.add(base)) return base
-        var suffix = 2
-        while (!seen.add("$base#$suffix")) suffix++
-        return "$base#$suffix"
-    }
+    fun readReplacementText(input: InputStream): String = ReplacementImport.readText(input)
 }
-
-/** 保证默认分组存在、分组 id 唯一、分组名非空；不排序，调用方决定展示顺序。 */
-internal fun normalizeRuleGroups(groups: List<RuleGroup>): List<RuleGroup> {
-    val distinct = groups.filter { it.id.isNotBlank() }
-        .distinctBy { it.id }
-        .map { group ->
-            group.copy(
-                name = group.name.ifBlank {
-                    if (group.id == RuleGroup.DEFAULT_ID) RuleGroup.DEFAULT.name else group.id
-                },
-            )
-        }
-    return if (distinct.any { it.id == RuleGroup.DEFAULT_ID }) distinct else listOf(RuleGroup.DEFAULT) + distinct
-}
-
-/** 新分组排在现有分组之后。 */
-internal fun nextRuleGroupOrder(groups: List<RuleGroup>): Int =
-    (groups.maxOfOrNull { it.order } ?: RuleGroup.DEFAULT.order) + 100

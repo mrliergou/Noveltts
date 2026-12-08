@@ -1,13 +1,13 @@
 package app.noveltts.engine.online
 
 import app.noveltts.data.voicepack.OnlineConnection
+import app.noveltts.engine.api.Ssml
 import app.noveltts.engine.api.SynthesisRequest
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
-import kotlin.math.roundToInt
 
 internal object OnlineRequests {
     fun authorized(url: String, connection: OnlineConnection, secret: String?): Request.Builder {
@@ -33,14 +33,10 @@ internal object OnlineRequests {
             MimoSpeech.requestBody(requireNotNull(connection.model), voice, req.text, instruction, MimoSpeech.supportsStreaming(connection))
                 .toRequestBody("application/json".toMediaType())).build()
         if (connection.auth == "azure-key") {
-            fun percent(value: Float): String {
-                val amount = ((value - 1f) * 100).roundToInt()
-                return (if (amount >= 0) "+" else "") + amount + "%"
-            }
-            val prosody = "<prosody rate='${percent(req.rate)}' pitch='${percent(req.pitch)}'>${xml(req.text)}</prosody>"
-            val speech = if (style == null) prosody else "<mstts:express-as style='${xml(style)}'>$prosody</mstts:express-as>"
+            val prosody = "<prosody rate='${Ssml.ratePercent(req.rate)}' pitch='${Ssml.pitchPercent(req.pitch)}'>${Ssml.escapeXml(req.text)}</prosody>"
+            val speech = if (style == null) prosody else "<mstts:express-as style='${Ssml.escapeXml(style)}'>$prosody</mstts:express-as>"
             val ssml = "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' " +
-                "xmlns:mstts='https://www.w3.org/2001/mstts' xml:lang='${xml(locale)}'><voice name='${xml(voice)}'>$speech</voice></speak>"
+                "xmlns:mstts='https://www.w3.org/2001/mstts' xml:lang='${Ssml.escapeXml(locale)}'><voice name='${Ssml.escapeXml(voice)}'>$speech</voice></speak>"
             return builder.header("X-Microsoft-OutputFormat", "riff-24khz-16bit-mono-pcm")
                 .header("User-Agent", "NovelTTS").post(ssml.toRequestBody("application/ssml+xml".toMediaType())).build()
         }
@@ -61,7 +57,4 @@ internal object OnlineRequests {
         }
         return builder.post(JSONObject(rendered).toString().toRequestBody("application/json".toMediaType())).build()
     }
-
-    private fun xml(value: String): String = value.replace("&", "&amp;").replace("<", "&lt;")
-        .replace(">", "&gt;").replace("'", "&apos;").replace("\"", "&quot;")
 }

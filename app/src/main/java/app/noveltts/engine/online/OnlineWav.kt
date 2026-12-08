@@ -1,9 +1,8 @@
 package app.noveltts.engine.online
 
-import app.noveltts.engine.api.AudioBudget
+import app.noveltts.engine.api.PcmAudio
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import kotlin.math.roundToInt
 
 /** RIFF little-endian integer PCM16. Check chunk sizes before reading or allocating. */
 internal object OnlineWav {
@@ -43,20 +42,10 @@ internal object OnlineWav {
         }
         require(channels > 0 && start >= 0 && size > 0 && size % (channels * 2) == 0) { "缺少完整 PCM 帧" }
         val frames = size / (channels * 2)
-        val out = ByteBuffer.allocate(AudioBudget.normalizedBytes(frames.toLong(), rate)).order(ByteOrder.LITTLE_ENDIAN)
-        fun mono(frame: Int): Int {
+        return PcmAudio.resampleTo24kPcm16(frames, rate, volume, checkActive) { frame ->
             val i = start + frame * channels * 2
             val left = data.getShort(i).toInt()
-            return if (channels == 1) left else (left + data.getShort(i + 2)) / 2
+            if (channels == 1) left.toFloat() else (left + data.getShort(i + 2)) * 0.5f
         }
-        repeat(out.capacity() / 2) { i ->
-            if (i % 4096 == 0) checkActive()
-            val position = i.toLong() * rate
-            val a = (position / 24000).toInt()
-            val weight = (position % 24000) / 24000f
-            val value = mono(a) * (1 - weight) + mono(minOf(a + 1, frames - 1)) * weight
-            out.putShort((value * volume).roundToInt().coerceIn(-32768, 32767).toShort())
-        }
-        return out.array()
     }
 }

@@ -3,6 +3,7 @@ package app.noveltts.data.voicepack
 import android.content.Context
 import android.util.Log
 import app.noveltts.data.stringOrDefault
+import app.noveltts.domain.sha256Hex
 import app.noveltts.engine.Category
 import app.noveltts.engine.DiagnosticsLog
 import org.json.JSONObject
@@ -10,28 +11,15 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
-import java.security.MessageDigest
 import java.util.UUID
 import java.util.zip.ZipInputStream
 
 internal class PackUpdateCancelled : IOException("已取消更新，旧语音包保持不变")
 
-/** 计算文件 SHA-256（小写十六进制）。 */
-internal fun File.sha256(): String = inputStream().use { stream ->
-    val digest = MessageDigest.getInstance("SHA-256")
-    val buffer = ByteArray(64 * 1024)
-    while (true) {
-        val read = stream.read(buffer)
-        if (read <= 0) break
-        digest.update(buffer, 0, read)
-    }
-    digest.digest().joinToString("") { "%02x".format(it) }
-}
-
 /**
  * 语音包的本地仓库。
  *
- * 同时支持原版 zip（config.yaml + engines.yaml）和旧版 pack.json。安装采用
+ * 支持原版 zip（config.yaml + engines.yaml）和在线清单（online.yaml）。安装采用
  * 临时目录 + 解析校验 + 旧目录备份替换，任何一步失败都保留已安装版本。
  */
 class VoicePackStore(context: Context) {
@@ -61,8 +49,6 @@ class VoicePackStore(context: Context) {
             runCatching { readPack(directory) }.exceptionOrNull()?.let { "${directory.name}：${it.message ?: "清单损坏"}；请重新导入同 ID 语音包恢复" }
         } + root.listFiles { file -> file.isDirectory && file.name.startsWith(".backup-") }.orEmpty()
             .map { "${it.name}：保留了安装恢复副本，请导出诊断并检查原语音包" } }
-
-    fun find(id: String): VoicePack? = installed().firstOrNull { it.id == id }
 
     internal fun matchesRevision(id: String, expected: String): Boolean {
         if (!VoicePack.isValidId(id)) return false
@@ -104,7 +90,7 @@ class VoicePackStore(context: Context) {
             if (root.usableSpace in 1 until zipFile.length() * 3) {
                 throw IOException("可用存储空间不足")
             }
-            val actual = zipFile.sha256()
+            val actual = zipFile.sha256Hex()
             if (expectedSha256 != null) {
                 if (!actual.equals(expectedSha256.trim(), ignoreCase = true)) {
                     throw IOException("语音包校验失败：期望 $expectedSha256，实际 $actual")
@@ -156,14 +142,14 @@ class VoicePackStore(context: Context) {
                 if (backup.exists() && !backup.deleteRecursively())
                     DiagnosticsLog.warn(Category.PACK, "旧语音包备份清理未完成，将在下次启动重试")
                 VoicePackEvents.invalidate()
-                DiagnosticsLog.info(Category.PACK, "音色包导入成功：${pack.name}", "包 ${pack.id} · 格式 ${pack.format} · ${pack.voices.size} 个音色")
+                DiagnosticsLog.info(Category.PACK, "语音包导入成功：${pack.name}", "包 ${pack.id} · 格式 ${pack.format} · ${pack.voices.size} 个音色")
                 Log.i(TAG, "installed ${pack.format} pack ${pack.id} (${pack.voices.size} voices)")
                 return pack
             }
         } catch (cancelled: PackUpdateCancelled) {
             throw cancelled
         } catch (error: Exception) {
-            DiagnosticsLog.error(Category.PACK, "音色包导入失败", error.message?.take(200))
+            DiagnosticsLog.error(Category.PACK, "语音包导入失败", error.message?.take(200))
             throw error
         } finally {
             work.deleteRecursively()
@@ -172,15 +158,13 @@ class VoicePackStore(context: Context) {
 
     private fun detect(payload: File, sourceUrl: String?): VoicePack = when {
         File(payload, OnlinePack.FILE).isFile -> {
-            require(!File(payload, LEGACY_MANIFEST).exists() && !File(payload, OriginalPackParser.CONFIG_NAME).exists() &&
+            require(!File(payload, OriginalPackParser.CONFIG_NAME).exists() &&
                 !File(payload, OriginalPackParser.ENGINES_NAME).exists()) { "online.yaml 必须是唯一包清单" }
             OnlinePack.parse(PackInput.readFile(File(payload, OnlinePack.FILE)).toString(Charsets.UTF_8))
         }
         OriginalPackParser.isOriginalPack(payload) ->
             OriginalPackParser.parse(payload, sourceUrl)
-        File(payload, LEGACY_MANIFEST).isFile ->
-            VoicePack.fromJson(PackInput.readJson(File(payload, LEGACY_MANIFEST))).copy(format = VoicePackFormat.LEGACY_JSON)
-        else -> throw IOException("缺少 online.yaml、原版双清单或 pack.json")
+        else -> throw IOException("缺少 online.yaml 或原版双清单（config.yaml / engines.yaml）")
     }
 
     private fun readPack(dir: File): VoicePack {
@@ -194,8 +178,6 @@ class VoicePackStore(context: Context) {
                 sourceUrl = metadata?.stringOrDefault("sourceUrl")?.takeIf { it.isNotBlank() },
                 installedAt = metadata?.optLong("installedAt", dir.lastModified()) ?: dir.lastModified(),
             )
-            File(dir, LEGACY_MANIFEST).isFile ->
-                VoicePack.fromJson(PackInput.readJson(File(dir, LEGACY_MANIFEST))).copy(format = VoicePackFormat.LEGACY_JSON)
             else -> throw IOException("缺少可识别的语音包清单")
         }
         return pack.copy(
@@ -265,7 +247,6 @@ class VoicePackStore(context: Context) {
         private val preparedRoots = HashSet<String>()
         const val TAG = "VoicePackStore"
         const val DIR = "voicepacks"
-        const val LEGACY_MANIFEST = "pack.json"
         const val METADATA = "installed.json"
         const val METADATA_SCHEMA = 1
         const val TEMP_PREFIX = ".tmp-"

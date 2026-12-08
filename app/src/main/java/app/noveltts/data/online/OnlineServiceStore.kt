@@ -1,15 +1,13 @@
 package app.noveltts.data.online
 
 import android.content.Context
+import app.noveltts.data.AtomicFiles
 import app.noveltts.data.config.CONFIGURATION_LOCK
 import app.noveltts.data.config.RuleImportStrategy
 import app.noveltts.data.voicepack.PackInput
+import app.noveltts.domain.sha256Hex
 import java.io.File
-import java.io.FileOutputStream
-import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
-import java.nio.file.StandardCopyOption.ATOMIC_MOVE
-import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.util.UUID
 
 class OnlineServiceStore(private val directory: File) {
@@ -19,14 +17,7 @@ class OnlineServiceStore(private val directory: File) {
 
     fun fingerprint(): String = synchronized(CONFIGURATION_LOCK) {
         files().joinToString(":") { target ->
-            if (!target.exists()) "missing" else {
-                val digest = java.security.MessageDigest.getInstance("SHA-256")
-                target.inputStream().use { input ->
-                    val buffer = ByteArray(8192)
-                    while (true) { val n = input.read(buffer); if (n < 0) break; digest.update(buffer, 0, n) }
-                }
-                digest.digest().joinToString("") { "%02x".format(it) }
-            }
+            if (!target.exists()) "missing" else target.sha256Hex()
         }
     }
 
@@ -69,29 +60,25 @@ class OnlineServiceStore(private val directory: File) {
 
     private fun write(services: List<OnlineService>, transaction: ((() -> Unit) -> Unit) = { it() }, backupCurrent: Boolean = true) {
         val text = OnlineServiceJson.encode(services)
-        check(directory.isDirectory || directory.mkdirs()) { "无法创建配置目录" }
-        val pending = File.createTempFile("online-services-", ".tmp", directory)
-        try {
-            FileOutputStream(pending).use { it.write(text.toByteArray(Charsets.UTF_8)); it.fd.sync() }
-            check(OnlineServiceJson.decode(pending.readText()) == services)
-            transaction {
-                if (backupCurrent && file.exists()) Files.copy(file.toPath(), File(directory, "$FILE.bak").toPath(), REPLACE_EXISTING)
-                try { Files.move(pending.toPath(), file.toPath(), ATOMIC_MOVE, REPLACE_EXISTING) }
-                catch (_: AtomicMoveNotSupportedException) { Files.move(pending.toPath(), file.toPath(), REPLACE_EXISTING) }
-            }
-        } finally { pending.delete() }
+        AtomicFiles.writeText(
+            target = file,
+            text = text,
+            backupFile = if (backupCurrent) File(directory, "$FILE.bak") else null,
+            transaction = transaction,
+        )
     }
 
     companion object {
         const val FILE = "online-services.json"
         fun merge(current: List<OnlineService>, incoming: List<OnlineService>, strategy: RuleImportStrategy): List<OnlineService> {
-            OnlineServiceJson.encode(incoming)
             val restored = incoming.map { it.validate().copy(revision = UUID.randomUUID().toString()) }
-            return when (strategy) {
+            val merged = when (strategy) {
                 RuleImportStrategy.REPLACE_ALL -> restored
                 RuleImportStrategy.SKIP -> current + restored.filter { candidate -> current.none { it.id == candidate.id } }
                 RuleImportStrategy.OVERWRITE -> current.filter { old -> restored.none { it.id == old.id } } + restored
-            }.also { OnlineServiceJson.encode(it) }
+            }
+            require(merged.size <= 32 && merged.map { it.id }.distinct().size == merged.size) { "在线服务数量超限或 ID 重复" }
+            return merged
         }
     }
 }

@@ -37,7 +37,7 @@ import app.noveltts.data.config.RuleImportStrategy
 import app.noveltts.data.config.RulesImportPreview
 import app.noveltts.domain.ReplacementRule
 import app.noveltts.domain.RoleRule
-import app.noveltts.ui.SettingsUiState
+import app.noveltts.ui.MainUiState
 import app.noveltts.ui.MainViewModel
 import app.noveltts.ui.common.AppIcon
 import app.noveltts.ui.common.AppIconGlyph
@@ -57,7 +57,7 @@ import app.noveltts.data.config.RuleRecoveryCandidate
 
 /** 数据管理：备份导出 / 还原导入 / 缓存统计与清理。 */
 @Composable
-internal fun DataManagementSettings(state: SettingsUiState, viewModel: MainViewModel) {
+internal fun DataManagementSettings(state: MainUiState, viewModel: MainViewModel) {
     var includeSensitive by rememberSaveable { mutableStateOf(false) }
     var confirmSensitive by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
@@ -103,7 +103,7 @@ internal fun DataManagementSettings(state: SettingsUiState, viewModel: MainViewM
     SectionTitle("备份导出")
     SectionCard {
         Text(
-            text = "导出书籍、人物绑定、声音池、全局角色、替换规则、在线服务预设与设置。语音包、在线服务 API Key 与最近文本不在备份范围内。",
+            text = "导出书籍人物、全局角色、替换规则、阅读方案、在线服务配置与常规设置（不含语音包文件、在线服务 API Key 与最近文本）。",
             style = MaterialTheme.typography.labelSmall,
             color = Muted,
         )
@@ -149,7 +149,7 @@ internal fun DataManagementSettings(state: SettingsUiState, viewModel: MainViewM
     SectionTitle("还原导入")
     SectionCard {
         Text(
-            text = "先预览冲突再决定如何合并；写入前自动生成 .bak，失败会回滚原有规则。",
+            text = "选择备份文件后可先预览差异并选择合并方式；还原失败会自动恢复原配置。",
             style = MaterialTheme.typography.labelSmall,
             color = Muted,
         )
@@ -165,11 +165,6 @@ internal fun DataManagementSettings(state: SettingsUiState, viewModel: MainViewM
             )
             Text("选择备份文件…")
         }
-        Text(
-            text = "支持当前版本的备份文件；导入后先查看内容与冲突，再确认还原。",
-            style = MaterialTheme.typography.labelSmall,
-            color = Muted,
-        )
     }
 
     SectionTitle("本机恢复来源")
@@ -277,7 +272,7 @@ internal fun DataManagementSettings(state: SettingsUiState, viewModel: MainViewM
 @Composable
 private fun BackupRestoreSheet(
     preview: BackupRestorePreview,
-    state: SettingsUiState,
+    state: MainUiState,
     viewModel: MainViewModel,
     onApply: suspend (RuleImportStrategy, Boolean, Boolean, Map<String, String>, Boolean, Boolean) -> Result<String>,
     onDismiss: () -> Unit,
@@ -330,12 +325,12 @@ private fun BackupRestoreSheet(
             RulePreviewBlock("替换规则", preview.replacements, ReplacementRule::name)
             preview.backup.bookLibrary?.let { library ->
                 val conflicts = library.books.count { incoming -> state.bookLibrary.books.any { it.id == incoming.id } }
-                Text("书籍 ${library.books.size} 本 · 人物 ${library.books.sumOf { it.characters.size }} 个 · 同 ID 书籍 $conflicts 本")
-                Text("书籍按 ID 整本合并；同名不同 ID 会保留为不同书。还原不会替你切换当前书籍。", style = MaterialTheme.typography.bodySmall, color = Muted)
+                Text("书籍 ${library.books.size} 本 · 人物 ${library.books.sumOf { it.characters.size }} 个 · 已存在书籍 $conflicts 本")
+                Text("按所选策略合并书籍配置，不会自动切换当前朗读书籍。", style = MaterialTheme.typography.bodySmall, color = Muted)
             } ?: Text("此备份不包含书籍，保留本机书籍与人物绑定。", color = Muted)
             preview.backup.onlineServices?.let { services ->
                 Text("在线服务 ${services.size} 个 · 音色预设 ${services.sumOf { it.voices.size }} 个")
-                Text("勾选恢复设置后，服务按 ID 使用相同冲突策略；全部覆盖会替换服务列表。Key 不随备份迁移，新设备需重新填写。", style = MaterialTheme.typography.bodySmall, color = Muted)
+                Text("勾选恢复设置后按所选策略合并服务配置；API Key 需在新设备重新填写。", style = MaterialTheme.typography.bodySmall, color = Muted)
             }
             SectionTitle("冲突处理")
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -373,7 +368,7 @@ private fun BackupRestoreSheet(
                 checked = applySettings,
                 onCheckedChange = { applySettings = it },
                 enabled = !applying,
-                subtitle = "白名单内 " + preview.backup.settingsCount + " 项，不含音频文件授权与访问令牌。",
+                subtitle = "共 ${preview.backup.settingsCount} 项常规设置，不含音频文件授权与凭据。",
             )
             if (credentials != null) {
                 ToggleSettingRow(

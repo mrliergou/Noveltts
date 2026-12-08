@@ -3,6 +3,7 @@ package app.noveltts.forward
 import app.noveltts.data.voicepack.VoiceDescriptor
 import app.noveltts.engine.Category
 import app.noveltts.engine.DiagnosticsLog
+import app.noveltts.engine.api.PcmAudio
 import java.io.InputStream
 import java.io.OutputStream
 import org.json.JSONArray
@@ -27,12 +28,14 @@ internal interface ForwardSynthesisBackend {
      * @param voiceId 已确认可用的音色；null 表示使用默认旁白音色
      * @throws ForwardHttpException 音色不存在、引擎失败等可返回给调用方的错误
      */
-    fun synthesize(voiceId: String?, text: String, rate: Float, pitch: Float, volume: Float): ForwardAudio
-    fun synthesize(voiceId: String?, text: String, rate: Float, pitch: Float, volume: Float,
-        context: ForwardRequestContext): ForwardAudio {
-        context.ensureActive()
-        return synthesize(voiceId, text, rate, pitch, volume)
-    }
+    fun synthesize(
+        voiceId: String?,
+        text: String,
+        rate: Float,
+        pitch: Float,
+        volume: Float,
+        context: ForwardRequestContext = ForwardRequestContext(),
+    ): ForwardAudio
 }
 
 /**
@@ -149,10 +152,10 @@ internal class TtsHttpHandler(
         val audio = backend.synthesize(params.voice, params.text, params.rate, params.pitch, params.volume, context)
         context.ensureActive()
         val header = "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\n" +
-            "Content-Length: ${WavPcm.totalBytes(audio.pcm.size)}\r\nCache-Control: no-store\r\n" +
+            "Content-Length: ${PcmAudio.wavTotalBytes(audio.pcm.size)}\r\nCache-Control: no-store\r\n" +
             "Content-Disposition: inline; filename=\"tts.wav\"\r\nConnection: close\r\n\r\n"
         output.write(header.toByteArray(Charsets.US_ASCII))
-        output.write(WavPcm.header(audio.pcm.size, audio.sampleRateHz))
+        output.write(PcmAudio.wavHeader(audio.pcm.size, audio.sampleRateHz))
         output.write(audio.pcm)
         output.flush()
     }

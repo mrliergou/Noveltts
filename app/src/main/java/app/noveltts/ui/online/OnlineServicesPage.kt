@@ -16,10 +16,11 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import app.noveltts.data.online.*
-import app.noveltts.ui.PacksUiState
+import app.noveltts.ui.MainUiState
 import app.noveltts.ui.MainViewModel
 import app.noveltts.ui.common.AppIcon
 import app.noveltts.ui.common.AppIconGlyph
+import app.noveltts.ui.common.ConfirmDialog
 import app.noveltts.ui.common.SectionCard
 import app.noveltts.ui.common.VoiceCostSummary
 import app.noveltts.data.voicepack.VoiceCosts
@@ -29,7 +30,7 @@ import java.util.UUID
 import kotlin.math.roundToInt
 
 @Composable
-fun OnlineServicesPage(mainState: PacksUiState, mainViewModel: MainViewModel,
+fun OnlineServicesPage(mainState: MainUiState, mainViewModel: MainViewModel,
     servicesViewModel: OnlineServicesViewModel = viewModel(), initialServiceId: String? = null) {
     val state by servicesViewModel.uiState.collectAsStateWithLifecycle()
     var expanded by rememberSaveable { mutableStateOf(initialServiceId) }
@@ -106,11 +107,11 @@ fun OnlineServicesPage(mainState: PacksUiState, mainViewModel: MainViewModel,
                     TextButton(onClick = { deleting = service }, enabled = !state.busy) { Text("删除") }
                 }
                 if (expanded == service.id) {
-                    Text("全局/来源语速与单音色语速、音量通过本地无变调音频处理在三入口一致生效；语调与情绪由风格指令自然控制。", style = MaterialTheme.typography.bodySmall)
+                    Text("语速与音量对应用内、系统 TTS 和 HTTP 均生效；语气与情绪可通过风格指令调整。", style = MaterialTheme.typography.bodySmall)
                     service.voices.forEach { voice ->
                         HorizontalDivider()
                         val descriptor = mainState.voices.firstOrNull { it.serviceId == service.id && it.voiceCode == voice.id }
-                        Text(voice.name, style = MaterialTheme.typography.titleSmall)
+                        Text(voice.name + " · " + app.noveltts.ui.common.voiceGenderLabel(voice.gender), style = MaterialTheme.typography.titleSmall)
                         Text(
                             "${voice.remoteId} · ${voice.locale} · 语速 ${String.format(java.util.Locale.US, "%.2fx", voice.speed)} · 音量 ${(voice.volume * 100).roundToInt()}%" +
                                 if (!voice.enabled) " · 已停用" else "",
@@ -149,10 +150,16 @@ fun OnlineServicesPage(mainState: PacksUiState, mainViewModel: MainViewModel,
         VoiceEditor(draft.voice, state.busy, state.error, servicesViewModel::updateVoice,
             onDismiss = servicesViewModel::closeVoiceEditor, onSave = servicesViewModel::saveVoice)
     }
-    deleting?.let { service -> AlertDialog(onDismissRequest = { deleting = null }, title = { Text("删除在线服务？") },
-        text = { Text("删除“${service.name}”的连接和音色预设。已有角色引用会保留，朗读时按现有规则回落。可改用停用来保留配置。") },
-        confirmButton = { TextButton(onClick = { servicesViewModel.delete(service); deleting = null }) { Text("删除") } },
-        dismissButton = { TextButton(onClick = { deleting = null }) { Text("取消") } }) }
+    deleting?.let { service ->
+        ConfirmDialog(
+            title = "删除在线服务？",
+            message = "删除「${service.name}」的连接和音色预设。已有角色引用会保留，朗读时按现有规则回落。可改用停用来保留配置。",
+            confirmLabel = "删除",
+            dangerous = true,
+            onConfirm = { servicesViewModel.delete(service); deleting = null },
+            onDismiss = { deleting = null },
+        )
+    }
 }
 
 @Composable
@@ -183,14 +190,20 @@ private fun ServiceEditor(draft: OnlineService, state: OnlineServicesState, vm: 
                     else Text("来源或服务已变化：返回原服务可查看原 Key；新来源须填写新 Key。", style = MaterialTheme.typography.bodySmall)
                 }
                 if (state.expectedRevision == null) Text("尚未保存 API Key", style = MaterialTheme.typography.bodySmall)
-                OutlinedTextField(state.keyDraft, { vm.updateKey(it.take(8192)) }, label = { Text(if (state.expectedRevision == null) "API Key" else "更换 Key（留空沿用）") }, singleLine = true, enabled = !state.busy,
+                OutlinedTextField(
+                    value = state.keyDraft,
+                    onValueChange = { vm.updateKey(it.take(8192)) },
+                    label = { Text(if (state.expectedRevision == null) "API Key" else "替换 API Key（不改请留空）") },
+                    singleLine = true,
+                    enabled = !state.busy,
                     visualTransformation = PasswordVisualTransformation(),
-                    supportingText = { Text(if (state.expectedRevision == null) "请使用 MiMo 开放平台的普通 API Key" else "此处填写的是新 Key；显示和复制操作读取已保存值") })
+                    supportingText = if (state.expectedRevision == null) ({ Text("请填写服务提供的普通 API Key") }) else null,
+                )
                 if (state.expectedRevision != null && state.keyDraft.isNotEmpty()) TextButton(enabled = !state.busy, onClick = { vm.updateKey("") }) { Text("取消更换 Key") }
                 HorizontalDivider()
-                Text("额度与防过度消费保护", style = MaterialTheme.typography.titleSmall)
+                Text("额度保护", style = MaterialTheme.typography.titleSmall)
                 Text(
-                    "MiMo 官方普通 API Key 支持查询账号余额并设保底停播（注意：mimo-v2.5-tts 当前限时免费且余额为账号级）。若服务不提供余额接口或希望按单 Key 控量，请设置下方单 Key 每日使用上限。",
+                    "支持低于保留余额时自动停播，也可设置单日字数或 Token 上限。",
                     style = MaterialTheme.typography.bodySmall,
                 )
                 OutlinedTextField(
@@ -258,9 +271,9 @@ private fun ServiceEditor(draft: OnlineService, state: OnlineServicesState, vm: 
                 }
                 if (state.busy) { LinearProgressIndicator(Modifier.fillMaxWidth()); Text(state.message) }
                 state.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                if (!state.busy && state.expectedRevision != null) TextButton(onClick = { vm.save(connect = false) }) { Text("仅保存参数") }
+                if (!state.busy && state.expectedRevision != null) TextButton(onClick = { vm.save(connect = false) }) { Text("直接保存") }
             }
-        }, confirmButton = { Button(onClick = { vm.save(connect = true) }, enabled = !state.busy) { Text("连接并保存") } },
+        }, confirmButton = { Button(onClick = { vm.save(connect = true) }, enabled = !state.busy) { Text("测试并保存") } },
         dismissButton = { TextButton(onClick = vm::closeEditor, enabled = !state.saving) { Text(if (state.busy) "取消连接" else "取消") } })
 }
 
@@ -279,6 +292,9 @@ private fun VoiceEditor(voice: ServiceVoice, busy: Boolean, error: String?, upda
             OutlinedTextField(voice.name, { text -> update { it.copy(name = text.take(80)) } }, label = { Text("显示名称") }, enabled = !busy, singleLine = true)
             OutlinedTextField(voice.remoteId, { text -> update { it.copy(remoteId = text.take(128)) } }, label = { Text("服务音色 ID") }, enabled = !busy, singleLine = true)
             OutlinedTextField(voice.locale, { text -> update { it.copy(locale = text.take(32)) } }, label = { Text("语言") }, enabled = !busy, singleLine = true)
+            Text("声音分类", style = MaterialTheme.typography.titleSmall)
+            app.noveltts.ui.common.FilterChipRow(listOf(1 to "男声", 2 to "女声", -1 to "未标注"),
+                voice.gender, { gender -> update { it.copy(gender = gender) } }, enabled = !busy)
             Text("常用风格预设（点按快速填入指令）", style = MaterialTheme.typography.labelMedium)
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 stylePresets.forEach { (label, prompt) ->

@@ -5,11 +5,15 @@ import app.noveltts.data.cache.AudioCache
 import app.noveltts.data.config.BookRolesRepository
 import app.noveltts.data.config.RulesRepository
 import app.noveltts.data.settings.SettingsStore
+import app.noveltts.data.settings.SynthesisSettings
+import app.noveltts.data.voicepack.VoiceCatalog
+import app.noveltts.data.voicepack.VoiceDescriptor
 import app.noveltts.data.voicepack.VoiceOverrides
 import app.noveltts.data.voicepack.VoicePackStore
 import app.noveltts.data.voicepack.VoiceRegistry
 import app.noveltts.engine.EngineManager
 import app.noveltts.engine.MultiSegmentSynthesizer
+import app.noveltts.engine.RetryPolicy
 import java.io.File
 
 /** One owner per app player, system service or HTTP backend; never a shared synthesis session. */
@@ -29,9 +33,17 @@ class EntryDependencies private constructor(context: Context, suppliedSettings: 
             cacheMaxMb = settings.cacheMaxMb, cacheEnabled = settings.cacheEnabled)
     }
     val synthesizer by synthesizerDelegate
+    internal val catalog by lazy { VoiceCatalog(load = { registry.voices(settings.hasLicense()) }) }
 
-    fun usableVoiceIds(): Set<String> = registry.voices(settings.hasLicense(), settings.localTtsEnginePackage)
+    fun voices(): List<VoiceDescriptor> = catalog.voices()
+
+    fun usableVoiceIds(): Set<String> = voices()
         .filter { it.usable }.mapTo(HashSet()) { it.systemName }
+
+    fun configureSynthesizer(config: SynthesisSettings) {
+        synthesizer.configure(RetryPolicy(config.maxRetryCount + 1), config.silenceBetweenSegmentsMs, config.options.timeoutSec)
+        synthesizer.configureCache(config.cacheEnabled, config.cacheMaxMb)
+    }
 
     override fun close() {
         if (synthesizerDelegate.isInitialized()) synthesizer.shutdown()

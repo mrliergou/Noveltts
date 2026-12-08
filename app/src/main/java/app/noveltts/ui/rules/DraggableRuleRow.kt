@@ -1,6 +1,13 @@
 package app.noveltts.ui.rules
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.clickable
+import androidx.compose.material3.IconButton
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -168,6 +175,10 @@ internal fun DraggableRuleRow(
     index: Int,
     enabled: Boolean,
     editable: Boolean,
+    compact: Boolean = false,
+    groupEnabled: Boolean = true,
+    groupSources: Map<String, String> = emptyMap(),
+    accessibilityName: String = "规则",
     controller: RuleDragController,
     onToggle: (Boolean) -> Unit,
     onEdit: () -> Unit,
@@ -184,16 +195,19 @@ internal fun DraggableRuleRow(
     val hovered = controller.hoveredKey == rowKey
     val colors = MaterialTheme.colorScheme
     var showOrderMenu by remember { mutableStateOf(false) }
+    var showGroupPicker by remember { mutableStateOf(false) }
 
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = when {
             dragging -> colors.primary.copy(alpha = 0.16f)
             hovered -> colors.primary.copy(alpha = 0.06f)
+            compact -> colors.surfaceContainerLow
             else -> colors.surfaceVariant
         },
         modifier = modifier
             .fillMaxWidth()
+            .then(if (compact) Modifier.clickable(enabled = editable, onClickLabel = "编辑规则", onClick = onEdit) else Modifier)
             .graphicsLayer {
                 if (dragging) {
                     translationY = controller.dragOffset
@@ -205,21 +219,46 @@ internal fun DraggableRuleRow(
                 controller.registerRow(rowKey, groupId, index, coordinates.boundsInWindow(), draggable)
             },
     ) {
-        Column(modifier = Modifier.padding(14.dp)) {
+        Column(modifier = Modifier.padding(if (compact) 12.dp else 14.dp),
+            verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 0.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                if (draggable) {
+                if (draggable && !compact) {
                     AppIconGlyph(AppIcon.DRAG, size = 20.dp, tint = Muted)
                 }
                 Column(
                     modifier = Modifier
                         .weight(1f)
-                        .padding(start = 8.dp),
+                        .padding(start = if (compact) 0.dp else 8.dp, end = if (compact) 8.dp else 0.dp),
                 ) {
-                    content()
+                    if (compact) Text(accessibilityName, style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    else content()
                 }
-                Switch(checked = enabled, onCheckedChange = onToggle, enabled = editable)
+                Switch(checked = enabled, onCheckedChange = onToggle, enabled = editable,
+                    modifier = Modifier.semantics {
+                        contentDescription = "启用 $accessibilityName"
+                        if (compact && enabled && !groupEnabled) stateDescription = "已开启，所在分组已停用"
+                    })
+                if (compact) androidx.compose.foundation.layout.Box {
+                    IconButton(onClick = { showOrderMenu = true }, enabled = editable) {
+                        AppIconGlyph(AppIcon.MORE, size = 20.dp, contentDescription = "$accessibilityName 的操作")
+                    }
+                    DropdownMenu(expanded = showOrderMenu, onDismissRequest = { showOrderMenu = false }) {
+                        DropdownMenuItem(text = { Text("编辑") }, onClick = { showOrderMenu = false; onEdit() })
+                        DropdownMenuItem(text = { Text("上移") }, enabled = onMoveUp != null, onClick = { showOrderMenu = false; onMoveUp?.invoke() })
+                        DropdownMenuItem(text = { Text("下移") }, enabled = onMoveDown != null, onClick = { showOrderMenu = false; onMoveDown?.invoke() })
+                        if (onMoveGroup != null && groups.any { it.id != groupId }) DropdownMenuItem(
+                            text = { Text("移到其他分组…") }, onClick = { showOrderMenu = false; showGroupPicker = true })
+                        DropdownMenuItem(text = { Text("删除", color = colors.error) }, onClick = { showOrderMenu = false; onDelete() })
+                    }
+                }
             }
-            Row(
+            if (compact) {
+                content()
+                if (enabled && !groupEnabled) Text("分组已停用，此规则暂不生效",
+                    style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            }
+            if (!compact) Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.End,
             ) {
@@ -249,6 +288,12 @@ internal fun DraggableRuleRow(
             }
         }
     }
+    if (showGroupPicker) RuleGroupPickerSheet(
+        title = "移动规则到…", groups = groups.filter { it.id != groupId }, selectedGroupId = null,
+        sources = groupSources,
+        onSelect = { id -> if (id != null) onMoveGroup?.invoke(id); showGroupPicker = false },
+        onDismiss = { showGroupPicker = false },
+    )
     DisposableEffect(rowKey) {
         onDispose { controller.unregisterRow(rowKey) }
     }

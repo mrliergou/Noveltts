@@ -2,6 +2,7 @@ package app.noveltts.ui.common
 
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -19,6 +20,7 @@ fun SearchField(
     onValueChange: (String) -> Unit,
     placeholder: String,
     modifier: Modifier = Modifier,
+    onSearch: (() -> Unit)? = null,
 ) {
     OutlinedTextField(
         value = value,
@@ -27,6 +29,7 @@ fun SearchField(
         placeholder = { Text(text = placeholder, style = MaterialTheme.typography.bodySmall, color = Muted) },
         singleLine = true,
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+        keyboardActions = if (onSearch == null) KeyboardActions.Default else KeyboardActions(onSearch = { onSearch() }),
         leadingIcon = { AppIconGlyph(AppIcon.SEARCH, size = 20.dp, tint = Muted) },
         trailingIcon = {
             if (value.isNotEmpty()) {

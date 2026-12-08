@@ -6,12 +6,16 @@ import java.io.*
 internal object RuleWire {
     const val MAX_BYTES = 32L * 1024 * 1024
     fun write(output: OutputStream, value: Any) {
-        ObjectOutputStream(object : FilterOutputStream(output) {
+        object : ObjectOutputStream(object : FilterOutputStream(output) {
             private var bytes = 0L
             private fun count(size: Int) { require(size >= 0 && size <= MAX_BYTES - bytes) { "规则传输超过上限" }; bytes += size }
             override fun write(b: Int) { count(1); out.write(b) }
             override fun write(b: ByteArray, off: Int, len: Int) { count(len); out.write(b, off, len) }
-        }).use { it.writeObject(value) }
+        }) {
+            init { enableReplaceObject(true) }
+            override fun replaceObject(obj: Any?): Any? =
+                if (obj is List<*> && obj.javaClass != ArrayList::class.java) ArrayList(obj) else obj
+        }.use { it.writeObject(value) }
     }
     fun read(input: InputStream): Any = object : ObjectInputStream(object : FilterInputStream(input) {
         private var bytes = 0L
@@ -20,11 +24,12 @@ internal object RuleWire {
         override fun read(b: ByteArray, off: Int, len: Int): Int = `in`.read(b, off, len).also { count(it) }
     }) {
         override fun resolveClass(desc: ObjectStreamClass): Class<*> {
-            require(desc.name.startsWith("app.noveltts.domain.") || desc.name.startsWith("java.lang.") ||
-                desc.name.startsWith("java.util.") || desc.name.startsWith("kotlin.collections.") ||
-                desc.name in setOf("[Ljava.lang.Object;", "[Ljava.lang.String;")) { "Invalid rule wire class" }
+            require(desc.name.startsWith("app.noveltts.domain.") || desc.name.startsWith("[Lapp.noveltts.domain.") ||
+                desc.name.startsWith("java.lang.") || desc.name.startsWith("java.util.") ||
+                desc.name.startsWith("kotlin.collections.") ||
+                desc.name in setOf("[Ljava.lang.Object;", "[Ljava.lang.String;")) { "规则传输包含未授权类型" }
             return super.resolveClass(desc)
         }
-        override fun resolveProxyClass(interfaces: Array<out String>): Class<*> = throw InvalidClassException("Proxy forbidden")
+        override fun resolveProxyClass(interfaces: Array<out String>): Class<*> = throw InvalidClassException("禁止反序列化动态代理")
     }.use { it.readObject() }
 }

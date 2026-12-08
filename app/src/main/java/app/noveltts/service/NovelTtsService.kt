@@ -16,7 +16,6 @@ import app.noveltts.data.voicepack.VoicePackEvents
 import app.noveltts.domain.SynthesisPlanBuilder
 import app.noveltts.engine.Category
 import app.noveltts.engine.DiagnosticsLog
-import app.noveltts.engine.RetryPolicy
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.cancel
@@ -32,13 +31,9 @@ import kotlinx.coroutines.launch
 class NovelTtsService : TextToSpeechService() {
     private val dependencies by lazy { app.noveltts.runtime.EntryDependencies.create(this) }
     private val settings get() = dependencies.settings
-    private val registry get() = dependencies.registry
     private val rules get() = dependencies.rules
     private val books get() = dependencies.books
     private val synthesizer get() = dependencies.synthesizer
-    private val catalog by lazy { app.noveltts.data.voicepack.VoiceCatalog(load = {
-        registry.voices(settings.hasLicense(), settings.localTtsEnginePackage)
-    }) }
     private val stopGeneration = AtomicLong()
     private var creating = true
     private val catalogScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
@@ -177,8 +172,9 @@ class NovelTtsService : TextToSpeechService() {
                 override fun hasFinished() = callback.hasFinished()
             })
             if (delivered && !failed && generation == stopGeneration.get()) {
-                val usableIds = descriptors().filter { it.usable }.mapTo(HashSet()) { it.systemName }
-                books.recordCompletedCandidates(completedBook, request.charSequenceText?.toString().orEmpty(), usableIds)
+                val usable = descriptors().filter { it.usable }.associate { it.systemName to it.gender }
+                val hints = runCatching { rules.loadGenderHints() }.getOrDefault(app.noveltts.domain.GenderHintSet())
+                books.recordCompletedCandidates(completedBook, request.charSequenceText?.toString().orEmpty(), usable.keys, usable, hints)
             }
         } catch (error: Exception) {
             session.fail()
@@ -214,15 +210,15 @@ class NovelTtsService : TextToSpeechService() {
                 config.builtInRoles.withVoices(narrator?.systemName, dialogue?.systemName),
                 rules.loadRoles(), rules.loadReplacements(), config.punctuationFilter, descriptors,
                 config.maxSegmentChars, config.unattributedPolicy,
-                books.prepare(descriptors.filter { it.usable }.mapTo(HashSet()) { it.systemName }).activeBook) to config
+                books.prepare(descriptors.filter { it.usable }.mapTo(HashSet()) { it.systemName },
+                    descriptors.associate { it.systemName to it.gender }, rules.loadGenderHints()).activeBook) to config
         }
         val (snapshot, config) = prepared
         val plan = snapshot.build()
         if (generation != stopGeneration.get()) { session.stop(); return null }
         if (plan.segments.isEmpty()) { session.onComplete(); return null }
         onPrepared(snapshot.book)
-        synthesizer.configure(RetryPolicy(config.maxRetryCount + 1), config.silenceBetweenSegmentsMs, config.options.timeoutSec)
-        synthesizer.configureCache(config.cacheEnabled, config.cacheMaxMb)
+        dependencies.configureSynthesizer(config)
         val lease = PlaybackSession.open(this, plan.segments.any { it.voice.isOnline || it.standbyVoice?.isOnline == true }) {
             session.fail(TextToSpeech.ERROR_SERVICE)
         }
@@ -253,7 +249,7 @@ class NovelTtsService : TextToSpeechService() {
             descriptor.isOnline, emptySet()) }.getOrNull()
     }
 
-    private fun descriptors(): List<VoiceDescriptor> = catalog.voices()
+    private fun descriptors(): List<VoiceDescriptor> = dependencies.voices()
     private fun matchLanguage(lang: String?, country: String?, variant: String?): Int {
         val voices = refreshVoices()
         if (voices.isEmpty() || lang.isNullOrBlank()) return TextToSpeech.LANG_NOT_SUPPORTED

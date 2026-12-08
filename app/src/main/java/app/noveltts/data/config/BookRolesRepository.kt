@@ -1,16 +1,15 @@
 package app.noveltts.data.config
 
 import android.content.Context
+import app.noveltts.data.AtomicFiles
 import app.noveltts.data.voicepack.PackInput
 import app.noveltts.domain.BookCharacter
 import app.noveltts.domain.BookLibrary
 import app.noveltts.domain.BookRoleProfile
+import app.noveltts.domain.GenderHintSet
+import app.noveltts.domain.sha256Hex
 import java.io.File
-import java.io.FileOutputStream
-import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
-import java.nio.file.StandardCopyOption.ATOMIC_MOVE
-import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.util.UUID
 
 /** Main-process repositories share the configuration lock; the rule worker receives snapshots only. */
@@ -25,10 +24,14 @@ class BookRolesRepository(private val directory: File) {
         catch (error: Exception) { throw RulesStoreException("书籍配置无法读取，原文件已保留；请从备份恢复", error) }
     }
 
-    fun prepare(usableIds: Set<String>): BookLibrary = synchronized(CONFIGURATION_LOCK) {
+    fun prepare(
+        usableIds: Set<String>,
+        voiceGenders: Map<String, Int> = emptyMap(),
+        genderHints: GenderHintSet = GenderHintSet(),
+    ): BookLibrary = synchronized(CONFIGURATION_LOCK) {
         val current = load()
         val book = current.activeBook ?: return@synchronized current
-        val assigned = book.assignPending(usableIds)
+        val assigned = book.assignPending(usableIds, voiceGenders, genderHints)
         if (assigned == book) current else replace(current, assigned)
     }
 
@@ -40,24 +43,50 @@ class BookRolesRepository(private val directory: File) {
             activeBookId = if (select) book.id else current.activeBookId))
     }
 
-    fun select(bookId: String, expectedLibraryRevision: String, usableIds: Set<String>): BookLibrary = synchronized(CONFIGURATION_LOCK) {
+    fun select(
+        bookId: String,
+        expectedLibraryRevision: String,
+        usableIds: Set<String>,
+        voiceGenders: Map<String, Int> = emptyMap(),
+        genderHints: GenderHintSet = GenderHintSet(),
+    ): BookLibrary = synchronized(CONFIGURATION_LOCK) {
         val current = load()
         check(current.revision == expectedLibraryRevision) { "书籍列表已变化，请刷新后重新选择" }
         require(bookId.isEmpty() || current.books.any { it.id == bookId }) { "所选书籍已删除" }
         val next = current.copy(activeBookId = bookId)
         val active = next.activeBook
-        val assigned = active?.assignPending(usableIds)
+        val assigned = active?.assignPending(usableIds, voiceGenders, genderHints)
         if (assigned != null && assigned != active) replace(next, assigned)
         else if (next == current) current else write(next)
     }
 
-    fun update(expected: BookRoleProfile, name: String, pool: List<String>, usableIds: Set<String>): BookLibrary =
-        edit(expected) { it.copy(name = name.trim(), voicePool = pool.toList()).assignPending(usableIds) }
+    fun update(
+        expected: BookRoleProfile,
+        name: String,
+        pool: List<String>,
+        usableIds: Set<String>,
+        voiceGenders: Map<String, Int> = emptyMap(),
+        genderHints: GenderHintSet = GenderHintSet(),
+    ): BookLibrary =
+        edit(expected) { it.copy(name = name.trim(), voicePool = pool.toList()).assignPending(usableIds, voiceGenders, genderHints) }
 
-    fun saveCharacter(expected: BookRoleProfile, character: BookCharacter, usableIds: Set<String>): BookLibrary = edit(expected) { book ->
+    fun saveCharacter(
+        expected: BookRoleProfile,
+        character: BookCharacter,
+        usableIds: Set<String>,
+        voiceGenders: Map<String, Int> = emptyMap(),
+        requireAvailablePoolSelection: Boolean = false,
+        genderHints: GenderHintSet = GenderHintSet(),
+    ): BookLibrary = edit(expected) { book ->
         val cleaned = character.copy(name = character.name.trim(),
             aliases = character.aliases.map { it.trim() }.filter { it.isNotBlank() && it != character.name.trim() }.distinct())
         val index = book.characters.indexOfFirst { it.id == cleaned.id }
+        if (requireAvailablePoolSelection && cleaned.voiceMode == app.noveltts.domain.BookVoiceMode.POOL && cleaned.voiceId.isNotBlank() &&
+            cleaned.voiceId != book.characters.getOrNull(index)?.voiceId) {
+            require(cleaned.voiceId in book.voicePool && cleaned.voiceId in usableIds) {
+                "预览声音已不可用或不在本书声音池中，请重新预览；草稿已保留"
+            }
+        }
         val characters = book.characters.toMutableList()
         if (index < 0) characters += cleaned else characters[index] = cleaned
         val previousNames = book.characters.firstOrNull { it.id == cleaned.id }?.names
@@ -65,7 +94,7 @@ class BookRolesRepository(private val directory: File) {
         val removedNames = previousNames - cleaned.names.toSet()
         book.copy(characters = characters, candidates = book.candidates.filterNot { it.name in cleaned.names || it.name in removedNames },
             ignoredNames = ((book.ignoredNames + removedNames).distinct() - cleaned.names.toSet()).takeLast(BookLibraryJson.MAX_IGNORED_NAMES))
-            .assignPending(usableIds)
+            .assignPending(usableIds, voiceGenders, genderHints)
     }
 
     fun deleteCharacter(expected: BookRoleProfile, characterId: String): BookLibrary = edit(expected) { book ->
@@ -77,9 +106,14 @@ class BookRolesRepository(private val directory: File) {
 
     fun setDiscovery(expected: BookRoleProfile, enabled: Boolean): BookLibrary = edit(expected) { it.copy(discoverCharacters = enabled) }
     fun setAutoAdopt(expected: BookRoleProfile, enabled: Boolean): BookLibrary = edit(expected) { it.copy(autoAdoptCharacters = enabled) }
-    fun reassignPoolCharacters(expected: BookRoleProfile, usableIds: Set<String>): BookLibrary = edit(expected) { book ->
+    fun reassignPoolCharacters(
+        expected: BookRoleProfile,
+        usableIds: Set<String>,
+        voiceGenders: Map<String, Int> = emptyMap(),
+        genderHints: GenderHintSet = GenderHintSet(),
+    ): BookLibrary = edit(expected) { book ->
         require(book.voicePool.any { it in usableIds }) { "当前声音池没有可用音色，请先在声音池中选择可用声音" }
-        book.reassignPoolCharacters(usableIds)
+        book.reassignPoolCharacters(usableIds, voiceGenders, genderHints)
     }
     fun ignoreCandidate(expected: BookRoleProfile, name: String): BookLibrary = edit(expected) { book ->
         check(book.candidates.any { it.name == name }) { "候选已变化，请刷新" }
@@ -89,7 +123,13 @@ class BookRolesRepository(private val directory: File) {
     fun resetIgnored(expected: BookRoleProfile): BookLibrary = edit(expected) { it.copy(ignoredNames = emptyList()) }
 
     /** Evidence belongs to the frozen book, and is discarded if selection or manual edits changed. */
-    fun recordCandidates(expected: BookRoleProfile?, text: String, usableIds: Set<String> = emptySet()): BookLibrary? {
+    fun recordCandidates(
+        expected: BookRoleProfile?,
+        text: String,
+        usableIds: Set<String> = emptySet(),
+        voiceGenders: Map<String, Int> = emptyMap(),
+        genderHints: GenderHintSet = GenderHintSet(),
+    ): BookLibrary? {
         if (expected?.discoverCharacters != true) return null
         val found = app.noveltts.domain.CharacterDiscovery.find(text)
         if (found.isEmpty()) return null
@@ -111,7 +151,7 @@ class BookRolesRepository(private val directory: File) {
                 book.copy(
                     characters = existingCharacters,
                     candidates = book.candidates.filterNot { it.name in adoptedNames },
-                ).assignPending(usableIds)
+                ).assignPending(usableIds, voiceGenders, genderHints)
             } else {
                 val candidates = book.candidates.associateByTo(linkedMapOf()) { it.name }
                 fresh.forEach { candidate ->
@@ -126,8 +166,14 @@ class BookRolesRepository(private val directory: File) {
     }
 
     /** Optional discovery must never turn successful speech into a playback error. */
-    fun recordCompletedCandidates(expected: BookRoleProfile?, text: String, usableIds: Set<String> = emptySet()): BookLibrary? = try {
-        recordCandidates(expected, text, usableIds)
+    fun recordCompletedCandidates(
+        expected: BookRoleProfile?,
+        text: String,
+        usableIds: Set<String> = emptySet(),
+        voiceGenders: Map<String, Int> = emptyMap(),
+        genderHints: GenderHintSet = GenderHintSet(),
+    ): BookLibrary? = try {
+        recordCandidates(expected, text, usableIds, voiceGenders, genderHints)
     } catch (_: Exception) {
         app.noveltts.engine.DiagnosticsLog.warn(app.noveltts.engine.Category.STORAGE, "本次人物候选未保存，请在书籍页刷新配置")
         null
@@ -157,14 +203,7 @@ class BookRolesRepository(private val directory: File) {
 
     fun recoveryFingerprint(): String = synchronized(CONFIGURATION_LOCK) {
         files().joinToString(":") { target ->
-            if (!target.exists()) "missing" else {
-                val digest = java.security.MessageDigest.getInstance("SHA-256")
-                target.inputStream().use { input ->
-                    val buffer = ByteArray(8192)
-                    while (true) { val count = input.read(buffer); if (count < 0) break; digest.update(buffer, 0, count) }
-                }
-                digest.digest().joinToString("") { "%02x".format(it) }
-            }
+            if (!target.exists()) "missing" else target.sha256Hex()
         }
     }
 
@@ -196,19 +235,14 @@ class BookRolesRepository(private val directory: File) {
     }
 
     private fun write(library: BookLibrary, backupCurrent: Boolean = true): BookLibrary {
-        BookLibraryJson.validate(library)
         val next = library.copy(revision = revision())
         val text = BookLibraryJson.encode(next)
-        check(directory.isDirectory || directory.mkdirs()) { "无法创建书籍配置目录" }
-        val pending = File.createTempFile("book-roles-", ".tmp", directory)
-        try {
-            FileOutputStream(pending).use { it.write(text.toByteArray(Charsets.UTF_8)); it.fd.sync() }
-            check(read(pending) == next) { "书籍配置临时文件校验失败" }
-            if (backupCurrent && file.exists()) Files.copy(file.toPath(), File(directory, "$FILE.bak").toPath(), REPLACE_EXISTING)
-            try { Files.move(pending.toPath(), file.toPath(), ATOMIC_MOVE, REPLACE_EXISTING) }
-            catch (_: AtomicMoveNotSupportedException) { Files.move(pending.toPath(), file.toPath(), REPLACE_EXISTING) }
-            return next
-        } finally { pending.delete() }
+        AtomicFiles.writeText(
+            target = file,
+            text = text,
+            backupFile = if (backupCurrent) File(directory, "$FILE.bak") else null,
+        )
+        return next
     }
 
     companion object {

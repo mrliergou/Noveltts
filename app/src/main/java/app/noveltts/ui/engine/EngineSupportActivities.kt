@@ -27,7 +27,7 @@ class TtsCheckDataActivity : Activity() {
         DiagnosticsLog.attachStore(filesDir)
         val checked = runCatching {
             val settings = SettingsStore(this)
-            VoiceRegistry(this, VoicePackStore(this)).voices(settings.hasLicense(), settings.localTtsEnginePackage)
+            VoiceRegistry(this, VoicePackStore(this)).voices(settings.hasLicense())
                 .map { TtsLanguageProtocol.Language(it.localeTag, it.usable) }
                 .let(TtsLanguageProtocol::check)
         }.getOrElse { error ->
@@ -56,7 +56,7 @@ class TtsSampleTextActivity : Activity() {
         val language = intent?.getStringExtra(EXTRA_LANGUAGE).orEmpty().lowercase(Locale.ROOT)
         val supported = runCatching {
             val settings = SettingsStore(this)
-            VoiceRegistry(this, VoicePackStore(this)).voices(settings.hasLicense(), settings.localTtsEnginePackage)
+            VoiceRegistry(this, VoicePackStore(this)).voices(settings.hasLicense())
                 .filter { it.usable }.mapNotNull { TtsLanguageProtocol.locale(it.localeTag) }
                 .any { language.isBlank() || TtsLanguageProtocol.matches(it, language,
                     intent?.getStringExtra("country"), intent?.getStringExtra("variant")) }

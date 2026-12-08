@@ -23,7 +23,7 @@ internal object JsonInput {
         for ((index, char) in text.withIndex()) {
             if (index == 0 && char == '\uFEFF') continue
             if (inString) {
-                require(char >= ' ') { "JSON string contains a control character" }
+                require(char >= ' ') { "JSON 字符串包含非法控制字符" }
                 when {
                     escaped -> escaped = false
                     char == '\\' -> escaped = true
@@ -37,26 +37,26 @@ internal object JsonInput {
             when (char) {
                 ' ', '\t', '\r', '\n' -> Unit
                 '"' -> {
-                    require(canStartString) { "Invalid JSON string boundary" }
+                    require(canStartString) { "JSON 引号位置无效" }
                     inString = true
                 }
                 '{', '[' -> {
-                    require(depth < maxDepth) { "JSON nesting exceeds $maxDepth levels" }
+                    require(depth < maxDepth) { "JSON 嵌套超过 $maxDepth 层上限" }
                     closing[depth++] = if (char == '{') '}' else ']'
                     canStartString = true
                 }
                 '}', ']' -> {
-                    require(depth > 0 && closing[depth - 1] == char) { "Mismatched JSON containers" }
+                    require(depth > 0 && closing[depth - 1] == char) { "JSON 括号不匹配" }
                     depth--
                     canStartString = false
                 }
                 ',', ':' -> canStartString = true
                 else -> {
-                    require(char in '0'..'9' || char in "-+.eEtruefalsn") { "Unsupported JSON syntax" }
+                    require(char in '0'..'9' || char in "-+.eEtruefalsn") { "JSON 语法无效" }
                     canStartString = false
                 }
             }
         }
-        require(!inString && depth == 0) { "Unterminated JSON string or container" }
+        require(!inString && depth == 0) { "JSON 未正常闭合" }
     }
 }

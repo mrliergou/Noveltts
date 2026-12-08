@@ -1,22 +1,24 @@
 package app.noveltts.data.backup
 
-import app.noveltts.data.stringOrDefault
-
 import app.noveltts.data.JsonInput
-import app.noveltts.data.config.RulesImport
-import app.noveltts.data.config.RulesImportPreview
+import app.noveltts.data.stringMap
+import app.noveltts.data.stringOrDefault
+import app.noveltts.data.config.BookLibraryJson
 import app.noveltts.data.config.ReadingProfile
 import app.noveltts.data.config.ReadingProfiles
+import app.noveltts.data.config.RuleJsonCodec
+import app.noveltts.data.config.RulesImport
+import app.noveltts.data.config.RulesImportPreview
 import app.noveltts.data.settings.SettingsStore
+import app.noveltts.data.voicepack.PackInput
+import app.noveltts.domain.BookLibrary
+import app.noveltts.domain.GenderHintSet
 import app.noveltts.domain.ReplacementRule
 import app.noveltts.domain.RoleRule
 import app.noveltts.domain.RuleGroup
 import app.noveltts.domain.RuleSet
-import app.noveltts.domain.BookLibrary
-import app.noveltts.data.config.BookLibraryJson
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.time.Instant
 import java.time.LocalDate
@@ -37,8 +39,6 @@ data class ParsedBackup(
     /** 重新组装成 [RulesImport] 认识的 `{schema:2, kind:"roles", groups, items}` 文档。 */
     val rolesJson: String,
     val replacementsJson: String,
-    val roleCount: Int,
-    val replacementCount: Int,
     /** 白名单内的设置项；未知 key 在解析时就被丢弃。 */
     val settings: Map<String, Any>,
     val credentials: BackupCredentials?,
@@ -48,6 +48,7 @@ data class ParsedBackup(
     val voiceOverrides: Map<String, app.noveltts.data.voicepack.VoiceOverride>? = null,
     val bookLibrary: BookLibrary? = null,
     val onlineServices: List<app.noveltts.data.online.OnlineService>? = null,
+    val genderHints: GenderHintSet? = null,
 ) {
     val settingsCount: Int get() = settings.size
 }
@@ -61,12 +62,7 @@ data class BackupRestorePreview(
     val bookFingerprint: String? = null,
     val serviceFingerprint: String? = null,
 ) {
-    val roleNewCount: Int get() = roles.newCount
-    val roleConflictCount: Int get() = roles.conflictCount
-    val replacementNewCount: Int get() = replacements.newCount
-    val replacementConflictCount: Int get() = replacements.conflictCount
-    val hasConflict: Boolean get() = roles.hasConflict || replacements.hasConflict
-    val isEmpty: Boolean get() = roles.entries.isEmpty() && replacements.entries.isEmpty() && backup.bookLibrary?.books.isNullOrEmpty() && backup.onlineServices.isNullOrEmpty()
+    val isEmpty: Boolean get() = roles.entries.isEmpty() && replacements.entries.isEmpty() && backup.bookLibrary?.books.isNullOrEmpty() && backup.onlineServices.isNullOrEmpty() && backup.genderHints?.rules.isNullOrEmpty()
 }
 
 /**
@@ -89,6 +85,26 @@ object BackupManager {
     private const val MAX_LICENSE_CHARS = 8192
     private const val MAX_TOKEN_CHARS = 512
 
+    fun mergeGenderHints(
+        current: GenderHintSet,
+        incoming: GenderHintSet,
+        strategy: app.noveltts.data.config.RuleImportStrategy,
+    ): GenderHintSet = when (strategy) {
+        app.noveltts.data.config.RuleImportStrategy.REPLACE_ALL -> incoming
+        app.noveltts.data.config.RuleImportStrategy.SKIP -> {
+            val existingIds = current.rules.mapTo(HashSet()) { it.id }
+            current.copy(rules = current.rules + incoming.rules.filter { it.id !in existingIds })
+        }
+        app.noveltts.data.config.RuleImportStrategy.OVERWRITE -> {
+            val byId = incoming.rules.associateBy { it.id }
+            val currentIds = current.rules.mapTo(HashSet()) { it.id }
+            GenderHintSet(
+                rules = current.rules.map { byId[it.id] ?: it } + incoming.rules.filter { it.id !in currentIds },
+                builtinEnabled = incoming.builtinEnabled,
+            )
+        }
+    }
+
     /** 可以随备份迁移的设置项；许可证与访问令牌单独放在 credentials 里。 */
     private enum class SettingType { BOOLEAN, INT, FLOAT, STRING }
 
@@ -98,7 +114,6 @@ object BackupManager {
         "narratorVoice" to SettingType.STRING,
         "dialogueVoice" to SettingType.STRING,
         "systemVoice" to SettingType.STRING,
-        "compatibilityProxy" to SettingType.BOOLEAN,
         "themeMode" to SettingType.STRING,
         "themeColor" to SettingType.STRING,
         "unattributedDialogue" to SettingType.STRING,
@@ -136,6 +151,7 @@ object BackupManager {
         voiceOverrides: Map<String, app.noveltts.data.voicepack.VoiceOverride>? = null,
         bookLibrary: BookLibrary? = null,
         onlineServices: List<app.noveltts.data.online.OnlineService>? = null,
+        genderHints: GenderHintSet? = null,
     ): String {
         val roles = JSONObject(RulesImport.exportRoles(roleSet))
         val replacements = JSONObject(RulesImport.exportReplacements(replacementSet))
@@ -153,6 +169,7 @@ object BackupManager {
         if (voiceOverrides != null) root.put("voiceOverrides", JSONObject(app.noveltts.data.voicepack.VoiceOverrides.encode(voiceOverrides)))
         if (bookLibrary != null) root.put("bookLibrary", JSONObject(BookLibraryJson.encode(bookLibrary)))
         if (onlineServices != null) root.put("onlineServices", JSONObject(app.noveltts.data.online.OnlineServiceJson.encode(onlineServices)))
+        if (genderHints != null) root.put("genderHints", RuleJsonCodec.encodeGenderHints(genderHints))
         if (credentials != null && !credentials.isEmpty) {
             val json = JSONObject()
             credentials.license?.takeIf { it.isNotBlank() }?.let { json.put("license", it.take(MAX_LICENSE_CHARS)) }
@@ -194,8 +211,6 @@ object BackupManager {
             appVersion = root.stringOrDefault("appVersion"),
             rolesJson = rulesDocument("roles", roleGroups, roles),
             replacementsJson = rulesDocument("replacements", replacementGroups, replacements),
-            roleCount = roles.length(),
-            replacementCount = replacements.length(),
             settings = readSettings(root.optJSONObject("settings")),
             credentials = readCredentials(root.optJSONObject("credentials")),
             profiles = root.optJSONArray("profiles")?.let(ReadingProfiles::fromArray) ?: emptyList(),
@@ -203,8 +218,8 @@ object BackupManager {
             voiceOverrides = root.optJSONObject("voiceOverrides")?.let { app.noveltts.data.voicepack.VoiceOverrides.decode(it.toString()) },
             bookLibrary = if (root.has("bookLibrary")) BookLibraryJson.decode(root.getJSONObject("bookLibrary").toString()) else null,
             onlineServices = if (root.has("onlineServices")) app.noveltts.data.online.OnlineServiceJson.decode(root.getJSONObject("onlineServices").toString()) else null,
-            voiceHints = root.optJSONObject("voiceHints")?.let { hints ->
-                hints.keys().asSequence().take(1000).associateWith { hints.stringOrDefault(it).take(160) } } ?: emptyMap(),
+            genderHints = if (root.has("genderHints")) RuleJsonCodec.decodeGenderHints(root.getJSONObject("genderHints")) else null,
+            voiceHints = root.optJSONObject("voiceHints").stringMap(),
         )
     }
 
@@ -254,19 +269,8 @@ object BackupManager {
     )
 
     /** 读取上限内的 UTF-8 文本。 */
-    fun readText(input: InputStream): String {
-        val output = ByteArrayOutputStream()
-        val chunk = ByteArray(8 * 1024)
-        var total = 0
-        while (true) {
-            val read = input.read(chunk)
-            if (read < 0) break
-            total += read
-            if (total > MAX_FILE_BYTES) throw IllegalArgumentException("备份文件超过 4 MB 上限")
-            output.write(chunk, 0, read)
-        }
-        return output.toString("UTF-8")
-    }
+    fun readText(input: InputStream): String =
+        PackInput.readUtf8(input, MAX_FILE_BYTES, "备份文件超过 4 MB 上限")
 
     private fun copyArray(source: JSONObject, key: String): JSONArray =
         JSONArray(source.optJSONArray(key)?.toString() ?: "[]")

@@ -2,11 +2,11 @@ package app.noveltts.engine.online
 
 import app.noveltts.data.JsonInput
 import app.noveltts.data.voicepack.*
+import app.noveltts.domain.sha256Hex
 import okhttp3.OkHttpClient
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.OutputStream
-import java.security.MessageDigest
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -29,7 +29,7 @@ internal object SpeakerDirectory {
         fun field(obj: JSONObject, path: String): Any =
             path.split('.').fold(obj as Any) { parent, key -> (parent as JSONObject).get(key) }
         val arr = if (spec.items.isEmpty()) JSONArray(text) else field(JSONObject(text), spec.items) as JSONArray
-        require(arr.length() <= 5000) { "发音人目录超过 5000 条" }
+        require(arr.length() <= 5000) { "音色目录超过 5000 条" }
         val seen = HashSet<String>()
         return List(arr.length()) { index ->
             val row = arr.getJSONObject(index)
@@ -39,8 +39,9 @@ internal object SpeakerDirectory {
             val styleList = spec.fields["styles"]?.let { row.optJSONArray(it) }
             val styles = if (styleList == null) emptyList() else OnlinePack.checkedStyles(List(styleList.length()) { styleList.get(it) })
             val speaker = Speaker(value("id"), value("name"), value("locale"), styles)
-            java.util.Locale.Builder().setLanguageTag(speaker.locale)
-            require(seen.add(speaker.id)) { "目录发音人 ID 重复" }
+            try { java.util.Locale.Builder().setLanguageTag(speaker.locale) }
+            catch (_: Exception) { throw IllegalArgumentException("音色语言标签无效：${speaker.locale}") }
+            require(seen.add(speaker.id)) { "目录音色 ID 重复" }
             speaker
         }
     }
@@ -63,7 +64,7 @@ internal object SpeakerDirectory {
         val codes = result.mapTo(HashSet()) { it.code }
         val engine = pack.engines.single().code
         for (s in speakers.filter { it.id in add && it.id !in known }) {
-            val hash = MessageDigest.getInstance("SHA-256").digest(s.id.toByteArray()).take(12).joinToString("") { "%02x".format(it) }
+            val hash = s.id.sha256Hex(12)
             val base = if (VoicePack.isValidId(s.id)) s.id else "v-$hash"
             var code = base
             var ordinal = 0
@@ -99,11 +100,11 @@ internal object SpeakerDirectory {
             .put("defaults", JSONObject().put("style", v.style).put("rate", v.speed.toDouble()).put("pitch", v.pitch.toDouble())
                 .put("volume", v.volume.toDouble()))) } })
         val manifest = json.toString(2)
-        require(manifest.toByteArray().size <= PackInput.MAX_MANIFEST_BYTES)
-        OnlinePack.parse(manifest)
+        val manifestBytes = manifest.toByteArray(Charsets.UTF_8)
+        require(manifestBytes.size <= PackInput.MAX_MANIFEST_BYTES)
         ZipOutputStream(out).use { zip ->
             zip.putNextEntry(ZipEntry(OnlinePack.FILE).apply { time = 946684800000L })
-            zip.write(manifest.toByteArray())
+            zip.write(manifestBytes)
             zip.closeEntry()
         }
     }

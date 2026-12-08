@@ -1,7 +1,10 @@
 package app.noveltts.data.config
 
+import app.noveltts.data.AtomicFiles
 import app.noveltts.data.config.RuleJsonCodec.DecodePolicy
 import android.content.Context
+import app.noveltts.domain.GenderHintRule
+import app.noveltts.domain.GenderHintSet
 import app.noveltts.domain.ReplacementRule
 import app.noveltts.domain.RoleRule
 import app.noveltts.domain.RuleGroup
@@ -10,9 +13,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
-import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
-import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 
 /** 规则文件损坏、版本过新或无法写入。调用方不得把它当作「空配置」继续保存。 */
@@ -36,18 +37,10 @@ class RulesRepository(private val directory: File) {
 
     fun loadRoles(): RuleSet<RoleRule> = synchronized(LOCK) {
         val root = readRoot(ROLES_FILE) ?: return RuleSet()
-        val schema = schemaOf(root, ROLES_FILE)
+        checkSchema(root, ROLES_FILE)
         val groups = RuleJsonCodec.readGroups(root)
-        val rules = items(root, ROLES_FILE).mapIndexedNotNull { index, item -> RuleJsonCodec.decodeRole(item, index, schema, DecodePolicy.STORAGE) }
-        val ordered = if (schema == 1) {
-            // v1 无 sortIndex：按旧的匹配顺序（优先级降序，同级保持文件顺序）生成排名。
-            rules.sortedByDescending { it.priority }.reindexed { rule, rank -> rule.copy(sortIndex = rank) }
-        } else {
-            rules
-        }
-        val result = normalizeRoles(RuleSet(groups, ordered))
-        if (schema < SCHEMA) writeRoles(result)
-        result
+        val rules = items(root, ROLES_FILE).mapIndexedNotNull { index, item -> RuleJsonCodec.decodeRole(item, index, DecodePolicy.STORAGE) }
+        normalizeRoles(RuleSet(groups, rules))
     }
 
     fun saveRoles(ruleSet: RuleSet<RoleRule>) = synchronized(LOCK) {
@@ -79,20 +72,12 @@ class RulesRepository(private val directory: File) {
 
     fun loadReplacements(): RuleSet<ReplacementRule> = synchronized(LOCK) {
         val root = readRoot(REPLACEMENTS_FILE) ?: return RuleSet()
-        val schema = schemaOf(root, REPLACEMENTS_FILE)
+        checkSchema(root, REPLACEMENTS_FILE)
         val groups = RuleJsonCodec.readGroups(root)
         val rules = items(root, REPLACEMENTS_FILE).mapIndexedNotNull { index, item ->
-            RuleJsonCodec.decodeReplacement(item, index, schema, DecodePolicy.STORAGE)
+            RuleJsonCodec.decodeReplacement(item, index, DecodePolicy.STORAGE)
         }
-        val ordered = if (schema == 1) {
-            // v1 按 order 升序执行（稳定排序），迁移后用排名作为 sortIndex。
-            rules.sortedBy { it.order }.reindexed { rule, rank -> rule.copy(sortIndex = rank) }
-        } else {
-            rules
-        }
-        val result = normalizeReplacements(RuleSet(groups, ordered))
-        if (schema < SCHEMA) writeReplacements(result)
-        result
+        normalizeReplacements(RuleSet(groups, rules))
     }
 
     fun saveReplacements(ruleSet: RuleSet<ReplacementRule>) = synchronized(LOCK) {
@@ -122,9 +107,69 @@ class RulesRepository(private val directory: File) {
         if (newGroup == null || groups.any { it.id == newGroup.id }) groups
         else groups + newGroup.copy(order = nextRuleGroupOrder(groups))
 
+    fun loadGenderHints(): GenderHintSet = synchronized(LOCK) {
+        val target = File(directory, GENDER_HINTS_FILE)
+        if (!target.isFile) return GenderHintSet()
+        try {
+            val root = JSONObject(target.readText())
+            normalizeGenderHints(RuleJsonCodec.decodeGenderHints(root))
+        } catch (error: Exception) {
+            preserveCorrupt(target, error)
+        }
+    }
+
+    fun saveGenderHints(hintSet: GenderHintSet): GenderHintSet = synchronized(LOCK) {
+        val normalized = normalizeGenderHints(hintSet)
+        writeAtomically(GENDER_HINTS_FILE, RuleJsonCodec.encodeGenderHints(normalized))
+        normalized
+    }
+
+    fun upsertGenderHint(rule: GenderHintRule, expected: GenderHintRule? = null): GenderHintSet = synchronized(LOCK) {
+        val current = loadGenderHints()
+        if (expected != null && current.rules.firstOrNull { it.id == rule.id } != expected) {
+            throw RulesStoreException("该性别提示规则已被修改或删除，草稿已保留，请刷新后重试")
+        }
+        val existing = current.rules.firstOrNull { it.id == rule.id }
+        val sortIndex = existing?.sortIndex ?: ((current.rules.maxOfOrNull { it.sortIndex } ?: -1) + 1)
+        val next = current.copy(
+            rules = current.rules.filterNot { it.id == rule.id } + rule.copy(sortIndex = sortIndex),
+        )
+        saveGenderHints(next)
+    }
+
+    fun deleteGenderHint(id: String): GenderHintSet = synchronized(LOCK) {
+        val current = loadGenderHints()
+        check(current.rules.any { it.id == id }) { "规则已删除，请刷新后重试" }
+        saveGenderHints(current.copy(rules = current.rules.filterNot { it.id == id }))
+    }
+
+    fun toggleGenderHint(id: String, enabled: Boolean): GenderHintSet = synchronized(LOCK) {
+        val current = loadGenderHints()
+        check(current.rules.any { it.id == id }) { "规则已删除，请刷新后重试" }
+        saveGenderHints(current.copy(rules = current.rules.map { if (it.id == id) it.copy(enabled = enabled) else it }))
+    }
+
+    fun moveGenderHint(id: String, delta: Int): GenderHintSet = synchronized(LOCK) {
+        val current = loadGenderHints()
+        val ordered = current.rules.sortedBy { it.sortIndex }.toMutableList()
+        val index = ordered.indexOfFirst { it.id == id }
+        if (index < 0) return current
+        val target = (index + delta).coerceIn(0, ordered.lastIndex)
+        if (target == index) return current
+        val moved = ordered.removeAt(index)
+        ordered.add(target, moved)
+        saveGenderHints(current.copy(rules = ordered.mapIndexed { idx, item -> item.copy(sortIndex = idx) }))
+    }
+
+    fun setBuiltinGenderHintEnabled(enabled: Boolean): GenderHintSet = synchronized(LOCK) {
+        val current = loadGenderHints()
+        if (current.builtinEnabled == enabled) return current
+        saveGenderHints(current.copy(builtinEnabled = enabled))
+    }
+
     fun recoveryCandidates(): List<RuleRecoveryCandidate> = synchronized(LOCK) { RuleRecovery.list(directory) }
     fun <T> withConfigurationLock(block: () -> T): T = synchronized(LOCK, block)
-    fun transactionFiles(): List<File> = listOf(ROLES_FILE, REPLACEMENTS_FILE).flatMap { base ->
+    fun transactionFiles(): List<File> = listOf(ROLES_FILE, REPLACEMENTS_FILE, GENDER_HINTS_FILE).flatMap { base ->
         (listOf("") + RuleRecovery.suffixes).map { File(directory, base + it) } }
     fun restoreCandidate(candidate: RuleRecoveryCandidate) = synchronized(LOCK) {
         val fresh = RuleRecovery.read(directory, candidate.fileName, candidate.kind)
@@ -144,23 +189,35 @@ class RulesRepository(private val directory: File) {
      * 先把现有文件复制为 `<name>.restore.bak`，再走正常的原子写（内部还会留一份
      * `<name>.bak`）；任何一步失败都用备份把已写入的文件回滚。
      */
-    fun restoreAll(roles: RuleSet<RoleRule>, replacements: RuleSet<ReplacementRule>) = synchronized(LOCK) {
+    fun restoreAll(
+        roles: RuleSet<RoleRule>,
+        replacements: RuleSet<ReplacementRule>,
+        genderHints: GenderHintSet? = null,
+    ) = synchronized(LOCK) {
         val rolesFile = File(directory, ROLES_FILE)
         val replacementsFile = File(directory, REPLACEMENTS_FILE)
+        val hintsFile = File(directory, GENDER_HINTS_FILE)
         val rolesBackup = File(directory, "$ROLES_FILE.restore.bak")
         val replacementsBackup = File(directory, "$REPLACEMENTS_FILE.restore.bak")
+        val hintsBackup = File(directory, "$GENDER_HINTS_FILE.restore.bak")
         val rolesExisted = rolesFile.isFile
         val replacementsExisted = replacementsFile.isFile
+        val hintsExisted = hintsFile.isFile
         if (rolesExisted) Files.copy(rolesFile.toPath(), rolesBackup.toPath(), REPLACE_EXISTING)
         if (replacementsExisted) {
             Files.copy(replacementsFile.toPath(), replacementsBackup.toPath(), REPLACE_EXISTING)
         }
+        if (genderHints != null && hintsExisted) {
+            Files.copy(hintsFile.toPath(), hintsBackup.toPath(), REPLACE_EXISTING)
+        }
         try {
             writeRoles(normalizeRoles(roles))
             writeReplacements(normalizeReplacements(replacements))
+            if (genderHints != null) saveGenderHints(genderHints)
         } catch (error: Exception) {
             rollbackFile(rolesFile, rolesBackup, rolesExisted)
             rollbackFile(replacementsFile, replacementsBackup, replacementsExisted)
+            if (genderHints != null) rollbackFile(hintsFile, hintsBackup, hintsExisted)
             throw if (error is RulesStoreException) error
             else RulesStoreException("还原失败，已回滚原有规则：${error.message}", error)
         }
@@ -179,20 +236,15 @@ class RulesRepository(private val directory: File) {
 
     // ---- 归一化：保证默认分组存在、分组 id 唯一、条目引用的分组都存在 -----------
 
-    private fun normalizeGroups(groups: List<RuleGroup>): List<RuleGroup> {
-        val distinct = groups.filter { it.id.isNotBlank() }.distinctBy { it.id }
-        return if (distinct.any { it.id == RuleGroup.DEFAULT_ID }) distinct else listOf(RuleGroup.DEFAULT) + distinct
-    }
-
     private fun normalizeRoles(set: RuleSet<RoleRule>): RuleSet<RoleRule> {
-        val groups = normalizeGroups(set.groups)
+        val groups = normalizeRuleGroups(set.groups)
         val known = groups.mapTo(HashSet()) { it.id }
-        val ids = UniqueIds()
+        val seen = HashSet<String>()
         return RuleSet(
             groups = groups,
             items = set.items.map { rule ->
                 rule.copy(
-                    id = ids.claim(rule.id),
+                    id = claimUniqueRuleId(seen, rule.id, "role"),
                     groupId = if (rule.groupId in known) rule.groupId else RuleGroup.DEFAULT_ID,
                     voiceIds = rule.voiceIds.distinct(),
                 )
@@ -201,33 +253,30 @@ class RulesRepository(private val directory: File) {
     }
 
     private fun normalizeReplacements(set: RuleSet<ReplacementRule>): RuleSet<ReplacementRule> {
-        val groups = normalizeGroups(set.groups)
+        val groups = normalizeRuleGroups(set.groups)
         val known = groups.mapTo(HashSet()) { it.id }
-        val ids = UniqueIds()
+        val seen = HashSet<String>()
         return RuleSet(
             groups = groups,
             items = set.items.map { rule ->
                 rule.copy(
-                    id = ids.claim(rule.id),
+                    id = claimUniqueRuleId(seen, rule.id, "replacement"),
                     groupId = if (rule.groupId in known) rule.groupId else RuleGroup.DEFAULT_ID,
                 )
             },
         )
     }
 
-    /**
-     * v1 在 id 缺失时回落为规则名，同名规则因此共享 id；界面列表以 id 为 key，
-     * 重复会直接崩溃。后出现的重复项改名为 `id#2`、`id#3`…
-     */
-    private class UniqueIds {
-        private val seen = HashSet<String>()
-
-        fun claim(id: String): String {
-            if (seen.add(id)) return id
-            var suffix = 2
-            while (!seen.add("$id#$suffix")) suffix++
-            return "$id#$suffix"
+    private fun normalizeGenderHints(set: GenderHintSet): GenderHintSet {
+        val seen = HashSet<String>()
+        val ordered = set.rules.sortedBy { it.sortIndex }.mapIndexed { index, rule ->
+            rule.copy(
+                id = claimUniqueRuleId(seen, rule.id, "gender"),
+                name = rule.name.trim(),
+                sortIndex = index,
+            )
         }
+        return set.copy(rules = ordered)
     }
 
     // ---- 编码 ---------------------------------------------------------------
@@ -265,17 +314,16 @@ class RulesRepository(private val directory: File) {
         try {
             Files.copy(target.toPath(), corrupt.toPath(), REPLACE_EXISTING)
         } catch (copyError: Exception) {
-            throw RulesStoreException("${target.name} 已损坏，且无法保存恢复副本", copyError)
+            throw RulesStoreException("规则文件已损坏，且无法保存恢复副本", copyError)
         }
-        throw RulesStoreException("${target.name} 已损坏，原文件保留，副本见 ${corrupt.name}", cause)
+        throw RulesStoreException("规则文件已损坏，原文件已保留；可在「设置 → 备份与数据」中恢复备份", cause)
     }
 
-    private fun schemaOf(root: JSONObject, name: String): Int {
-        if (!root.has("schema")) return 1
+    private fun checkSchema(root: JSONObject, name: String) {
         val schema = root.optInt("schema", -1)
-        if (schema < 1) throw RulesStoreException("$name 的 schema 无效")
-        if (schema > SCHEMA) throw RulesStoreException("$name 来自更新版本（schema $schema），当前仅支持 $SCHEMA")
-        return schema
+        if (schema != SCHEMA) {
+            throw RulesStoreException("$name 的 schema 不兼容（读取到 $schema，当前仅支持 $SCHEMA）")
+        }
     }
 
     /** 非对象条目视为结构损坏：静默跳过会在下次保存时把它们永久丢掉。 */
@@ -290,26 +338,14 @@ class RulesRepository(private val directory: File) {
     }
 
     private fun writeAtomically(name: String, root: JSONObject) {
-        val target = File(directory, name)
-        val backup = File(directory, "$name.bak")
-        directory.mkdirs()
-        val temp = File.createTempFile("$name.", ".tmp", directory)
         try {
-            java.io.FileOutputStream(temp).use { it.write(root.toString(2).toByteArray(Charsets.UTF_8)); it.fd.sync() }
-            val verified = JSONObject(temp.readText())
-            check(verified.optInt("schema") == SCHEMA && verified.optJSONArray("items") != null) {
-                "临时文件校验失败"
-            }
-            if (target.exists()) Files.copy(target.toPath(), backup.toPath(), REPLACE_EXISTING)
-            try {
-                Files.move(temp.toPath(), target.toPath(), REPLACE_EXISTING, ATOMIC_MOVE)
-            } catch (_: AtomicMoveNotSupportedException) {
-                Files.move(temp.toPath(), target.toPath(), REPLACE_EXISTING)
-            }
+            AtomicFiles.writeText(
+                target = File(directory, name),
+                text = root.toString(2),
+                backupFile = File(directory, "$name.bak"),
+            )
         } catch (error: Exception) {
             throw RulesStoreException("无法保存 $name：${error.message}", error)
-        } finally {
-            temp.delete()
         }
     }
 
@@ -319,8 +355,6 @@ class RulesRepository(private val directory: File) {
         const val SCHEMA = 2
         const val ROLES_FILE = "roles.json"
         const val REPLACEMENTS_FILE = "replacements.json"
+        const val GENDER_HINTS_FILE = "gender-hints.json"
     }
 }
-
-private inline fun <T> List<T>.reindexed(transform: (T, Int) -> T): List<T> =
-    mapIndexed { index, item -> transform(item, index) }

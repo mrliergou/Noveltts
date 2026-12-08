@@ -1,5 +1,6 @@
 package app.noveltts.data.voicepack
 
+import app.noveltts.domain.toHexLower
 import java.io.File
 import java.security.MessageDigest
 
@@ -37,8 +38,7 @@ object OriginalPackParser {
         digest.update(configBytes)
         digest.update(0.toByte())
         digest.update(enginesBytes)
-        val hash = digest.digest().joinToString("") { "%02x".format(it) }
-        return "vp-" + hash.take(16)
+        return "vp-" + digest.digest().toHexLower(8)
     }
 
     fun parse(

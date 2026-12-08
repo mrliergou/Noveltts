@@ -2,19 +2,19 @@ package app.noveltts.ui
 
 import android.app.Application
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import app.noveltts.data.cache.AudioCache
 import app.noveltts.data.cache.CacheManager
-import app.noveltts.data.cache.CacheUsage
 import app.noveltts.ui.common.formatSize
 import java.io.File
 
 internal class CacheOperations(
     private val application: Application,
     private val scope: kotlinx.coroutines.CoroutineScope,
-    private val _uiState: UiStateAccess<CacheUiState>,
-
+    private val _uiState: MutableStateFlow<MainUiState>,
 ) {
 
     fun refreshCacheUsage() {
@@ -23,8 +23,6 @@ internal class CacheOperations(
             _uiState.update { it.copy(cacheBytes = usage.bytes, cacheFileCount = usage.fileCount, cacheHits = AudioCache.metrics(File(cacheDirectory(), AudioCache.DIR_NAME)).hits, cacheMisses = AudioCache.metrics(File(cacheDirectory(), AudioCache.DIR_NAME)).misses) }
         }
     }
-
-    suspend fun cacheUsage(): CacheUsage = withContext(Dispatchers.IO) { CacheManager.stats(cacheDirectory()) }
 
     fun clearCache() {
         scope.launch {

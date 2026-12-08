@@ -27,7 +27,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import app.noveltts.data.config.ProfileSwitchPreview
 import app.noveltts.data.config.ReadingProfile
-import app.noveltts.ui.SettingsUiState
+import app.noveltts.ui.MainUiState
 import app.noveltts.ui.MainViewModel
 import app.noveltts.ui.common.Badge
 import app.noveltts.ui.common.ConfirmDialog
@@ -42,7 +42,7 @@ import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun ReadingProfilesSection(state: SettingsUiState, viewModel: MainViewModel) {
+internal fun ReadingProfilesSection(state: MainUiState, viewModel: MainViewModel) {
     var name by rememberSaveable { mutableStateOf("") }
     var message by remember { mutableStateOf<String?>(null) }
     var preview by remember { mutableStateOf<ProfileSwitchPreview?>(null) }
@@ -123,7 +123,7 @@ internal fun ReadingProfilesSection(state: SettingsUiState, viewModel: MainViewM
 }
 
 @Composable
-internal fun VoiceRemappingFields(missing: List<String>, hints: Map<String, String>, state: SettingsUiState,
+internal fun VoiceRemappingFields(missing: List<String>, hints: Map<String, String>, state: MainUiState,
     viewModel: MainViewModel, mapping: Map<String, String>, enabled: Boolean = true, onSelect: (String, String) -> Unit) {
     if (missing.isEmpty()) return
     SectionTitle("缺失音色")

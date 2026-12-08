@@ -7,7 +7,6 @@ import app.noveltts.domain.VoiceId
  * 把已安装语音包转换为稳定、可用于 Android Voice 的系统音色名。
  *
  * 系统音色名使用 `noveltts:<packId>:<engineCode>:<voiceCode>`。
- * [VoiceId] 只生成主身份，查询精确匹配；后缀保持稳定，不依赖显示名。
  */
 class VoiceRegistry(
     context: Context,
@@ -24,10 +23,10 @@ class VoiceRegistry(
 
     fun packs(): List<VoicePack> = store.installed()
 
-    fun voices(licenseConfigured: Boolean, localEnginePackage: String = ""): List<VoiceDescriptor> = buildList {
+    fun voices(licenseConfigured: Boolean): List<VoiceDescriptor> = buildList {
         val installed = packs()
         installed.forEach { pack ->
-            if (pack.format == VoicePackFormat.LEGACY_JSON) return@forEach
+            val packDir = store.directoryOf(pack.id)
             val account = pack.connection?.takeIf { it.auth != "none" }?.let { accounts.stamp(pack.id, it) }
             val needsAccount = pack.connection?.auth?.let { it != "none" } == true && account == null
             pack.voices.forEach { voice ->
@@ -39,31 +38,21 @@ class VoiceRegistry(
                     pack.format == VoicePackFormat.ONLINE_YAML -> voice.param
                     else -> voice.code
                 }
-                val modelDir = when (engineCode) {
-                    "microsoft" -> embeddedModelDirectory(store.directoryOf(pack.id), voice.code)
-                    else -> null
-                }
                 val licenseRequired = engineCode == "microsoft"
+                val modelDir = if (licenseRequired) embeddedModelDirectory(packDir, voice.code) else null
+                val packLicense = if (licenseRequired) embeddedLicenseFile(packDir, modelDir) else null
                 val modelReady = !licenseRequired || modelDir?.isDirectory == true
-                // android-<包名> 的桥接引擎只有设置里配了同一个包名时才真的能合成，
-                // 否则会在合成时报 BAD_REQUEST；这里提前把原因显示给用户。
-                val bridgePackage = if (engineCode.startsWith(LOCAL_ENGINE_PREFIX)) {
-                    engineCode.removePrefix(LOCAL_ENGINE_PREFIX)
-                } else {
-                    null
-                }
-                val bridgeReady = bridgePackage == null ||
-                    (localEnginePackage.isNotBlank() && bridgePackage == localEnginePackage)
+                val hasLicense = !licenseRequired || packLicense != null || licenseConfigured
                 val status = if (voice.isOnline) OnlineVoiceAccess.status(pack, account, voice.code) else null
-                val usable = status != 401 && status != 403 && status != OnlineVoiceAccess.PROBE_FAILED && !needsAccount && modelReady && (!licenseRequired || licenseConfigured) && bridgeReady
+                val usable = status != 401 && status != 403 && status != OnlineVoiceAccess.PROBE_FAILED &&
+                    !needsAccount && modelReady && hasLicense
                 val reason = when {
                     status == 401 -> "登录已失效，请重新连接"
-                    status == 403 -> "服务拒绝此账号或音色，检查权限后重试"
-                    status == OnlineVoiceAccess.PROBE_FAILED -> "本次音色测试失败，可在包内复测"
+                    status == 403 -> "服务拒绝此账号或音色，请检查权限"
+                    status == OnlineVoiceAccess.PROBE_FAILED -> "音色测试未通过，可在包内复测"
                     needsAccount -> "请在语音包页连接服务账号"
                     !modelReady -> "离线模型目录缺失"
-                    licenseRequired && !licenseConfigured -> "需要 Microsoft Embedded Speech 许可证"
-                    !bridgeReady -> "需要在设置里把本地引擎配置为 " + bridgePackage
+                    !hasLicense -> "缺少离线许可证（可在包内放 license.txt 或在设置中填写）"
                     else -> null
                 }
                 add(
@@ -86,11 +75,14 @@ class VoiceRegistry(
                         licenseRequired = licenseRequired,
                         usable = usable,
                         modelDirectory = modelDir,
+                        licenseFile = packLicense,
                         unusableReason = reason,
                         contentRevision = pack.contentRevision,
                         connection = pack.connection,
                         accountStamp = account,
-                        styles = voice.styles, style = voice.style, onlineStatus = status,
+                        styles = voice.styles,
+                        style = voice.style,
+                        onlineStatus = status,
                         providerVoiceId = providerId,
                     ),
                 )
@@ -111,45 +103,36 @@ class VoiceRegistry(
                     stamp == null -> "请在在线服务页填写 API Key"
                     status == 401 -> "Key 已失效，请重新连接"
                     status == 403 -> "服务拒绝此音色或账号，请检查权限"
-                    status == OnlineVoiceAccess.PROBE_FAILED -> "本次音色测试失败，可重新测试"
+                    status == OnlineVoiceAccess.PROBE_FAILED -> "音色测试未通过，可重新测试"
                     else -> null
                 }
-                add(VoiceDescriptor(systemName(service.id, service.provider, voice.id), service.id, service.name,
-                    service.provider, voice.id, voice.remoteId, "${voice.name} · ${service.name}", voice.locale,
-                    -1, true, 24000, voice.speed, voice.pitch, voice.volume, "MiMo 预置音色；支持风格指令与本地语速/音调调节", false, reason == null, null,
-                    unusableReason = reason, contentRevision = service.revision, userEnabled = service.enabled && voice.enabled,
-                    connection = connection, accountStamp = stamp, providerVoiceId = voice.remoteId,
-                    onlineStatus = status, serviceId = service.id, speechInstruction = voice.instruction))
+                add(
+                    VoiceDescriptor(
+                        systemName(service.id, service.provider, voice.id), service.id, service.name,
+                        service.provider, voice.id, voice.remoteId, "${voice.name} · ${service.name}", voice.locale,
+                        voice.gender, true, 24000, voice.speed, voice.pitch, voice.volume,
+                        "MiMo 预置音色；支持风格指令与本地语速调节", false, reason == null, null,
+                        unusableReason = reason, contentRevision = service.revision, userEnabled = service.enabled && voice.enabled,
+                        connection = connection, accountStamp = stamp, providerVoiceId = voice.remoteId,
+                        onlineStatus = status, serviceId = service.id, speechInstruction = voice.instruction,
+                    ),
+                )
             }
         }
-        }.let { voices ->
-            val overrides = runCatching { VoiceOverrides(appContext).load() }
-            val values = overrides.getOrNull()
-            val settings = app.noveltts.data.settings.SettingsStore(appContext)
-            val packSpeed = settings.packSpeedMultiplier
-            val serviceSpeed = settings.onlineServiceSpeedMultiplier
-            voices.map { raw ->
-                // Service presets own their parameters and enable state; legacy pack overrides cannot shadow them.
-                val applied = if (raw.serviceId != null || values == null) raw else values[raw.systemName]?.apply(raw) ?: raw
-                val multiplier = if (applied.serviceId != null) serviceSpeed else packSpeed
-                if (kotlin.math.abs(multiplier - 1f) < 0.005f) applied
-                else applied.copy(defaultSpeed = app.noveltts.engine.api.SynthesisParameters.rate(applied.defaultSpeed * multiplier))
-            }
-        }.sortedWith(compareByDescending<VoiceDescriptor> { it.favorite }.thenBy { it.isOnline }.thenBy { it.displayName })
-
-    fun find(
-        voiceId: String?,
-        licenseConfigured: Boolean,
-        localEnginePackage: String = "",
-    ): VoiceDescriptor? {
-        if (voiceId.isNullOrBlank()) return null
-        return voices(licenseConfigured, localEnginePackage).firstOrNull { it.systemName == voiceId }
-    }
+    }.let { voices ->
+        val values = runCatching { VoiceOverrides(appContext).load() }.getOrNull()
+        val settings = app.noveltts.data.settings.SettingsStore(appContext)
+        val packSpeed = settings.packSpeedMultiplier
+        val serviceSpeed = settings.onlineServiceSpeedMultiplier
+        voices.map { raw ->
+            val applied = if (raw.serviceId != null || values == null) raw else values[raw.systemName]?.apply(raw) ?: raw
+            val multiplier = if (applied.serviceId != null) serviceSpeed else packSpeed
+            if (kotlin.math.abs(multiplier - 1f) < 0.005f) applied
+            else applied.copy(defaultSpeed = app.noveltts.engine.api.SynthesisParameters.rate(applied.defaultSpeed * multiplier))
+        }
+    }.sortedWith(compareByDescending<VoiceDescriptor> { it.favorite }.thenBy { it.isOnline }.thenBy { it.displayName })
 
     companion object {
-        /** 桥接给本地系统 TTS 引擎的引擎代码前缀，与 EngineManager 保持一致。 */
-        private const val LOCAL_ENGINE_PREFIX = "android-"
-
         fun systemName(packId: String, engineCode: String, voiceCode: String): String =
             VoiceId.create(packId, engineCode, voiceCode)
     }

@@ -10,6 +10,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import app.noveltts.data.voicepack.*
 import app.noveltts.ui.MainViewModel
+import app.noveltts.ui.common.FilterChipRow
+import app.noveltts.ui.common.voiceGenderLabel
 import kotlinx.coroutines.launch
 
 @Composable
@@ -23,6 +25,7 @@ internal fun VoiceOverrideEditor(voice: VoiceDescriptor, original: VoiceOverride
     val base = viewModel.uiState.value.packs.firstOrNull { it.id == voice.packId }?.voices?.firstOrNull {
         it.code == voice.voiceCode && it.engineCode == voice.engineCode
     }
+    var gender by rememberSaveable(voice.systemName) { mutableStateOf(original?.gender) }
     var style by rememberSaveable(voice.systemName) { mutableStateOf(original?.style) }
     var error by remember { mutableStateOf<String?>(null) }
     var saving by remember { mutableStateOf(false) }
@@ -30,6 +33,13 @@ internal fun VoiceOverrideEditor(voice: VoiceDescriptor, original: VoiceOverride
     AlertDialog(onDismissRequest = { if (!saving) onDismiss() }, title = { Text("音色配置") }, text = {
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(voice.displayName)
+            Text("声音分类", style = MaterialTheme.typography.titleSmall)
+            FilterChipRow(listOf(1 to "男声", 2 to "女声", -1 to "未标注"),
+                (gender ?: base?.gender)?.takeIf { it == 1 || it == 2 } ?: -1, { gender = it }, enabled = !saving)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("来源：${voiceGenderLabel(base?.gender ?: -1)}", style = MaterialTheme.typography.bodySmall)
+                if (gender != null) TextButton(onClick = { gender = null }, enabled = !saving) { Text("恢复来源标签") }
+            }
             voice.connection?.let { cfg ->
                 val prosody = cfg.auth == "azure-key" || cfg.auth == "baidu-token"
                 val rateMode = if (prosody || "{rate}" in cfg.fields.values) "服务支持" else "本地无变调处理"
@@ -69,7 +79,7 @@ internal fun VoiceOverrideEditor(voice: VoiceDescriptor, original: VoiceOverride
     }, confirmButton = {
         TextButton(enabled = !saving, onClick = {
             fun parse(value: String): Float? = if (value.isBlank()) null else requireNotNull(value.toFloatOrNull()) { "请输入有效倍率，或留空继承" }
-            val draft = runCatching { VoiceOverride(alias.trim().ifEmpty { null }, favorite, enabled, parse(rate), parse(pitch), parse(volume), style).also { it.validate() } }
+            val draft = runCatching { VoiceOverride(alias.trim().ifEmpty { null }, favorite, enabled, parse(rate), parse(pitch), parse(volume), style, gender).also { it.validate() } }
             draft.onFailure { error = it.message }.onSuccess { value ->
                 saving = true
                 scope.launch {

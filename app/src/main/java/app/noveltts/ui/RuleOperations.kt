@@ -3,7 +3,8 @@ package app.noveltts.ui
 import android.net.Uri
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
@@ -18,6 +19,10 @@ import app.noveltts.data.config.RuleMutations
 import app.noveltts.data.config.RulesImportApplyResult
 import app.noveltts.data.config.RulesRepository
 import app.noveltts.data.config.RulesStoreException
+import app.noveltts.domain.GenderHintMatch
+import app.noveltts.domain.GenderHintMatcher
+import app.noveltts.domain.GenderHintRule
+import app.noveltts.domain.GenderHintSet
 import app.noveltts.domain.ReplacementScope
 import app.noveltts.domain.RoleMatchScope
 import app.noveltts.domain.ReplacementRule
@@ -31,10 +36,11 @@ import app.noveltts.domain.RuleValidation
 
 internal class RuleOperations(
     private val scope: kotlinx.coroutines.CoroutineScope,
-    private val _uiState: UiStateAccess<RulesUiState>,
+    private val _uiState: MutableStateFlow<MainUiState>,
     private val preferences: android.content.SharedPreferences,
     private val rulesRepository: RulesRepository,
     private val refreshPreview: () -> Unit,
+    private val refreshGenderHints: (GenderHintSet) -> Unit,
     private val files: ConfigurationFiles,
 ) {
     private val ruleWriteMutex = Mutex()
@@ -43,22 +49,8 @@ internal class RuleOperations(
     }
     private fun writeJsonTo(uri: Uri, json: String) = files.writeJsonTo(uri, json)
     private fun readImportText(uri: Uri) = files.readImportText(uri)
-    suspend fun saveConfiguredRole(rule: RoleRule, isNew: Boolean, expected: RoleRule? = null): Result<RoleRule> = scope.async {
-        runCatching {
-            check(_uiState.value.rolesLoadError == null) { "角色规则文件无法读取，请先恢复" }
-            withContext(Dispatchers.Default) { RuleValidation.roleError(rule) }?.let { error(it) }
-            if (isNew) require(rule.voiceIds.all { id -> _uiState.value.usableVoices.any { it.systemName == id } }) {
-                "请选择可用音色"
-            }
-            val saved = withContext(Dispatchers.IO) { rulesRepository.upsertRole(rule, requireUniqueName = isNew, expected = expected) }
-            _uiState.update { it.copy(roleGroups = saved.groups, roles = saved.items,
-                statusMessage = "角色规则「${rule.name}」已保存") }
-            refreshPreview()
-            saved.items.first { it.id == rule.id }
-        }
-    }.await()
 
-    fun removeRolePreservingReplacements(roleId: String): Result<String> = runCatching {
+    private fun removeRolePreservingReplacements(roleId: String): Result<String> = runCatching {
         val (saved, role, linked) = rulesRepository.withConfigurationLock {
             val current = rulesRepository.loadRoles()
             val role = current.items.firstOrNull { it.id == roleId } ?: error("角色不存在")
@@ -93,6 +85,7 @@ internal class RuleOperations(
         _uiState.update { it.copy(roleGroups = saved.groups, roles = saved.items,
             statusMessage = "角色规则「${rule.name}」已保存") }
         refreshPreview()
+        refreshGenderHints(_uiState.value.genderHints)
         return true
     }
 
@@ -153,21 +146,30 @@ internal class RuleOperations(
         }
     }
 
+    fun toggleReplacementGroupItems(groupId: String, enabled: Boolean) = enqueueRuleChange {
+        mutateReplacements(if (enabled) "组内规则已全部启用" else "组内规则已全部停用") { current ->
+            check(current.groups.any { it.id == groupId }) { "分组已删除，请刷新后重试" }
+            current.copy(
+                groups = current.groups.map { if (it.id == groupId && enabled) it.copy(enabled = true) else it },
+                items = current.items.map { if (it.groupId == groupId) it.copy(enabled = enabled) else it },
+            )
+        }
+    }
+
     fun testReplacements(text: String, draft: ReplacementRule? = null, includeSaved: Boolean = true): String {
         val state = _uiState.value
         val rules = if (draft == null) state.replacements else
             (if (includeSaved) state.replacements.filterNot { it.id == draft.id } else emptyList()) +
                 draft.copy(enabled = if (includeSaved) draft.enabled else true)
         val result = app.noveltts.domain.RuleRuntime.preview { TextPipeline.build(
-        text = text,
-        narratorVoiceId = null,
-        dialogueVoiceId = null,
-        roles = state.roles,
-        replacements = rules,
-        filterPurePunctuation = false,
-        roleGroups = state.roleGroups,
-        replacementGroups = if (includeSaved) state.replacementGroups else emptyList(),
-    ) }
+            text = text,
+            builtInRoles = app.noveltts.domain.BuiltInRoleSettings(),
+            roles = state.roles,
+            replacements = rules,
+            filterPurePunctuation = false,
+            roleGroups = state.roleGroups,
+            replacementGroups = if (includeSaved) state.replacementGroups else emptyList(),
+        ) }
         return buildString {
             append(result.segments.joinToString("\n") { it.text })
             result.replacements.forEach { append("\n${it.ruleName}：${it.before} → ${it.after}") }
@@ -176,36 +178,35 @@ internal class RuleOperations(
     }
 
     fun rememberRoleDraft(rule: RoleRule, newGroupName: String, fields: Map<String, String>, expected: RoleRule?) {
-        runCatching { rulesRepository.withConfigurationLock { preferences.edit().putString("roleDraft", RuleDrafts.encodeRole(rule, _uiState.value.roleGroups, newGroupName, fields, expected))
-            .putString("roleDraftGroup", newGroupName).apply() } }
+        runCatching { rulesRepository.withConfigurationLock { preferences.edit().putString("roleDraft", RuleDrafts.encodeRole(rule, _uiState.value.roleGroups, newGroupName, fields, expected)).apply() } }
             .onFailure { error -> _uiState.update { it.copy(statusMessage = "草稿保存失败：${error.message}") } }
     }
 
     fun rememberReplacementDraft(rule: ReplacementRule, newGroupName: String, fields: Map<String, String>, expected: ReplacementRule?) {
-        runCatching { rulesRepository.withConfigurationLock { preferences.edit().putString("replacementDraft", RuleDrafts.encodeReplacement(rule, _uiState.value.replacementGroups, newGroupName, fields, expected))
-            .putString("replacementDraftGroup", newGroupName).apply() } }
+        runCatching { rulesRepository.withConfigurationLock { preferences.edit().putString("replacementDraft", RuleDrafts.encodeReplacement(rule, _uiState.value.replacementGroups, newGroupName, fields, expected)).apply() } }
             .onFailure { error -> _uiState.update { it.copy(statusMessage = "草稿保存失败：${error.message}") } }
     }
 
     fun roleDraft(): RuleEditorDraft<RoleRule>? = rulesRepository.withConfigurationLock { runCatching {
         val text = preferences.getString("roleDraft", null) ?: return@withConfigurationLock null
-        RuleDrafts.readRole(text, preferences.getString("roleDraftGroup", "").orEmpty())
+        RuleDrafts.readRole(text)
     }.onFailure { _uiState.update { it.copy(statusMessage = "角色草稿无法读取，原数据已保留") } }.getOrNull() }
 
     fun replacementDraft(): RuleEditorDraft<ReplacementRule>? = rulesRepository.withConfigurationLock { runCatching {
         val text = preferences.getString("replacementDraft", null) ?: return@withConfigurationLock null
-        RuleDrafts.readReplacement(text, preferences.getString("replacementDraftGroup", "").orEmpty())
+        RuleDrafts.readReplacement(text)
     }.onFailure { _uiState.update { it.copy(statusMessage = "替换草稿无法读取，原数据已保留") } }.getOrNull() }
 
     fun clearRuleDraft(kind: RulesKind) {
         val key = if (kind == RulesKind.ROLE) "roleDraft" else "replacementDraft"
-        rulesRepository.withConfigurationLock { preferences.edit().remove(key).remove(key + "Group").apply() }
+        rulesRepository.withConfigurationLock { preferences.edit().remove(key).apply() }
     }
 
     private fun mutateRoles(message: String, change: (RuleSet<RoleRule>) -> RuleSet<RoleRule>): Boolean = try {
         val saved = RuleMutations(rulesRepository).roles(change)
         _uiState.update { it.copy(roleGroups = saved.groups, roles = saved.items, statusMessage = message) }
         refreshPreview()
+        refreshGenderHints(_uiState.value.genderHints)
         true
     } catch (error: Exception) {
         _uiState.update { it.copy(statusMessage = "保存失败：${error.message}") }
@@ -222,46 +223,61 @@ internal class RuleOperations(
         false
     }
 
-    fun saveRoleGroup(group: RuleGroup) {
-        val base = _uiState.value.roleGroups.firstOrNull { it.id == group.id }
-        enqueueRuleChange { mutateRoles("角色分组已保存") { RuleMutations.saveGroup(it, group, base) } }
-    }
-
-    fun deleteRoleGroup(group: RuleGroup) = enqueueRuleChange {
-        mutateRoles("分组已删除，规则已移到默认分组") { current ->
-            check(group.id != RuleGroup.DEFAULT_ID) { "默认分组不能删除" }
-            current.copy(groups = current.groups.filterNot { it.id == group.id }, items = current.items.map {
-                if (it.groupId == group.id) it.copy(groupId = RuleGroup.DEFAULT_ID) else it
-            })
+    fun saveGroup(kind: RulesKind, group: RuleGroup) {
+        when (kind) {
+            RulesKind.ROLE -> {
+                val base = _uiState.value.roleGroups.firstOrNull { it.id == group.id }
+                enqueueRuleChange { mutateRoles("角色分组已保存") { RuleMutations.saveGroup(it, group, base) } }
+            }
+            RulesKind.REPLACEMENT -> {
+                val base = _uiState.value.replacementGroups.firstOrNull { it.id == group.id }
+                enqueueRuleChange { mutateReplacements("替换分组已保存") { RuleMutations.saveGroup(it, group, base) } }
+            }
         }
     }
 
-    fun saveReplacementGroup(group: RuleGroup) {
-        val base = _uiState.value.replacementGroups.firstOrNull { it.id == group.id }
-        enqueueRuleChange { mutateReplacements("替换分组已保存") { RuleMutations.saveGroup(it, group, base) } }
-    }
-
-    fun deleteReplacementGroup(group: RuleGroup) = enqueueRuleChange {
-        mutateReplacements("分组已删除，规则已移到默认分组") { current ->
-            check(group.id != RuleGroup.DEFAULT_ID) { "默认分组不能删除" }
-            current.copy(groups = current.groups.filterNot { it.id == group.id }, items = current.items.map {
-                if (it.groupId == group.id) it.copy(groupId = RuleGroup.DEFAULT_ID) else it
-            })
+    fun deleteGroup(kind: RulesKind, group: RuleGroup) = enqueueRuleChange {
+        check(group.id != RuleGroup.DEFAULT_ID) { "默认分组不能删除" }
+        val message = "分组已删除，规则已移到默认分组"
+        when (kind) {
+            RulesKind.ROLE -> mutateRoles(message) { current ->
+                current.copy(
+                    groups = current.groups.filterNot { it.id == group.id },
+                    items = current.items.map { if (it.groupId == group.id) it.copy(groupId = RuleGroup.DEFAULT_ID) else it },
+                )
+            }
+            RulesKind.REPLACEMENT -> mutateReplacements(message) { current ->
+                current.copy(
+                    groups = current.groups.filterNot { it.id == group.id },
+                    items = current.items.map { if (it.groupId == group.id) it.copy(groupId = RuleGroup.DEFAULT_ID) else it },
+                )
+            }
         }
     }
 
-    fun moveRole(ruleId: String, targetGroupId: String, targetIndex: Int) {
-        val ordered = _uiState.value.roles.filter { it.groupId == targetGroupId }.sortedBy { it.sortIndex }
-        val anchor = RuleMutations.anchor(ordered.map { it.id }, ruleId, targetIndex) ?: return
-        enqueueRuleChange { mutateRoles("角色顺序已保存") { RuleMutations.move(it, ruleId, targetGroupId, anchor.id, anchor.after,
-            RoleRule::id, RoleRule::groupId, RoleRule::sortIndex) { item, group, rank -> item.copy(groupId = group, sortIndex = rank) } } }
-    }
-
-    fun moveReplacement(ruleId: String, targetGroupId: String, targetIndex: Int) {
-        val ordered = _uiState.value.replacements.filter { it.groupId == targetGroupId }.sortedBy { it.sortIndex }
-        val anchor = RuleMutations.anchor(ordered.map { it.id }, ruleId, targetIndex) ?: return
-        enqueueRuleChange { mutateReplacements("替换顺序已保存") { RuleMutations.move(it, ruleId, targetGroupId, anchor.id, anchor.after,
-            ReplacementRule::id, ReplacementRule::groupId, ReplacementRule::sortIndex) { item, group, rank -> item.copy(groupId = group, sortIndex = rank) } } }
+    fun moveRule(kind: RulesKind, ruleId: String, targetGroupId: String, targetIndex: Int) {
+        when (kind) {
+            RulesKind.ROLE -> {
+                val ordered = _uiState.value.roles.filter { it.groupId == targetGroupId }.sortedBy { it.sortIndex }
+                val anchor = RuleMutations.anchor(ordered.map { it.id }, ruleId, targetIndex) ?: return
+                enqueueRuleChange {
+                    mutateRoles("角色顺序已保存") {
+                        RuleMutations.move(it, ruleId, targetGroupId, anchor.id, anchor.after,
+                            RoleRule::id, RoleRule::groupId, RoleRule::sortIndex) { item, group, rank -> item.copy(groupId = group, sortIndex = rank) }
+                    }
+                }
+            }
+            RulesKind.REPLACEMENT -> {
+                val ordered = _uiState.value.replacements.filter { it.groupId == targetGroupId }.sortedBy { it.sortIndex }
+                val anchor = RuleMutations.anchor(ordered.map { it.id }, ruleId, targetIndex) ?: return
+                enqueueRuleChange {
+                    mutateReplacements("替换顺序已保存") {
+                        RuleMutations.move(it, ruleId, targetGroupId, anchor.id, anchor.after,
+                            ReplacementRule::id, ReplacementRule::groupId, ReplacementRule::sortIndex) { item, group, rank -> item.copy(groupId = group, sortIndex = rank) }
+                    }
+                }
+            }
+        }
     }
 
     fun rulesExportJson(): String = RulesImport.exportRoles(RuleSet(_uiState.value.roleGroups, _uiState.value.roles))
@@ -295,11 +311,9 @@ internal class RuleOperations(
     suspend fun prepareReplacementImport(uri: Uri): Result<RulesImportPreview<ReplacementRule>> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val text = readImportText(uri)
-                rulesRepository.withConfigurationLock {
-                    val current = rulesRepository.loadReplacements()
-                    RulesImport.previewReplacements(text, current.groups, current.items)
-                }
+                val text = files.readReplacementImportText(uri)
+                val current = rulesRepository.loadReplacements()
+                RulesImport.previewReplacements(text, current.groups, current.items, sourceName = files.importFileName(uri))
             }
         }
 
@@ -310,6 +324,7 @@ internal class RuleOperations(
             _uiState.update { it.copy(roleGroups = saved.groups, roles = saved.items,
                 statusMessage = "导入完成，当前共 ${saved.items.size} 条角色规则") }
             refreshPreview()
+            refreshGenderHints(_uiState.value.genderHints)
         }
         result
     } }
@@ -319,7 +334,7 @@ internal class RuleOperations(
         if (result is RulesImportApplyResult.Applied) {
             val saved = result.configuration
             _uiState.update { it.copy(replacementGroups = saved.groups, replacements = saved.items,
-                statusMessage = "导入完成，当前共 ${saved.items.size} 条替换规则") }
+                statusMessage = result.report.summary) }
             refreshPreview()
         }
         result
@@ -356,6 +371,71 @@ internal class RuleOperations(
     private fun voiceName(voiceId: String?): String {
         if (voiceId.isNullOrBlank()) return "未选择音色"
         return _uiState.value.voices.firstOrNull { it.systemName == voiceId }?.displayName ?: voiceId
+    }
+
+    fun saveGenderHintRule(rule: GenderHintRule, expected: GenderHintRule? = null): Boolean {
+        RuleValidation.genderRuleError(rule)?.let { error ->
+            _uiState.update { it.copy(statusMessage = error) }; return false
+        }
+        val loadError = _uiState.value.genderHintsLoadError
+        if (loadError != null) {
+            _uiState.update { it.copy(statusMessage = "性别提示规则文件无法读取，已阻止保存：$loadError") }
+            return false
+        }
+        val saved = try {
+            rulesRepository.upsertGenderHint(rule, expected = expected)
+        } catch (error: Exception) {
+            _uiState.update { it.copy(statusMessage = "性别提示规则保存失败：${error.message}") }
+            return false
+        }
+        _uiState.update { it.copy(genderHints = saved, genderHintsLoadError = null, statusMessage = "性别提示规则「${rule.name}」已保存") }
+        refreshGenderHints(saved)
+        return true
+    }
+
+    fun deleteGenderHintRule(id: String) = enqueueRuleChange {
+        mutateGenderHints("性别提示规则已删除") { rulesRepository.deleteGenderHint(id) }
+    }
+
+    fun toggleGenderHintRule(id: String, enabled: Boolean) = enqueueRuleChange {
+        mutateGenderHints("性别提示规则状态已保存") { rulesRepository.toggleGenderHint(id, enabled) }
+    }
+
+    fun moveGenderHintRule(id: String, delta: Int) = enqueueRuleChange {
+        mutateGenderHints("性别提示规则顺序已保存") { rulesRepository.moveGenderHint(id, delta) }
+    }
+
+    fun setBuiltinGenderHintEnabled(enabled: Boolean) = enqueueRuleChange {
+        mutateGenderHints(if (enabled) "已启用默认兜底规则" else "已停用默认兜底规则") {
+            rulesRepository.setBuiltinGenderHintEnabled(enabled)
+        }
+    }
+
+    fun restoreDefaultGenderHints() = enqueueRuleChange {
+        mutateGenderHints("已恢复默认兜底规则") { rulesRepository.setBuiltinGenderHintEnabled(true) }
+    }
+
+    fun resetCorruptGenderHints() = enqueueRuleChange {
+        mutateGenderHints("已重置性别提示规则为默认配置") { rulesRepository.saveGenderHints(GenderHintSet()) }
+    }
+
+    fun testGenderHint(names: List<String>, draft: GenderHintRule? = null): GenderHintMatch? {
+        val current = _uiState.value.genderHints
+        val effective = if (draft == null) current else {
+            val replaced = current.rules.filterNot { it.id == draft.id } + draft.copy(enabled = true)
+            current.copy(rules = replaced)
+        }
+        return GenderHintMatcher.resolve(names, effective)
+    }
+
+    private fun mutateGenderHints(message: String, change: () -> GenderHintSet) {
+        try {
+            val saved = change()
+            _uiState.update { it.copy(genderHints = saved, genderHintsLoadError = null, statusMessage = message) }
+            refreshGenderHints(saved)
+        } catch (error: Exception) {
+            _uiState.update { it.copy(statusMessage = "保存失败：${error.message}") }
+        }
     }
 
     private companion object {

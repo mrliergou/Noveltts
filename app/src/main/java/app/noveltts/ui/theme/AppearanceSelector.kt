@@ -96,9 +96,7 @@ fun AppearanceSelector(
                 Column(Modifier.weight(1f)) {
                     Text(ThemeColor.SYSTEM.label, style = MaterialTheme.typography.bodyLarge)
                     Text(
-                        if (dynamicSupported) "使用系统提供的壁纸配色"
-                        else if (themeColor == ThemeColor.SYSTEM) "需要 Android 12 及以上；当前使用青绿，已保留选择"
-                        else "需要 Android 12 及以上",
+                        if (dynamicSupported) "使用系统提供的壁纸配色" else "需 Android 12 及以上系统",
                         style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
                     )
                 }

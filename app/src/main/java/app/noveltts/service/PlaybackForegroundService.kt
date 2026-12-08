@@ -154,7 +154,6 @@ class PlaybackForegroundService : Service() {
     }
 
     companion object {
-        const val EXTRA_NETWORK = "network"
         private const val CHANNEL_ID = "playback"
         private const val NOTIFICATION_ID = 1001
         private const val WAKE_LOCK_TAG = "NovelTTS:playback"

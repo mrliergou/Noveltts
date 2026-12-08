@@ -9,3 +9,8 @@ internal fun JSONObject.stringOrDefault(key: String, fallback: String = ""): Str
 
 internal fun JSONArray.stringOrDefault(index: Int, fallback: String = ""): String =
     if (isNull(index)) fallback else optString(index, fallback)
+
+internal fun JSONObject?.stringMap(maxEntries: Int = 1000, maxValueChars: Int = 160): Map<String, String> =
+    this?.keys()?.asSequence()?.take(maxEntries)
+        ?.associateWith { stringOrDefault(it).take(maxValueChars) }
+        ?: emptyMap()

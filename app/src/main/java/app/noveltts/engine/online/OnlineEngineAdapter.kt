@@ -2,8 +2,13 @@ package app.noveltts.engine.online
 
 import android.content.Context
 import android.media.AudioFormat
+import app.noveltts.data.online.OnlineBudgetGuard
+import app.noveltts.data.online.OnlineServiceStore
+import app.noveltts.data.online.OnlineUsageStore
 import app.noveltts.data.voicepack.OnlineAccounts
 import app.noveltts.data.voicepack.VoiceDescriptor
+import app.noveltts.engine.Category
+import app.noveltts.engine.DiagnosticsLog
 import app.noveltts.engine.EngineAdapter
 import app.noveltts.engine.api.*
 import app.noveltts.engine.edge.Mp3PcmDecoder
@@ -37,28 +42,52 @@ internal class OnlineEngineAdapter(
     private val budgetCheck: (VoiceDescriptor, String?) -> String? = { _, _ -> null },
     private val usageRecord: (VoiceDescriptor, Int, Long) -> Unit = { _, _, _ -> },
 ) : EngineAdapter {
-    constructor(context: Context, engineCode: String) : this(context.cacheDir, engineCode, onlineClient,
-        OnlineAccounts(context)::credential, OnlineAccounts(context)::current, OnlineAccounts(context)::renew,
-        { voice, status -> if (app.noveltts.data.voicepack.OnlineVoiceAccess.record(voice, status))
-            app.noveltts.data.voicepack.VoicePackEvents.notifyChanged(context) }, { BaiduSpeech.installationId(context) },
+    constructor(context: Context, engineCode: String) : this(
+        appContext = context.applicationContext,
+        engineCode = engineCode,
+        accounts = OnlineAccounts(context.applicationContext),
+        serviceStore = OnlineServiceStore(context.applicationContext),
+        usageStore = OnlineUsageStore(context.applicationContext),
+    )
+
+    private constructor(
+        appContext: Context,
+        engineCode: String,
+        accounts: OnlineAccounts,
+        serviceStore: OnlineServiceStore,
+        usageStore: OnlineUsageStore,
+    ) : this(
+        directory = appContext.cacheDir,
+        engineCode = engineCode,
+        client = onlineClient,
+        credential = accounts::credential,
+        accountCurrent = accounts::current,
+        renew = accounts::renew,
+        report = { voice, status ->
+            if (app.noveltts.data.voicepack.OnlineVoiceAccess.record(voice, status)) {
+                app.noveltts.data.voicepack.VoicePackEvents.notifyChanged(appContext)
+            }
+        },
+        baiduClientId = { BaiduSpeech.installationId(appContext) },
         budgetCheck = { voice, secret ->
             val serviceId = voice.serviceId
             if (serviceId == null) null
             else runCatching {
-                val service = app.noveltts.data.online.OnlineServiceStore(context).load().firstOrNull { it.id == serviceId }
+                val service = serviceStore.load().firstOrNull { it.id == serviceId }
                 if (service == null) null
-                else app.noveltts.data.online.OnlineBudgetGuard.checkBeforeSynthesis(
-                    service,
-                    app.noveltts.data.online.OnlineUsageStore(context).today(serviceId),
-                    secret,
-                )
+                else OnlineBudgetGuard.checkBeforeSynthesis(service, usageStore.today(serviceId), secret)
+            }.onFailure {
+                DiagnosticsLog.warn(Category.ENGINE, "在线预算检查失败", it.javaClass.simpleName)
             }.getOrNull()
         },
         usageRecord = { voice, chars, tokens ->
             voice.serviceId?.let { id ->
-                runCatching { app.noveltts.data.online.OnlineUsageStore(context).record(id, chars, tokens) }
+                runCatching { usageStore.record(id, chars, tokens) }.onFailure {
+                    DiagnosticsLog.warn(Category.STORAGE, "在线用量记录失败", it.javaClass.simpleName)
+                }
             }
-        })
+        },
+    )
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val active = mutableSetOf<SynthesisHandle>()
     @Volatile private var closed = false
@@ -244,7 +273,14 @@ internal class OnlineEngineAdapter(
             catch (e: OutOfMemoryError) { fail(SynthesisError.RESOURCE_LIMIT, "在线音频内存不足") }
             catch (e: Exception) {
                 if (cfg.auth == "mimo-key" && !done.get()) request.timing.failure("mimo-exception-${e.javaClass.simpleName}")
-                fail(SynthesisError.NETWORK_FAILED, "在线语音请求、授权或解码失败")
+                val message = when (e) {
+                    is java.net.SocketTimeoutException, is java.io.InterruptedIOException -> "在线语音请求超时，请检查网络或调大超时时间"
+                    is java.net.UnknownHostException, is java.net.ConnectException, is javax.net.ssl.SSLException -> "无法连接在线语音服务，请检查网络或服务地址"
+                    is org.json.JSONException, is IllegalArgumentException -> "在线语音响应格式无效"
+                    is IOException -> "在线语音网络传输中断"
+                    else -> e.message?.take(120) ?: "在线语音合成失败"
+                }
+                fail(SynthesisError.NETWORK_FAILED, message)
             }
             finally {
                 current.set(null)
@@ -283,7 +319,7 @@ internal class OnlineEngineAdapter(
 
 internal fun httpStatus(code: Int) = when (code) {
     401 -> "凭据无效或已过期，请重新连接"
-    403 -> "服务拒绝当前账号或发音人的访问权限"
+    403 -> "服务拒绝当前账号或音色的访问权限"
     429 -> "服务已限流或配额用尽"
     in 300..399 -> "服务返回了未允许的重定向"
     else -> "在线服务返回 HTTP $code"

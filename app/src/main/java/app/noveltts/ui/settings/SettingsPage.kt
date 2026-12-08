@@ -9,7 +9,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
-import app.noveltts.ui.SettingsUiState
+import app.noveltts.ui.MainUiState
 import app.noveltts.ui.MainViewModel
 
 /** 设置页的二级页面；一级列表只负责入口与摘要。 */
@@ -22,7 +22,7 @@ enum class SettingsDetailPage(val title: String) {
     INTEGRATION("许可证与系统语音"),
     APPEARANCE("外观"),
     PROFILES("阅读方案"),
-    EXPERIMENTS("实验功能"),
+    ABOUT("关于与更新"),
 }
 
 /**
@@ -32,7 +32,7 @@ enum class SettingsDetailPage(val title: String) {
  */
 @Composable
 fun SettingsPage(
-    state: SettingsUiState,
+    state: MainUiState,
     viewModel: MainViewModel,
     onOpenSystemSpeechSettings: () -> Unit,
     page: SettingsDetailPage? = null,
@@ -58,7 +58,7 @@ fun SettingsPage(
                 SystemIntegrationSettings(state, viewModel, onOpenSystemSpeechSettings)
             SettingsDetailPage.APPEARANCE -> AppearanceSettings(state, viewModel)
             SettingsDetailPage.PROFILES -> ReadingProfilesSection(state, viewModel)
-            SettingsDetailPage.EXPERIMENTS -> ExperimentalReadingSettings(state, viewModel)
+            SettingsDetailPage.ABOUT -> AboutAndUpdateSettings(state, viewModel)
         }
     }
 }

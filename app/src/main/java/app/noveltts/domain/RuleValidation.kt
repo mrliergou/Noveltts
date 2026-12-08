@@ -1,12 +1,33 @@
 package app.noveltts.domain
 
 object RuleValidation {
+    /** Import validation stays in the rules worker; a worker failure aborts the preview, not individual rules. */
+    fun replacementErrors(rules: List<ReplacementRule>): List<String?> = rules.chunked(100).flatMap { batch ->
+        RuleRuntime.execute(RuleWork(replacements = batch, validation = "replacements")).validations.also {
+            check(it.size == batch.size) { "规则校验结果不完整，请重试" }
+        }
+    }
+
     fun roleError(rule: RoleRule): String? = try {
         RuleRuntime.execute(RuleWork(roles = listOf(rule), validation = "role")).validation
     } catch (error: Exception) { error.message ?: "规则校验失败" }
     fun replacementError(rule: ReplacementRule): String? = try {
         RuleRuntime.execute(RuleWork(replacements = listOf(rule), validation = "replacement")).validation
     } catch (error: Exception) { error.message ?: "规则校验失败" }
+
+    fun genderRuleError(rule: GenderHintRule): String? = try {
+        RuleRuntime.execute(RuleWork(genderHints = GenderHintSet(rules = listOf(rule)), validation = "genderRule")).validation
+    } catch (error: Exception) { error.message ?: "规则校验失败" }
+
+    internal fun localGenderRuleError(rule: GenderHintRule): String? = when {
+        rule.name.isBlank() -> "请输入规则名称"
+        rule.pattern.isBlank() -> "请输入匹配内容"
+        rule.matchMode != GenderHintMatchMode.REGEX &&
+            rule.pattern.split('|', '｜').none { it.isNotBlank() } -> "请输入至少一个关键词"
+        rule.matchMode == GenderHintMatchMode.REGEX -> runCatching { Regex(rule.pattern) }
+            .exceptionOrNull()?.let { "正则无效：${it.message}" }
+        else -> null
+    }
     internal fun localRoleError(rule: RoleRule): String? = when {
         rule.name.isBlank() -> "请输入规则名称"
         rule.pattern.isBlank() -> "请输入匹配内容"

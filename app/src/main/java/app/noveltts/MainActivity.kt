@@ -1,7 +1,6 @@
 package app.noveltts
 
 import android.content.Intent
-import android.content.pm.ApplicationInfo
 import android.os.Bundle
 import android.util.Log
 import android.widget.Toast
@@ -11,7 +10,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import app.noveltts.data.settings.SettingsStore
 import app.noveltts.engine.DiagnosticsLog
 import app.noveltts.ui.AppSection
 import app.noveltts.ui.MainViewModel
@@ -39,7 +37,6 @@ class MainActivity : ComponentActivity() {
         // 诊断日志落盘：只挂载不 detach，进程活着就一直异步追加；目录不可写时静默退化为纯内存。
         DiagnosticsLog.attachStore(filesDir)
         DiagnosticsLog.restoreRecent()
-        handleDebugExtras(intent)
         if (savedInstanceState == null) {
             handleOpenIntent(intent)
             handleSharedText(intent)
@@ -102,7 +99,6 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         Log.i(TAG, "onNewIntent action=${intent.action}")
-        handleDebugExtras(intent)
         handleSharedText(intent)
         handlePackInstall(intent)
         handleCatalogIntent(intent)
@@ -145,34 +141,6 @@ class MainActivity : ComponentActivity() {
         pendingPackUrl = consumeExternalUrl(intent, EXTRA_PACK_URL) ?: pendingPackUrl
     }
 
-    /**
-     * 仅 debug 构建生效的调试入口（正式包忽略这两个 extra）：
-     * - `--es license <许可证字符串>`：写入 Embedded Speech 许可证，便于自动化验证离线音色；
-     * - `--es narrator <systemName>`：预设旁白音色，配合 `ACTION_SEND` 直接触发一次合成。
-     *
-     * 必须在 ViewModel 首次创建之前调用：ViewModel 构造时读取设置并计算音色可用性。
-     */
-    private fun handleDebugExtras(intent: Intent?) {
-        if (intent == null) return
-        val debuggable = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
-        if (!debuggable) return
-        if (intent.hasExtra("keepAwake")) {
-            if (intent.getBooleanExtra("keepAwake", false)) window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            else window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        }
-        val store = SettingsStore(this)
-        val license = intent.getStringExtra(EXTRA_LICENSE)?.trim().orEmpty()
-        if (license.isNotEmpty()) {
-            store.setLicense(license)
-            Log.i(TAG, "debug: license stored, length=${license.length}")
-        }
-        val narrator = intent.getStringExtra(EXTRA_NARRATOR)?.trim().orEmpty()
-        if (narrator.isNotEmpty()) {
-            store.narratorVoice = narrator
-            Log.i(TAG, "debug: narratorVoice='$narrator'")
-        }
-    }
-
     /** External directory changes follow the same confirmation and one-shot handling as installs. */
     private fun handleCatalogIntent(intent: Intent?) {
         pendingCatalogUrl = consumeExternalUrl(intent, EXTRA_CATALOG_URL) ?: pendingCatalogUrl
@@ -200,8 +168,6 @@ class MainActivity : ComponentActivity() {
         const val OPEN_WORKBENCH = "workbench"
         const val OPEN_VOICE_PACKS = "voicepacks"
         const val OPEN_LOGS = "logs"
-        const val EXTRA_LICENSE = "license"
-        const val EXTRA_NARRATOR = "narrator"
     }
 
     private fun openSystemSpeechSettings() {

@@ -6,6 +6,7 @@ import app.noveltts.domain.BookCharacterCandidate
 import app.noveltts.domain.BookLibrary
 import app.noveltts.domain.BookRoleProfile
 import app.noveltts.domain.BookVoiceMode
+import app.noveltts.domain.VoicePreference
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -66,7 +67,8 @@ object BookLibraryJson {
                     .put("voicePool", JSONArray(book.voicePool)).put("characters", JSONArray().apply {
                         book.characters.forEach { character -> put(JSONObject().put("id", character.id)
                             .put("name", character.name).put("aliases", JSONArray(character.aliases))
-                            .put("voiceId", character.voiceId).put("voiceMode", character.voiceMode.name)) }
+                            .put("voiceId", character.voiceId).put("voiceMode", character.voiceMode.name)
+                            .put("voicePreference", character.voicePreference.name)) }
                     }).put("discoverCharacters", book.discoverCharacters)
                     .put("autoAdoptCharacters", book.autoAdoptCharacters)
                     .put("candidates", JSONArray().apply { book.candidates.forEach { candidate ->
@@ -90,7 +92,8 @@ object BookLibraryJson {
                     val character = characters.getJSONObject(i)
                     BookCharacter(string(character, "id"), string(character, "name"),
                         strings(character.getJSONArray("aliases"), MAX_ALIASES), string(character, "voiceId"),
-                        BookVoiceMode.valueOf(string(character, "voiceMode")))
+                        BookVoiceMode.valueOf(string(character, "voiceMode")),
+                        if (character.has("voicePreference")) VoicePreference.decode(string(character, "voicePreference")) else VoicePreference.UNSPECIFIED)
                 }, string(book, "revision"),
                 if (book.has("discoverCharacters")) book.get("discoverCharacters").also { require(it is Boolean) { "发现开关必须是布尔值" } } as Boolean else false,
                 if (book.has("candidates")) book.getJSONArray("candidates").let { candidates ->

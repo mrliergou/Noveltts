@@ -23,7 +23,7 @@ data class SynthesisRequest(
     val voiceCheck: Boolean = false,
 )
 
-data class EngineRequestOptions(val edgeEndpoint: String, val timeoutSec: Int, val localEnginePackage: String)
+data class EngineRequestOptions(val edgeEndpoint: String, val timeoutSec: Int)
 
 /** 合成结果回调。除 [onStart] 之外，所有回调都在同一个后台线程上串行触发。 */
 interface SynthesisListener {

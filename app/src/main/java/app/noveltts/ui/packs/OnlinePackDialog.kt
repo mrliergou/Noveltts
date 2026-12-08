@@ -203,7 +203,7 @@ internal fun OnlinePackDialog(pack: VoicePack, overrides: Map<String, VoiceOverr
                     catalogStamp = stamp
                     selection = emptySet()
                     message = ""
-                } }) { Text(if (busy) "处理中…" else "获取发音人目录") }
+                } }) { Text(if (busy) "处理中…" else "获取音色目录") }
             }
             diff?.let { changes ->
                 Text("新增 ${changes.added.size} · 资料变化 ${changes.changed.size} · 本次未返回 ${changes.absent.size}（保留）")
@@ -218,7 +218,7 @@ internal fun OnlinePackDialog(pack: VoicePack, overrides: Map<String, VoiceOverr
             }
             if (!pack.isOriginal) {
                 Row { Checkbox(tuned, { tuned = it }); Text("把已保存的音色倍率和风格写入新版包") }
-                Text("导出 revision ${pack.version.toInt().toLong() + 1}，保留已有音色 ID。")
+                Text("导出新版本（v${pack.version.toInt().toLong() + 1}），保留现有音色 ID。")
             }
             if (message.isNotEmpty()) Text(message)
         }

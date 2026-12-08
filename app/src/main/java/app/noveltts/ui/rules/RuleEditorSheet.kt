@@ -46,6 +46,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import app.noveltts.data.config.RuleDrafts
 import app.noveltts.data.voicepack.VoiceDescriptor
+import app.noveltts.domain.GenderHintMatch
+import app.noveltts.domain.GenderHintMatcher
+import app.noveltts.domain.GenderHintSet
 import app.noveltts.domain.ReplacementRule
 import app.noveltts.domain.RoleMatchMode
 import app.noveltts.domain.RoleMatchScope
@@ -54,6 +57,10 @@ import app.noveltts.domain.RuleValidation
 import app.noveltts.domain.RoleRule
 import app.noveltts.domain.RuleGroup
 import app.noveltts.domain.VoiceSelectionMode
+import app.noveltts.domain.VoicePreference
+import app.noveltts.ui.common.VoicePreferenceControls
+import app.noveltts.ui.common.VoiceBindingSummary
+import app.noveltts.ui.common.voiceBindingText
 import app.noveltts.ui.common.AppIcon
 import app.noveltts.ui.common.AppIconGlyph
 import app.noveltts.ui.common.Badge
@@ -123,6 +130,7 @@ internal fun RuleEditorSheet(
     onRoleDraftChange: (RoleRule, String, Map<String, String>, RoleRule?) -> Unit,
     onReplacementDraftChange: (ReplacementRule, String, Map<String, String>, ReplacementRule?) -> Unit,
     onDiscardDraft: () -> Unit,
+    genderHints: GenderHintSet = GenderHintSet(),
 ) {
     var dirty by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
@@ -153,6 +161,7 @@ internal fun RuleEditorSheet(
                     onDraftChange = onRoleDraftChange,
                     onDirtyChange = { dirty = it },
                     onSavingChange = { saving = it },
+                    genderHints = genderHints,
                 )
                 is RuleEditorTarget.Replacement -> ReplacementEditor(
                     target = target,
@@ -188,6 +197,7 @@ private fun RoleEditor(
     onDraftChange: (RoleRule, String, Map<String, String>, RoleRule?) -> Unit,
     onDirtyChange: (Boolean) -> Unit,
     onSavingChange: (Boolean) -> Unit,
+    genderHints: GenderHintSet = GenderHintSet(),
 ) {
     val existing = target.rule
     var name by rememberSaveable { mutableStateOf(target.fields["name"] ?: existing?.name.orEmpty()) }
@@ -203,6 +213,7 @@ private fun RoleEditor(
     var selectionMode by rememberSaveable {
         mutableStateOf(existing?.voiceSelectionMode ?: VoiceSelectionMode.FIXED)
     }
+    var preference by rememberSaveable { mutableStateOf(existing?.voicePreference ?: VoicePreference.UNSPECIFIED) }
     var priority by rememberSaveable { mutableStateOf(target.fields["priority"] ?: (existing?.priority ?: 100).toString()) }
     var onlyDialogue by rememberSaveable { mutableStateOf(existing?.onlyDialogue ?: true) }
     var enabled by rememberSaveable { mutableStateOf(existing?.enabled ?: true) }
@@ -231,6 +242,7 @@ private fun RoleEditor(
     val draft = base.copy(name = name.trim(), pattern = pattern.trim(), voiceIds = voiceIds,
         priority = priority.toIntOrNull() ?: 100, onlyDialogue = onlyDialogue, enabled = enabled,
         groupId = groupId, matchMode = matchMode, voiceSelectionMode = selectionMode, matchScope = matchScope,
+        voicePreference = preference,
         contextChars = contextChars.toIntOrNull()?.coerceIn(1, 2000) ?: 200,
         speechRate = RuleDrafts.finiteMultiplier(speechRate), speechPitch = RuleDrafts.finiteMultiplier(speechPitch),
         speechVolume = RuleDrafts.finiteMultiplier(speechVolume))
@@ -239,13 +251,20 @@ private fun RoleEditor(
         onDirtyChange(target.restoredDraft || draft != base || newGroupName != target.draftGroupName || fields != initialFields)
     }
 
-    val voiceNames = remember(voices) { voices.associate { it.systemName to it.displayName } }
     var regexError by remember { mutableStateOf<String?>("正在校验…") }
     LaunchedEffect(draft) {
         regexError = "正在校验…"
         kotlinx.coroutines.delay(150)
         regexError = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { RuleValidation.roleError(draft) }
     }
+    var draftHint by remember { mutableStateOf<GenderHintMatch?>(null) }
+    LaunchedEffect(draft.name, draft.pattern, draft.matchMode, genderHints) {
+        val names = GenderHintMatcher.roleTargetNames(draft)
+        draftHint = if (names.isEmpty()) null else kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            runCatching { GenderHintMatcher.resolve(names, genderHints) }.getOrNull()
+        }
+    }
+    val effectivePreference = if (preference != VoicePreference.UNSPECIFIED) preference else draftHint?.preference ?: VoicePreference.UNSPECIFIED
     val canSave = regexError == null && !saving &&
         speechRate.toFloatOrNull()?.let { it.isFinite() && it in 0.25f..4f } == true &&
         speechPitch.toFloatOrNull()?.let { it.isFinite() && (it in 0.25f..2f || it == existing?.speechPitch) } == true &&
@@ -277,6 +296,15 @@ private fun RoleEditor(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
+            val storedIds = target.expected?.voiceIds.orEmpty()
+            val storedMode = target.expected?.voiceSelectionMode ?: VoiceSelectionMode.FIXED
+            val voiceChanged = storedIds != voiceIds || storedMode != selectionMode
+            VoiceBindingSummary(if (voiceChanged) "已保存声音" else "当前声音",
+                storedIds, voices, effectivePreference, storedMode)
+            if (voiceChanged) VoiceBindingSummary("待保存声音", voiceIds, voices, effectivePreference, selectionMode)
+            VoicePreferenceControls(preference, { preference = it }, enabled = !saving, hint = draftHint)
+            Text(if (voiceChanged) "保存后用于后续朗读，不打断当前播放。" else "修改偏好不会更换已选声音。",
+                style = MaterialTheme.typography.bodySmall, color = Muted)
             GroupSection(groups = groups, selectedId = groupId, onSelect = { groupId = it })
             OutlinedTextField(
                 value = newGroupName,
@@ -335,7 +363,7 @@ private fun RoleEditor(
                             Badge(text = (index + 1).toString(), highlight = index == 0)
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                text = voiceNames[voiceId] ?: voiceId,
+                                text = voiceBindingText(voiceId, voices),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Ink,
                                 modifier = Modifier.weight(1f),
@@ -477,6 +505,7 @@ private fun RoleEditor(
             onDismiss = { onStopPreview(); picking = false },
             onPreview = onPreviewVoice,
             onStopPreview = onStopPreview,
+            preferredGender = effectivePreference.gender,
         )
     }
 }

@@ -7,7 +7,7 @@ import app.noveltts.data.settings.SecretStore
 import app.noveltts.data.config.CONFIGURATION_LOCK
 import app.noveltts.data.online.SavedKeyIdentity
 import app.noveltts.data.online.SavedServiceKeyAccess
-import java.security.MessageDigest
+import app.noveltts.domain.sha256Hex
 
 /** A fresh Keystore ciphertext on every save also gives in-flight requests an account generation. */
 class OnlineAccounts(context: Context) {
@@ -21,9 +21,7 @@ class OnlineAccounts(context: Context) {
         if (connection.auth == "device-code") return record(packId, connection)?.takeIf {
             it.optString("refresh").isNotBlank() || it.getLong("expires") > System.currentTimeMillis()
         }?.getString("session")
-        return secrets.encryptedValue(slot(packId, connection))?.let {
-            MessageDigest.getInstance("SHA-256").digest(it.toByteArray()).joinToString("") { byte -> "%02x".format(byte) }
-        }
+        return secrets.encryptedValue(slot(packId, connection))?.sha256Hex()
     }
 
     fun current(voice: VoiceDescriptor): Boolean {

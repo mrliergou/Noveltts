@@ -12,7 +12,7 @@ object AudioBudget {
             throw ResourceLimitException("$stage 超出音频资源上限（${maximum / 1024 / 1024} MiB）")
     }
     fun normalizedBytes(frames: Long, sourceRate: Int): Int {
-        require(sourceRate in 1..384_000 && frames >= 0) { "Invalid PCM sample rate or frame count" }
+        require(sourceRate in 1..384_000 && frames >= 0) { "PCM 采样率或帧数无效" }
         val outputFrames = Math.multiplyExact(frames, 24_000L) / sourceRate
         val bytes = Math.multiplyExact(outputFrames, 2L)
         check(0, bytes, NORMALIZED_PCM, "标准化 PCM")
@@ -31,4 +31,15 @@ object SynthesisParameters {
     fun rate(value: Float) = value.takeIf { it.isFinite() }?.coerceIn(MIN_RATE, MAX_RATE) ?: 1f
     fun pitch(value: Float) = value.takeIf { it.isFinite() }?.coerceIn(MIN_PITCH, MAX_PITCH) ?: 1f
     fun volume(value: Float) = value.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 1f
+}
+
+/** Used by native push callbacks before allocating or copying another accumulated PCM block. */
+class BoundedAudioBuffer(private val maximum: Long = AudioBudget.NORMALIZED_PCM) {
+    private val bytes = java.io.ByteArrayOutputStream()
+    @Synchronized fun write(data: ByteArray): Int {
+        AudioBudget.check(bytes.size().toLong(), data.size.toLong(), maximum, "原生输出 PCM")
+        bytes.write(data)
+        return data.size
+    }
+    @Synchronized fun toByteArray(): ByteArray = bytes.toByteArray()
 }

@@ -112,9 +112,9 @@ internal class SynthesisCallbackPump(private val idleTimeoutMillis: Long = 600_0
                         started = true
                     }
                     is Event.Audio -> {
-                        check(started) { "Audio arrived before its format" }
+                        check(started) { "音频帧早于格式声明到达" }
                         val max = sink.maxBufferSize
-                        require(max > 0) { "Invalid synthesis callback buffer size" }
+                        require(max > 0) { "系统合成回调缓冲区大小无效" }
                         var offset = 0
                         while (offset < event.bytes.size) {
                             if (end.get()?.abortsAudio == true) break

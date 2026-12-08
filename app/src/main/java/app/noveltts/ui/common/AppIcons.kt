@@ -584,6 +584,5 @@ private fun DrawScope.dot(c: Color, x: Float, y: Float, radius: Float = 1.6f) =
     drawCircle(c, radius = radius, center = Offset(x, y))
 
 private fun DrawScope.knob(c: Color, x: Float, y: Float) {
-    drawCircle(Color.Transparent, radius = 2.2f, center = Offset(x, y))
     drawCircle(c, radius = 2.2f, center = Offset(x, y))
 }

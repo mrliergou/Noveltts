@@ -9,9 +9,11 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import app.noveltts.data.settings.SettingsStore
+import app.noveltts.data.voicepack.VoiceDescriptor
 import app.noveltts.engine.Category
 import app.noveltts.engine.DiagnosticsLog
-import app.noveltts.data.voicepack.VoiceDescriptor
+import app.noveltts.engine.EngineAdapter
+import app.noveltts.engine.api.Ssml
 import app.noveltts.engine.api.SynthesisError
 import app.noveltts.engine.api.SynthesisHandle
 import app.noveltts.engine.api.SynthesisListener
@@ -33,12 +35,14 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.roundToInt
 
 /** Microsoft Edge Read Aloud 非官方在线引擎。 */
 class EdgeTtsEngine(
     context: Context,
     private val settings: SettingsStore,
-) {
+) : EngineAdapter {
+    override val engineCode: String = CODE
     private val cacheDir = File(context.applicationContext.cacheDir, "edge-tts").apply { mkdirs() }
     private val executor: ExecutorService = Executors.newCachedThreadPool { runnable ->
         Thread(runnable, "noveltts-edge").apply { isDaemon = true }
@@ -49,6 +53,14 @@ class EdgeTtsEngine(
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
     private val closed = AtomicBoolean(false)
+
+    override fun isAvailable(): Boolean = true
+
+    override fun synthesize(
+        descriptor: VoiceDescriptor,
+        request: SynthesisRequest,
+        listener: SynthesisListener,
+    ): SynthesisHandle = speak(descriptor, request, listener)
 
     fun speak(
         descriptor: VoiceDescriptor,
@@ -125,7 +137,7 @@ class EdgeTtsEngine(
         return handle
     }
 
-    fun shutdown() {
+    override fun shutdown() {
         if (!closed.compareAndSet(false, true)) return
         executor.shutdownNow()
         client.dispatcher.executorService.shutdown()
@@ -258,7 +270,7 @@ class EdgeTtsEngine(
         socketRef.set(ws)
         if (cancelled.get() || closed.get()) { ws.cancel(); done.countDown() }
         try {
-            val timeoutMillis = request.remainingTimeoutMillis() ?: error("Missing Edge request deadline")
+            val timeoutMillis = request.remainingTimeoutMillis() ?: error("缺少请求截止时间")
             if (!done.await(timeoutMillis, TimeUnit.MILLISECONDS)) {
                 ws.cancel()
                 throw IOException("在线语音服务响应超时")
@@ -306,36 +318,17 @@ class EdgeTtsEngine(
             "Path:ssml\r\n\r\n$ssml"
 
     private fun buildSsml(descriptor: VoiceDescriptor, request: SynthesisRequest): String {
-        val ratePercent = ((request.rate.coerceIn(0.25f, 4f) - 1f) * 100).toInt()
-        val pitchHz = ((request.pitch.coerceIn(0.25f, 2f) - 1f) * 50).toInt()
-        val rate = signedPercent(ratePercent)
-        val pitch = signed(pitchHz) + "Hz"
+        val rate = Ssml.ratePercent(request.rate)
+        val pitch = Ssml.signed(((request.pitch - 1f) * 50f).roundToInt()) + "Hz"
         return "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' " +
-            "xml:lang='${escapeXml(descriptor.localeTag)}'>" +
-            "<voice name='${escapeXml(descriptor.providerVoiceId)}'>" +
+            "xml:lang='${Ssml.escapeXml(descriptor.localeTag)}'>" +
+            "<voice name='${Ssml.escapeXml(descriptor.providerVoiceId)}'>" +
             "<prosody pitch='$pitch' rate='$rate' volume='+0%'>" +
-            escapeXml(request.text) +
+            Ssml.escapeXml(request.text) +
             "</prosody></voice></speak>"
     }
 
-    private fun signedPercent(value: Int): String = signed(value) + "%"
-
-    private fun signed(value: Int): String = if (value >= 0) "+$value" else value.toString()
-
     private fun edgeDate(): String = DATE_FORMAT.format(Instant.now())
-
-    private fun escapeXml(value: String): String = buildString(value.length) {
-        value.forEach { char ->
-            when (char) {
-                '&' -> append("&amp;")
-                '<' -> append("&lt;")
-                '>' -> append("&gt;")
-                '"' -> append("&quot;")
-                '\'' -> append("&apos;")
-                else -> append(char)
-            }
-        }
-    }
 
     private class EdgeHttpException(
         val code: Int,
@@ -349,14 +342,14 @@ class EdgeTtsEngine(
         }
     }
 
-    private companion object {
-        const val TAG = "EdgeTtsEngine"
+    companion object {
+        const val CODE = "edgetts"
+        private const val TAG = "EdgeTtsEngine"
 
         /** Edge 朗读接口只接受来自该浏览器扩展的 Origin，缺了会 403。 */
-        const val ORIGIN = "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold"
-        const val CHUNK_BYTES = 8 * 1024
-        const val RECEIVE_TIMEOUT_SECONDS = 60L
-        val DATE_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern(
+        private const val ORIGIN = "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold"
+        private const val CHUNK_BYTES = 8 * 1024
+        private val DATE_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern(
             "EEE MMM dd yyyy HH:mm:ss 'GMT+0000 (Coordinated Universal Time)'",
             Locale.US,
         ).withZone(ZoneOffset.UTC)

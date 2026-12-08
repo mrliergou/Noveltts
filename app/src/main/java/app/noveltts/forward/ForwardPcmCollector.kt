@@ -20,7 +20,7 @@ internal class ForwardPcmCollector(
     override fun onStart(sampleRateHz: Int, audioFormat: Int, channelCount: Int) {
         // PCM16 is Android format 2; this collector also runs in JVM regressions.
         if (sampleRateHz != 24_000 || audioFormat != 2 || channelCount != 1)
-            onError(SynthesisError.UNSUPPORTED_AUDIO, "Unsupported PCM format")
+            onError(SynthesisError.UNSUPPORTED_AUDIO, "不支持的 PCM 音频格式")
     }
 
     override fun onAudio(pcm: ByteArray, offset: Int, length: Int) = synchronized(lock) {
@@ -31,7 +31,7 @@ internal class ForwardPcmCollector(
             } catch (error: ResourceLimitException) {
                 onError(SynthesisError.RESOURCE_LIMIT, error.message)
             } catch (error: OutOfMemoryError) {
-                onError(SynthesisError.RESOURCE_LIMIT, "HTTP audio allocation failed")
+                onError(SynthesisError.RESOURCE_LIMIT, "HTTP 音频内存不足")
             }
         }
         Unit
@@ -48,7 +48,7 @@ internal class ForwardPcmCollector(
                 else -> 500
             }
             failure = ForwardHttpException(status,
-                if (code == SynthesisError.NO_AUDIO) "no_audio" else "synthesis_failed", message ?: "Synthesis failed")
+                if (code == SynthesisError.NO_AUDIO) "no_audio" else "synthesis_failed", message ?: "语音合成失败")
             finished = true
             done.countDown()
         }
@@ -59,9 +59,9 @@ internal class ForwardPcmCollector(
         context.ensureActive()
         return synchronized(lock) {
             failure?.let { throw it }
-            if (pcm.size() == 0) throw ForwardHttpException(400, "no_audio", "No output audio")
+            if (pcm.size() == 0) throw ForwardHttpException(400, "no_audio", "未生成音频数据")
             try { ForwardAudio(24_000, pcm.toByteArray()) }
-            catch (error: OutOfMemoryError) { throw ForwardHttpException(413, "synthesis_failed", "HTTP audio allocation failed") }
+            catch (error: OutOfMemoryError) { throw ForwardHttpException(413, "synthesis_failed", "HTTP 音频内存不足") }
         }
     }
 }

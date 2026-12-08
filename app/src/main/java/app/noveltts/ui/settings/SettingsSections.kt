@@ -1,14 +1,13 @@
 package app.noveltts.ui.settings
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -35,23 +34,28 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import app.noveltts.data.settings.SettingsStore
+import app.noveltts.data.update.AppUpdateChecker
+import app.noveltts.data.update.UpdateCheckResult
 import app.noveltts.domain.UnattributedPolicy
-import app.noveltts.ui.SettingsUiState
+import app.noveltts.ui.MainUiState
 import app.noveltts.ui.MainViewModel
 import app.noveltts.ui.common.AppIcon
 import app.noveltts.ui.common.AppIconGlyph
+import app.noveltts.ui.common.AppIntSliderRow
 import app.noveltts.ui.common.BackgroundNotificationPermission
 import app.noveltts.ui.common.Badge
 import app.noveltts.ui.common.SectionCard
 import app.noveltts.ui.common.SectionTitle
 import app.noveltts.ui.common.FilterChipRow
 import app.noveltts.ui.common.VoiceField
+import app.noveltts.ui.common.copyToClipboard
 import app.noveltts.ui.common.formatSize
 import app.noveltts.ui.theme.Accent
 import app.noveltts.ui.theme.AppearanceSelector
@@ -69,7 +73,7 @@ private data class SettingsEntry(
 
 /** A grouped index exposes summaries; complete tasks open as ordinary pages. */
 @Composable
-internal fun SettingsIndexPage(state: SettingsUiState, onOpenServices: () -> Unit, onOpen: (SettingsDetailPage) -> Unit) {
+internal fun SettingsIndexPage(state: MainUiState, onOpenServices: () -> Unit, onOpen: (SettingsDetailPage) -> Unit) {
     val reading = listOf(
         SettingsEntry(SettingsDetailPage.READING, AppIcon.VOICE, readingSummary(state)),
         SettingsEntry(SettingsDetailPage.PROFILES, AppIcon.BOOK, "${state.readingProfiles.size} 个方案 · 保存或切换朗读配置"),
@@ -110,6 +114,11 @@ internal fun SettingsIndexPage(state: SettingsUiState, onOpenServices: () -> Uni
                 onOpen(SettingsDetailPage.SYNTHESIS)
             }
         }
+        SettingsGroup("关于") {
+            SettingsEntryRow(AppIcon.INFO, SettingsDetailPage.ABOUT.title, aboutSummary(state)) {
+                onOpen(SettingsDetailPage.ABOUT)
+            }
+        }
     }
 }
 
@@ -130,7 +139,7 @@ private fun SettingsRowDivider() {
 }
 /** 外观与顶栏共用即时选择器。 */
 @Composable
-internal fun AppearanceSettings(state: SettingsUiState, viewModel: MainViewModel) {
+internal fun AppearanceSettings(state: MainUiState, viewModel: MainViewModel) {
     AppearanceSelector(state.themeMode, state.themeColor,
         viewModel::setThemeMode, viewModel::setThemeColor, viewModel::resetAppearance)
     Text(
@@ -140,25 +149,25 @@ internal fun AppearanceSettings(state: SettingsUiState, viewModel: MainViewModel
     )
 }
 
-private fun readingSummary(state: SettingsUiState): String {
+private fun readingSummary(state: MainUiState): String {
     val voice = state.voices.firstOrNull { it.systemName == state.systemVoiceId }?.displayName
     return "标点过滤 " + (if (state.punctuationFilter) "开" else "关") +
         " · " + (voice ?: "跟随系统") +
         " · 静音 " + state.silenceBetweenSegmentsMs + " ms"
 }
 
-private fun synthesisSummary(state: SettingsUiState): String =
+private fun synthesisSummary(state: MainUiState): String =
     "重试 " + state.maxRetryCount + " 次 · 超时 " + state.requestTimeoutSec + " 秒 · 单段 " + state.maxSegmentChars + " 字"
 
 /** 背景音乐在界面上的真实状态：朗读开始时自动播放，停止朗读后停止。 */
-private fun backgroundMusicStatus(state: SettingsUiState): String = when {
+private fun backgroundMusicStatus(state: MainUiState): String = when {
     !state.bgmEnabled -> "未启用：打开开关后，朗读时自动播放所选音乐。"
     state.bgmUri.isBlank() -> "未选择文件：请在下方选取一个音频文件。"
     state.isSpeaking -> "朗读中：背景音乐正在播放。"
     else -> "朗读开始时自动播放，停止朗读后停止。"
 }
 
-private fun backgroundMusicSummary(state: SettingsUiState): String = if (!state.bgmEnabled) {
+private fun backgroundMusicSummary(state: MainUiState): String = if (!state.bgmEnabled) {
     "已关闭 · 朗读时不会播放"
 } else {
     "音量 " + state.bgmVolume + "%" +
@@ -166,14 +175,247 @@ private fun backgroundMusicSummary(state: SettingsUiState): String = if (!state.
         (if (state.bgmDuck) " · 朗读时压低" else "")
 }
 
-private fun externalCallSummary(state: SettingsUiState): String = when {
+private fun externalCallSummary(state: MainUiState): String = when {
     !state.forwardEnabled -> "未启用 · 打开后会监听本机端口"
     state.forwardRunning -> "运行中 · " + state.forwardBind + ":" + state.forwardPort
     else -> "已启用但未运行 · 请检查端口占用或访问令牌"
 }
 
-private fun integrationSummary(state: SettingsUiState): String =
+private fun integrationSummary(state: MainUiState): String =
     (if (state.licenseConfigured) "许可证已配置" else "许可证未配置") + " · 系统语音设置"
+
+private fun aboutSummary(state: MainUiState): String {
+    val version = state.appVersion.trim().removePrefix("v").removePrefix("V")
+    val prefix = if (version.isNotEmpty()) "当前 v$version" else "应用版本"
+    return when {
+        state.updateChecking -> "$prefix · 正在检查更新…"
+        state.updateResult is UpdateCheckResult.UpdateAvailable ->
+            "$prefix · 发现新版本 v${state.updateResult.release.version}"
+        else -> "$prefix · 手动检查正式版更新"
+    }
+}
+
+/** 关于与更新：仅在用户点击时检查 GitHub 正式版 Release，跳转浏览器下载。 */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun AboutAndUpdateSettings(state: MainUiState, viewModel: MainViewModel) {
+    val context = LocalContext.current
+    val uriHandler = LocalUriHandler.current
+    val version = state.appVersion.trim().removePrefix("v").removePrefix("V")
+
+    fun openReleaseUrl(url: String) {
+        if (!AppUpdateChecker.isAllowedGitHubUrl(url)) {
+            Toast.makeText(context, "链接来源不受信任，已阻止打开", Toast.LENGTH_SHORT).show()
+            return
+        }
+        runCatching { uriHandler.openUri(url) }.onFailure {
+            Toast.makeText(context, "未找到可用浏览器，请复制链接后手动打开", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    SectionCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "NovelTTS",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = Ink,
+                modifier = Modifier.weight(1f),
+            )
+            Badge(text = if (version.isNotEmpty()) "v$version" else "未知版本")
+        }
+        Text(
+            text = "仅在手动点击时检查 GitHub 正式版（Release），不会后台自动联网，也不修改现有配置。",
+            style = MaterialTheme.typography.bodySmall,
+            color = Muted,
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Button(
+                onClick = viewModel::checkAppUpdate,
+                enabled = !state.updateChecking,
+            ) {
+                AppIconGlyph(
+                    icon = AppIcon.REFRESH,
+                    size = 18.dp,
+                    modifier = Modifier.padding(end = 6.dp),
+                )
+                Text(if (state.updateChecking) "正在检查…" else "检查正式版更新")
+            }
+            OutlinedButton(onClick = { openReleaseUrl(AppUpdateChecker.RELEASES_PAGE_URL) }) {
+                AppIconGlyph(
+                    icon = AppIcon.EXTERNAL,
+                    size = 18.dp,
+                    modifier = Modifier.padding(end = 6.dp),
+                )
+                Text("打开发布页")
+            }
+        }
+        if (state.updateCheckedAt.isNotEmpty()) {
+            Text(
+                text = "上次检查：${state.updateCheckedAt}",
+                style = MaterialTheme.typography.labelSmall,
+                color = Muted,
+            )
+        }
+    }
+
+    when (val result = state.updateResult) {
+        is UpdateCheckResult.UpdateAvailable -> {
+            val release = result.release
+            val asset = release.apkAsset
+            SectionCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "发现新版本 v${release.version}",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Ink,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Badge(text = "正式版", highlight = true)
+                }
+                val meta = buildList {
+                    if (release.publishedDate.isNotEmpty()) add("发布于 ${release.publishedDate}")
+                    if (asset != null) {
+                        val sizePart = if (asset.sizeBytes > 0L) "（${formatSize(asset.sizeBytes)}）" else ""
+                        add("${asset.name}$sizePart")
+                    }
+                }.joinToString(" · ")
+                if (meta.isNotEmpty()) {
+                    Text(text = meta, style = MaterialTheme.typography.bodySmall, color = Muted)
+                }
+                Text(
+                    text = release.notes.ifBlank { "该版本未填写更新说明。" },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Ink,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (asset != null) {
+                        Button(onClick = { openReleaseUrl(asset.downloadUrl) }) {
+                            AppIconGlyph(
+                                icon = AppIcon.DOWNLOAD,
+                                size = 18.dp,
+                                modifier = Modifier.padding(end = 6.dp),
+                            )
+                            Text("浏览器下载 APK")
+                        }
+                        OutlinedButton(onClick = { openReleaseUrl(release.htmlUrl) }) {
+                            Text("打开发布页")
+                        }
+                    } else {
+                        Button(onClick = { openReleaseUrl(release.htmlUrl) }) {
+                            AppIconGlyph(
+                                icon = AppIcon.EXTERNAL,
+                                size = 18.dp,
+                                modifier = Modifier.padding(end = 6.dp),
+                            )
+                            Text("前往发布页下载")
+                        }
+                    }
+                    val copyTarget = asset?.downloadUrl ?: release.htmlUrl
+                    TextButton(onClick = {
+                        copyToClipboard(context, "NovelTTS 更新链接", copyTarget, "已复制下载链接")
+                    }) {
+                        AppIconGlyph(
+                            icon = AppIcon.COPY,
+                            size = 18.dp,
+                            modifier = Modifier.padding(end = 6.dp),
+                        )
+                        Text("复制链接")
+                    }
+                }
+                Text(
+                    text = "覆盖安装需与当前应用签名一致；如更换安装包前需要保留数据，建议先在「备份与数据」导出备份。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Muted,
+                )
+            }
+        }
+
+        is UpdateCheckResult.UpToDate -> {
+            SectionCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = if (result.localAhead) "当前版本高于线上最新正式版" else "当前已是最新正式版",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Ink,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Badge(text = "v${result.latestRelease.version}")
+                }
+                val currentDisplay = version.ifEmpty { result.currentVersion.trim().removePrefix("v").removePrefix("V") }
+                Text(
+                    text = if (result.localAhead) {
+                        "当前版本 v$currentDisplay，GitHub 最新正式版为 v${result.latestRelease.version}。"
+                    } else {
+                        "当前版本 v$currentDisplay 已与 GitHub 最新正式版一致。"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Muted,
+                )
+            }
+        }
+
+        is UpdateCheckResult.Failed -> {
+            SectionCard {
+                Text(
+                    text = result.message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(onClick = { openReleaseUrl(AppUpdateChecker.RELEASES_PAGE_URL) }) {
+                        AppIconGlyph(
+                            icon = AppIcon.EXTERNAL,
+                            size = 18.dp,
+                            modifier = Modifier.padding(end = 6.dp),
+                        )
+                        Text("浏览器打开发布页")
+                    }
+                    TextButton(onClick = {
+                        copyToClipboard(
+                            context,
+                            "NovelTTS 发布页链接",
+                            AppUpdateChecker.RELEASES_PAGE_URL,
+                            "已复制发布页链接",
+                        )
+                    }) {
+                        AppIconGlyph(
+                            icon = AppIcon.COPY,
+                            size = 18.dp,
+                            modifier = Modifier.padding(end = 6.dp),
+                        )
+                        Text("复制发布页链接")
+                    }
+                }
+            }
+        }
+
+        null -> Unit
+    }
+}
 
 /** 一级列表的入口行：标题 / 副标题 / chevron。 */
 @Composable
@@ -241,7 +483,6 @@ internal fun ToggleSettingRow(
     }
 }
 
-/** 标题 + 当前值 + 滑杆；值按整数生效。 */
 @Composable
 internal fun SliderSettingRow(
     title: String,
@@ -250,35 +491,19 @@ internal fun SliderSettingRow(
     unit: String,
     onValueChange: (Int) -> Unit,
     subtitle: String? = null,
-) {
-    var draft by remember(value) { mutableStateOf(value.coerceIn(range).toFloat()) }
-    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(text = title, color = Ink, modifier = Modifier.weight(1f))
-            Text(
-                text = draft.roundToInt().toString() + unit,
-                style = MaterialTheme.typography.labelLarge,
-                color = Accent,
-            )
-        }
-        if (subtitle != null) {
-            Text(text = subtitle, style = MaterialTheme.typography.labelSmall, color = Muted)
-        }
-        Slider(
-            value = draft,
-            onValueChange = { draft = it },
-            onValueChangeFinished = { onValueChange(draft.roundToInt()) },
-            valueRange = range.first.toFloat()..range.last.toFloat(),
-        )
-    }
-}
+) = AppIntSliderRow(
+    label = title,
+    value = value,
+    range = range,
+    valueLabel = { "$it$unit" },
+    onCommit = onValueChange,
+    subtitle = subtitle,
+    highlightValue = true,
+)
 
 /** 朗读行为：标点过滤 / 系统默认音色 / 段间静音。 */
 @Composable
-internal fun ReadingBehaviorSettings(state: SettingsUiState, viewModel: MainViewModel) {
+internal fun ReadingBehaviorSettings(state: MainUiState, viewModel: MainViewModel) {
     BackgroundNotificationPermission(showSetting = true)
     SectionCard {
         ToggleSettingRow("锁屏持续朗读", state.keepAwake, viewModel::setKeepAwake,
@@ -293,18 +518,18 @@ internal fun ReadingBehaviorSettings(state: SettingsUiState, viewModel: MainView
             subtitle = "整段只有标点时不送去合成。",
         )
         VoiceField(
-            label = "系统 TTS 兜底音色（优先跟随工作台旁白）",
+            label = "系统 TTS 兜底音色",
             voiceId = state.systemVoiceId,
             voices = state.usableVoices,
             onSelect = viewModel::selectSystemVoice,
         )
         Text(
-            text = "应用内、系统 TTS 与 HTTP 的旁白统一优先使用工作台「旁白」音色；仅当工作台旁白不可用时使用此处兜底。",
+            text = "工作台旁白音色不可用时，系统 TTS 自动改用此音色。",
             style = MaterialTheme.typography.labelSmall,
             color = Muted,
         )
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(text = "没写是谁说的对话", color = Ink)
+            Text(text = "对话前后未写明说话人时的处理方式：", color = Ink)
             FilterChipRow(
                 options = listOf(
                     UnattributedPolicy.INHERIT to "沿用上一个说话人",
@@ -312,11 +537,6 @@ internal fun ReadingBehaviorSettings(state: SettingsUiState, viewModel: MainView
                 ),
                 selected = state.unattributedPolicy,
                 onSelect = viewModel::setUnattributedPolicy,
-            )
-            Text(
-                text = "引号前后的旁白都没交代是谁在说时怎么读；只影响自动判断说话人的角色。",
-                style = MaterialTheme.typography.labelSmall,
-                color = Muted,
             )
         }
     }
@@ -335,7 +555,7 @@ internal fun ReadingBehaviorSettings(state: SettingsUiState, viewModel: MainView
 
 /** 合成与网络：重试 / 超时 / 单段字符 / Edge 端点。 */
 @Composable
-internal fun SynthesisNetworkSettings(state: SettingsUiState, viewModel: MainViewModel) {
+internal fun SynthesisNetworkSettings(state: MainUiState, viewModel: MainViewModel) {
     SectionTitle("合成参数")
     SectionCard {
         SliderSettingRow(
@@ -385,7 +605,12 @@ internal fun SynthesisNetworkSettings(state: SettingsUiState, viewModel: MainVie
             val voices = state.voices.filter { it.engineCode == code }
             val result = state.engineHealth[code]
             Text("$name：${voices.count { it.usable }}/${voices.size} 个音色可用", color = Ink)
-            Text(when { result == null -> "尚无合成结果，配置可用不代表服务已连通"; result.code == 0 -> "最近一次合成成功"; else -> "最近一次合成失败 [${result.code}]，详情见诊断日志" }, style = MaterialTheme.typography.labelSmall, color = Muted)
+            val statusText = when {
+                result == null -> if (code == "edgetts") "尚未试听，试听任意 Edge 音色即可验证连接" else "尚未试听离线音色"
+                result.code == 0 -> "最近一次合成成功"
+                else -> "最近一次合成失败 [${result.code}]，详情见诊断日志"
+            }
+            Text(statusText, style = MaterialTheme.typography.labelSmall, color = Muted)
         }
     }
     SectionTitle("在线音源")
@@ -393,33 +618,11 @@ internal fun SynthesisNetworkSettings(state: SettingsUiState, viewModel: MainVie
         savedEndpoint = state.edgeEndpoint,
         onSave = viewModel::setEdgeEndpoint,
     )
-
-    SectionTitle("本地引擎")
-    SectionCard {
-        Text("本地 TTS 桥接暂未开放", color = Ink)
-        Text("普通语音包的注册链路尚未闭合，历史包名配置已保留。当前可用后端为 Edge 在线和 Microsoft Embedded。", color = Muted)
-    }
-    SettingsEntryRow(AppIcon.GEAR, "实验功能", "首段优化与测量报告") {
-        viewModel.openSettingsDetail(SettingsDetailPage.EXPERIMENTS)
-    }
-}
-
-@Composable
-internal fun ExperimentalReadingSettings(state: SettingsUiState, viewModel: MainViewModel) {
-    val report = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        uri?.let(viewModel::importFirstSegmentEvidence)
-    }
-    Text("实验功能默认关闭，日常朗读无需配置。", style = MaterialTheme.typography.bodyMedium, color = Muted)
-    SectionCard {
-        ToggleSettingRow("首段 ≤96 字实验", state.firstSegmentEnabled, viewModel::setFirstSegmentExperiment,
-            subtitle = "仅在导入的配对测量报告与当前设备、音色及参数匹配时可用。", enabled = state.firstSegmentReady)
-        TextButton(onClick = { report.launch(arrayOf("application/json", "text/plain")) }) { Text("导入首音配对测量报告") }
-    }
 }
 
 /** 背景音乐：跟随朗读开始/结束播放，只在本应用内朗读时生效（系统 TTS 调用不播放）。 */
 @Composable
-internal fun BackgroundMusicSettings(state: SettingsUiState, viewModel: MainViewModel) {
+internal fun BackgroundMusicSettings(state: MainUiState, viewModel: MainViewModel) {
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) viewModel.setBgmUri(uri)
     }
@@ -513,7 +716,7 @@ internal fun BackgroundMusicSettings(state: SettingsUiState, viewModel: MainView
 
 /** Apply a complete configuration draft; retain it after a failed bind or commit. */
 @Composable
-internal fun ExternalCallSettings(state: SettingsUiState, viewModel: MainViewModel) {
+internal fun ExternalCallSettings(state: MainUiState, viewModel: MainViewModel) {
     BackgroundNotificationPermission(showSetting = true)
     val context = LocalContext.current
     val scope = androidx.compose.runtime.rememberCoroutineScope()
@@ -564,18 +767,17 @@ internal fun ExternalCallSettings(state: SettingsUiState, viewModel: MainViewMod
         Text("处理中 ${state.forwardActiveRequests} · 排队 ${state.forwardQueuedRequests}（最多 9 条）", style = MaterialTheme.typography.labelSmall)
         state.forwardError?.let { Text(it, color = Accent) }
     }
-    SectionTitle("阅读配置")
+    SectionTitle("「阅读」(Legado) 导入配置")
     SectionCard {
-        Text("在阅读的朗读引擎管理中导入。配置使用本机地址、当前令牌及同一套角色/替换规则。", style = MaterialTheme.typography.labelSmall, color = Muted)
-        Text("配置包含访问令牌；更换令牌后需重新导入。", style = MaterialTheme.typography.labelSmall, color = Accent)
-        OutlinedButton({ copyToClipboard(context, viewModel.legadoJson(), "阅读配置已复制") }, enabled = state.forwardRunning) { Text("复制配置") }
+        Text("可在「阅读」(Legado) 的朗读引擎管理中一键导入，自动携带当前端口与访问令牌；更换令牌后需重新导入。", style = MaterialTheme.typography.labelSmall, color = Muted)
+        OutlinedButton({ copyToClipboard(context, "NovelTTS", viewModel.legadoJson(), toastMessage = "「阅读」(Legado) 配置已复制", sensitive = true) }, enabled = state.forwardRunning) { Text("复制「阅读」(Legado) 导入配置") }
         OutlinedButton({ exporter.launch("noveltts-legado.json") }, enabled = state.forwardRunning) { Text("导出配置文件…") }
     }
 }
 /** 系统集成：离线许可证 + 系统语音设置 + 清空最近文本。 */
 @Composable
 internal fun SystemIntegrationSettings(
-    state: SettingsUiState,
+    state: MainUiState,
     viewModel: MainViewModel,
     onOpenSystemSpeechSettings: () -> Unit,
 ) {
@@ -671,67 +873,13 @@ private fun EdgeEndpointCard(savedEndpoint: String, onSave: (String) -> Unit) {
     }
 }
 
-/** 本地系统 TTS 引擎（语音包里的 "android-<包名>" 引擎代码委托给它）。 */
-@Composable
-private fun LocalEngineCard(savedPackage: String, onSave: (String) -> Unit) {
-    var draft by remember(savedPackage) { mutableStateOf(savedPackage) }
-    val context = LocalContext.current
-    val selfPackage = context.packageName
-    val trimmed = draft.trim()
-    val error = when {
-        trimmed.isEmpty() -> null
-        trimmed == selfPackage -> "不能填本应用自己的包名，否则会递归调用。"
-        trimmed.contains('/') || trimmed.contains(' ') -> "包名里不能有空格或斜杠。"
-        else -> null
-    }
-    SectionCard {
-        Text(text = "系统 TTS 包名", color = Ink)
-        Text(
-            text = "语音包里把引擎代码写成 android-<包名> 时，会委托给这个系统 TTS 引擎朗读。留空表示不使用。",
-            style = MaterialTheme.typography.labelSmall,
-            color = Muted,
-        )
-        OutlinedTextField(
-            value = draft,
-            onValueChange = { draft = it },
-            label = { Text("例如 com.xiaomi.tts") },
-            singleLine = true,
-            isError = error != null,
-            supportingText = error?.let { { Text(it) } },
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(
-                onClick = { onSave(trimmed) },
-                enabled = error == null && trimmed != savedPackage,
-            ) {
-                Text("保存")
-            }
-            OutlinedButton(
-                onClick = {
-                    draft = ""
-                    onSave("")
-                },
-                enabled = savedPackage.isNotEmpty() || draft.isNotEmpty(),
-            ) {
-                AppIconGlyph(
-                    icon = AppIcon.CLOSE,
-                    size = 18.dp,
-                    modifier = Modifier.padding(end = 6.dp),
-                )
-                Text("清除")
-            }
-        }
-    }
-}
-
 /** 微软离线许可证：保存后写入 Keystore 加密存储。 */
 @Composable
 private fun LicenseCard(configured: Boolean, mask: String, onSave: (String) -> Unit) {
     var input by remember { mutableStateOf("") }
     var confirmClear by remember { mutableStateOf(false) }
     if (confirmClear) app.noveltts.ui.common.ConfirmDialog(
-        title = "清除离线许可证？", message = "清除后微软离线音色将不可用，需要重新填写许可证。",
+        title = "清除离线许可证？", message = "清除后不含包内 license.txt 的微软离线音色将不可用。",
         confirmLabel = "清除", dangerous = true,
         onConfirm = { confirmClear = false; onSave("") }, onDismiss = { confirmClear = false },
     )
@@ -745,9 +893,9 @@ private fun LicenseCard(configured: Boolean, mask: String, onSave: (String) -> U
         }
         Text(
             text = if (configured) {
-                "当前许可证：" + mask
+                "当前全局许可证：$mask（包内自带 license.txt 的音色优先使用包内许可证）"
             } else {
-                "填入 Azure 语音服务的许可证密钥后，可离线使用微软音色。密钥保存在 Android Keystore。"
+                "语音包自带 license.txt 时会自动读取；不含包内许可证的离线音色可在此填写全局许可证（加密保存在系统 Keystore）。"
             },
             style = MaterialTheme.typography.labelSmall,
             color = Muted,
@@ -784,16 +932,4 @@ private fun LicenseCard(configured: Boolean, mask: String, onSave: (String) -> U
             }
         }
     }
-}
-
-private fun copyToClipboard(context: Context, text: String, message: String) {
-    if (text.isBlank()) return
-    val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-    manager?.setPrimaryClip(ClipData.newPlainText("NovelTTS", text).apply {
-        // Exported reader configuration can contain the access token; suppress clipboard previews.
-        description.extras = android.os.PersistableBundle().apply {
-            putBoolean("android.content.extra.IS_SENSITIVE", true)
-        }
-    })
-    Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
 }

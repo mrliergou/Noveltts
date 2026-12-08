@@ -48,7 +48,7 @@ import app.noveltts.data.voicepack.VoicePackFormat
 import app.noveltts.data.voicepack.VoiceCosts
 import app.noveltts.data.voicepack.VoiceCostInfo
 import app.noveltts.ui.common.VoiceCostSummary
-import app.noveltts.ui.PacksUiState
+import app.noveltts.ui.MainUiState
 import app.noveltts.ui.MainViewModel
 import app.noveltts.ui.common.AppIcon
 import app.noveltts.ui.common.AppIconGlyph
@@ -61,7 +61,7 @@ import app.noveltts.ui.theme.Ink
 import app.noveltts.ui.theme.Muted
 
 @Composable
-fun PacksPage(state: PacksUiState, viewModel: MainViewModel, onImport: () -> Unit, initialPackId: String? = null) {
+fun PacksPage(state: MainUiState, viewModel: MainViewModel, onImport: () -> Unit, initialPackId: String? = null) {
     var resetOverrides by rememberSaveable { mutableStateOf(false) }
     var pendingRemoval by remember { mutableStateOf<VoicePack?>(null) }
     var onlinePackId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -272,12 +272,11 @@ private fun PackCard(
                             text = when (pack.format) {
                                 VoicePackFormat.ONLINE_YAML -> "在线包"
                                 VoicePackFormat.ORIGINAL_YAML -> "原版包"
-                                else -> "兼容包"
                             },
                         )
                     }
                     val meta = buildString {
-                        append("声明 ${pack.voices.size} · 已接入 $browsableCount · 可尝试 $availableCount")
+                        append("可用 $availableCount / 共 ${pack.voices.size} 个音色")
                         if (pack.author.isNotBlank()) append(" · ${pack.author}")
                     }
                     Text(text = meta, style = MaterialTheme.typography.labelSmall, color = Muted)
@@ -306,7 +305,7 @@ private fun PackCard(
                 }
             }
             costs.forEach { VoiceCostSummary(it) }
-            if (costs.isEmpty()) VoiceCostSummary(VoiceCostInfo("费用未确认", "该包尚无已接入音色，请先核对提供方的费用与授权条件。"))
+            if (costs.isEmpty()) VoiceCostSummary(VoiceCostInfo("费用未确认", "请核对提供方的费用与授权条件。"))
             if (pack.description.isNotBlank()) {
                 Text(
                     text = pack.description,
@@ -337,7 +336,7 @@ private fun PackCard(
             ) {
                 if (pack.voices.isNotEmpty()) {
                     OutlinedButton(onClick = onBrowse) {
-                        Text(if (browsableCount > 0) "浏览音色" else "查看声明")
+                        Text("浏览音色")
                     }
                 }
                 if (hasOnlineConfig) {

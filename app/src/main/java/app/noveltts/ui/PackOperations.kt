@@ -4,6 +4,8 @@ import android.app.Application
 import android.net.Uri
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import app.noveltts.data.config.BookRolesRepository
@@ -23,7 +25,7 @@ import java.io.File
 internal class PackOperations(
     private val application: Application,
     private val scope: kotlinx.coroutines.CoroutineScope,
-    private val _uiState: UiStateAccess<PacksUiState>,
+    private val _uiState: MutableStateFlow<MainUiState>,
     private val preferences: android.content.SharedPreferences,
     private val rulesRepository: RulesRepository,
     private val bookRepository: BookRolesRepository,
@@ -50,7 +52,7 @@ internal class PackOperations(
                 success = { pack ->
                     installedPackSummary(pack)
                 },
-                failure = { error -> "导入失败：${error.message ?: error.javaClass.simpleName}" },
+                failure = { error -> "导入失败：${error.message ?: "语音包文件无效或读取失败"}" },
             )
         }
     }
@@ -78,7 +80,7 @@ internal class PackOperations(
                     it.copy(
                         packBusyId = null,
                         packProgress = -1,
-                        packStatus = "目录获取失败：${error.message ?: error.javaClass.simpleName}",
+                        packStatus = "目录获取失败：${error.message ?: "请检查目录地址与网络"}",
                     )
                 }
             }
@@ -109,7 +111,7 @@ internal class PackOperations(
             finishPackOperation(
                 result = result,
                 success = ::installedPackSummary,
-                failure = { error -> "下载失败：${error.message ?: error.javaClass.simpleName}" },
+                failure = { error -> "下载失败：${error.message ?: "请检查网络与存储空间"}" },
             )
         }
     }
@@ -146,7 +148,7 @@ internal class PackOperations(
             finishPackOperation(
                 result = result,
                 success = ::installedPackSummary,
-                failure = { error -> "安装失败：${error.message ?: error.javaClass.simpleName}" },
+                failure = { error -> "安装失败：${error.message ?: "请检查地址、网络与存储空间"}" },
             )
         }
     }
@@ -190,8 +192,8 @@ internal class PackOperations(
 
     private fun installedPackSummary(pack: VoicePack): String {
         val connected = pack.engines.filter { it.supported }.map { it.code }.toSet()
-        val count = if (pack.format == app.noveltts.data.voicepack.VoicePackFormat.LEGACY_JSON) 0 else pack.voices.count { it.engineCode in connected }
-        return "已导入「${pack.name}」，声明 ${pack.voices.size} 个，后端已接入 $count 个"
+        val count = pack.voices.count { it.engineCode in connected }
+        return "已导入「${pack.name}」（可用音色 $count / 共 ${pack.voices.size} 个）"
     }
 
     private fun finishPackOperation(

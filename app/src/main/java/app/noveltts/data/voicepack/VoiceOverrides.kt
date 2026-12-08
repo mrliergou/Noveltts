@@ -1,18 +1,19 @@
 package app.noveltts.data.voicepack
 
 import android.content.Context
+import app.noveltts.data.AtomicFiles
 import app.noveltts.data.JsonInput
 import app.noveltts.data.config.CONFIGURATION_LOCK
 import org.json.JSONObject
 import java.io.File
 import java.nio.file.Files
-import java.nio.file.StandardCopyOption.*
-import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 
 /** Stable voice IDs survive package removal; null sound settings inherit the package. */
 data class VoiceOverride(val alias: String? = null, val favorite: Boolean = false, val enabled: Boolean = true,
-    val rate: Float? = null, val pitch: Float? = null, val volume: Float? = null, val style: String? = null) {
+    val rate: Float? = null, val pitch: Float? = null, val volume: Float? = null, val style: String? = null, val gender: Int? = null) {
     fun validate() {
+        require(gender == null || gender in setOf(-1, 1, 2)) { "声音分类无效" }
         require(style == null || style.matches(Regex("[A-Za-z0-9_-]{0,64}"))) { "风格标识无效" }
         require(alias == null || alias.length <= 120) { "音色别名最长 120 字符" }
         require(rate == null || rate.isFinite() && rate in 0.25f..4f) { "语速范围为 0.25–4" }
@@ -20,6 +21,7 @@ data class VoiceOverride(val alias: String? = null, val favorite: Boolean = fals
         require(volume == null || volume.isFinite() && volume in 0f..1f) { "音量范围为 0–1" }
     }
     fun apply(voice: VoiceDescriptor) = voice.copy(
+        gender = gender ?: voice.gender,
         displayName = alias?.trim()?.takeIf { it.isNotEmpty() } ?: voice.displayName,
         favorite = favorite, userEnabled = enabled, usable = voice.usable && enabled,
         unusableReason = if (!enabled) "音色已停用，引用仍保留；启用后恢复" else voice.unusableReason,
@@ -60,16 +62,12 @@ class VoiceOverrides(private val directory: File) {
     private fun write(values: Map<String, VoiceOverride>, backupCurrent: Boolean = true) {
         val text = encode(values)
         require(text.toByteArray(Charsets.UTF_8).size <= MAX_BYTES) { "音色配置超过文件上限" }
-        decode(text)
-        directory.mkdirs()
-        val temp = File.createTempFile("voices-", ".tmp", directory)
-        try {
-            java.io.FileOutputStream(temp).use { it.write(text.toByteArray(Charsets.UTF_8)); it.fd.sync() }
-            if (backupCurrent && file.exists()) Files.copy(file.toPath(), File(directory, "$FILE.bak").toPath(), REPLACE_EXISTING)
-            try { Files.move(temp.toPath(), file.toPath(), ATOMIC_MOVE, REPLACE_EXISTING) }
-            catch (_: AtomicMoveNotSupportedException) { Files.move(temp.toPath(), file.toPath(), REPLACE_EXISTING) }
-            VoicePackEvents.invalidate()
-        } finally { temp.delete() }
+        AtomicFiles.writeText(
+            target = file,
+            text = text,
+            backupFile = if (backupCurrent) File(directory, "$FILE.bak") else null,
+        )
+        VoicePackEvents.invalidate()
     }
     companion object {
         const val FILE = "voice-overrides.json"
@@ -81,7 +79,7 @@ class VoiceOverrides(private val directory: File) {
                 require(id.length in 1..512 && id.none { it.isWhitespace() || it.isISOControl() }) { "音色 ID 无效" }
                 value.validate()
                 entries.put(id, JSONObject().put("alias", value.alias).put("favorite", value.favorite).put("enabled", value.enabled)
-                    .put("rate", value.rate).put("pitch", value.pitch).put("volume", value.volume).put("style", value.style))
+                    .put("rate", value.rate).put("pitch", value.pitch).put("volume", value.volume).put("style", value.style).put("gender", value.gender))
             }
             return JSONObject().put("schema", 1).put("entries", entries).toString()
         }
@@ -96,7 +94,8 @@ class VoiceOverrides(private val directory: File) {
                 require(id.length in 1..512 && id.none { it.isWhitespace() || it.isISOControl() }) { "音色 ID 无效" }
                 val obj = entries.getJSONObject(id)
                 fun value(key: String) = if (obj.isNull(key)) null else obj.getDouble(key).toFloat()
-                VoiceOverride(if (obj.isNull("alias")) null else obj.getString("alias"), obj.getBoolean("favorite"), obj.getBoolean("enabled"), value("rate"), value("pitch"), value("volume"), if (obj.isNull("style")) null else obj.getString("style")).also { it.validate() }
+                VoiceOverride(if (obj.isNull("alias")) null else obj.getString("alias"), obj.getBoolean("favorite"), obj.getBoolean("enabled"), value("rate"), value("pitch"), value("volume"), if (obj.isNull("style")) null else obj.getString("style"),
+                    if (obj.isNull("gender")) null else obj.get("gender") as? Int ?: error("声音分类必须是整数")).also { it.validate() }
             }
         }
     }

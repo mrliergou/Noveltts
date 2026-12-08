@@ -1,7 +1,7 @@
 package app.noveltts.engine.online
 
 import app.noveltts.engine.api.AudioBudget
-import app.noveltts.engine.api.SynthesisParameters
+import app.noveltts.engine.api.PcmAudio
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.PI
@@ -24,10 +24,8 @@ internal object PcmSpeedProcessor {
     }
 
     /** Continuous WSOLA: retain the search window and overlap across transport chunks. */
-    class Stream(rate: Float, volume: Float, private val checkActive: () -> Unit,
+    class Stream(private val speed: Float, private val gain: Float, private val checkActive: () -> Unit,
         private val emit: (ByteArray) -> Unit) {
-        private val speed = SynthesisParameters.rate(rate)
-        private val gain = SynthesisParameters.volume(volume)
         private var input = ShortArray(4096)
         private var size = 0
         private var base = 0
@@ -47,9 +45,7 @@ internal object PcmSpeedProcessor {
             val count = pcm.size / 2
             total += count
             if (abs(speed - 1f) < 0.01f) {
-                val samples = ShortArray(count)
-                ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(samples)
-                send(samples)
+                send(PcmAudio.bytesToShorts(pcm))
                 return
             }
             if (size + count > input.size) input = input.copyOf(maxOf(size + count, input.size * 2))
@@ -105,10 +101,8 @@ internal object PcmSpeedProcessor {
 
         private fun send(samples: ShortArray) {
             AudioBudget.check(emitted.toLong() * 2, samples.size.toLong() * 2, AudioBudget.NORMALIZED_PCM, "变速后 PCM")
-            val bytes = ByteBuffer.allocate(samples.size * 2).order(ByteOrder.LITTLE_ENDIAN)
-            for (sample in samples) bytes.putShort((sample * gain).roundToInt().coerceIn(-32768, 32767).toShort())
             emitted += samples.size
-            if (samples.isNotEmpty()) emit(bytes.array())
+            if (samples.isNotEmpty()) emit(PcmAudio.shortsToBytes(samples, gain))
         }
     }
 
@@ -118,29 +112,23 @@ internal object PcmSpeedProcessor {
         pitch: Float = 1f,
         checkActive: () -> Unit = {},
     ): ByteArray {
-        val safeRate = SynthesisParameters.rate(rate)
-        val safePitch = SynthesisParameters.pitch(pitch)
-        if (pcm.size < 4 || (abs(safeRate - 1f) < 0.01f && abs(safePitch - 1f) < 0.01f)) return pcm
-        val sampleCount = pcm.size / 2
-        val samples = ShortArray(sampleCount)
-        ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(samples)
+        if (pcm.size < 4 || (abs(rate - 1f) < 0.01f && abs(pitch - 1f) < 0.01f)) return pcm
+        val samples = PcmAudio.bytesToShorts(pcm)
 
-        val stretchRatio = (safeRate / safePitch).coerceIn(0.125f, 8f)
+        val stretchRatio = (rate / pitch).coerceIn(0.125f, 8f)
         val stretched = if (abs(stretchRatio - 1f) < 0.01f) {
             samples
         } else {
             timeStretch(samples, stretchRatio, checkActive)
         }
-        val finalSamples = if (abs(safePitch - 1f) < 0.01f) {
+        val finalSamples = if (abs(pitch - 1f) < 0.01f) {
             stretched
         } else {
-            resample(stretched, safePitch, checkActive)
+            resample(stretched, pitch, checkActive)
         }
         val outBytes = finalSamples.size.toLong() * 2L
         AudioBudget.check(0, outBytes, AudioBudget.NORMALIZED_PCM, "变速后 PCM")
-        val out = ByteBuffer.allocate(finalSamples.size * 2).order(ByteOrder.LITTLE_ENDIAN)
-        out.asShortBuffer().put(finalSamples)
-        return out.array()
+        return PcmAudio.shortsToBytes(finalSamples)
     }
 
     private fun timeStretch(input: ShortArray, speed: Float, checkActive: () -> Unit): ShortArray {

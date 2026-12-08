@@ -1,6 +1,7 @@
 package app.noveltts.engine
 
 import android.media.AudioFormat
+import app.noveltts.data.cache.ActiveAudioFiles
 import app.noveltts.data.cache.AudioCache
 import app.noveltts.data.cache.CacheReadLease
 import app.noveltts.data.cache.cacheKey
@@ -21,6 +22,33 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
+
+/** 每批开始准备时触发；index 是原片段起点，total 是原片段总数，text 是本批正文。 */
+fun interface SegmentProgressListener {
+    fun onSegmentStart(index: Int, total: Int, text: String)
+}
+
+interface SegmentPlaybackListener {
+    fun onVoiceSelected(index: Int, voice: VoiceDescriptor, fallbackReason: String?) {}
+    fun onPlaybackStart(index: Int)
+    /** A batch has no sentence timestamps; report its actual range instead of invented progress. */
+    fun onPlaybackRangeStart(firstIndex: Int, lastIndex: Int) { onPlaybackStart(firstIndex) }
+    /** Output may wait for its audio device to drain before the next segment. */
+    fun onPlaybackComplete(index: Int)
+}
+
+/** Clean only known orphan files, once per process and directory, before its first writer. */
+internal object SpoolFiles {
+    private val prepared = HashSet<String>()
+    fun prepare(directory: File) = synchronized(prepared) {
+        val root = directory.canonicalFile
+        if (!prepared.add(root.path)) return@synchronized
+        root.listFiles()?.filter {
+            it.isFile && it.name.startsWith("segment-") && it.name.endsWith(".pcm") &&
+                it.canonicalFile.parentFile == root
+        }?.forEach { ActiveAudioFiles.deleteIfIdle(it) }
+    }
+}
 
 data class PlannedSegment(
     val segment: PipelineSegment,
@@ -278,7 +306,6 @@ class MultiSegmentSynthesizer(
 
         override fun onComplete() {
             if (!finished.compareAndSet(false, true) || job.cancelled.get() || job.failed.get()) return
-            job.current.compareAndSet(null, null)
             job.playback?.onPlaybackComplete(index)
             if (index < job.segments.lastIndex && !job.cancelled.get()) {
                 val silence = ByteArray(SAMPLE_RATE_HZ * 2 * job.silenceMs / 1000)
@@ -819,7 +846,7 @@ class MultiSegmentSynthesizer(
             }
             val opened = runCatching { FileOutputStream(file) }.getOrNull()
             if (opened == null) {
-                finish(SpoolOutcome(false, file, SynthesisError.SYNTHESIS_FAILED, "无法创建 spool 文件", 0L))
+                finish(SpoolOutcome(false, file, SynthesisError.SYNTHESIS_FAILED, "无法创建音频暂存文件", 0L))
                 return
             }
             stream = opened
@@ -838,7 +865,7 @@ class MultiSegmentSynthesizer(
             val output = stream ?: return
             runCatching { output.write(pcm, offset, length) }
                 .onSuccess { bytes += length; ready.countDown() }
-                .onFailure { finish(SpoolOutcome(false, file, SynthesisError.SYNTHESIS_FAILED, it.message ?: "写入 spool 失败", bytes)) }
+                .onFailure { finish(SpoolOutcome(false, file, SynthesisError.SYNTHESIS_FAILED, it.message ?: "写入音频暂存文件失败", bytes)) }
         }
 
         @Synchronized

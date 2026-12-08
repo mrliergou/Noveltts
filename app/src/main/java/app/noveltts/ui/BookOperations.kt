@@ -1,21 +1,24 @@
 package app.noveltts.ui
 
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import android.content.SharedPreferences
 import app.noveltts.data.config.BookRolesRepository
-import app.noveltts.domain.BookRoleProfile
-import app.noveltts.domain.BookCharacter
 import app.noveltts.data.config.RuleDrafts
 import app.noveltts.data.config.RulesRepository
 import app.noveltts.data.settings.SettingsStore
 import app.noveltts.data.voicepack.VoiceRegistry
-import java.util.UUID
+import app.noveltts.domain.BookCharacter
+import app.noveltts.domain.BookRoleProfile
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 internal class BookOperations(
-    private val scope: kotlinx.coroutines.CoroutineScope,
-    private val _uiState: UiStateAccess<BooksUiState>,
-    private val preferences: android.content.SharedPreferences,
+    private val scope: CoroutineScope,
+    private val _uiState: MutableStateFlow<MainUiState>,
+    private val preferences: SharedPreferences,
     private val rulesRepository: RulesRepository,
     private val bookRepository: BookRolesRepository,
     private val registry: VoiceRegistry,
@@ -23,7 +26,9 @@ internal class BookOperations(
     private val refreshBooks: () -> Unit,
     private val transaction: ConfigurationTransaction,
 ) {
-    private fun transactionalConfiguration(action: () -> Unit) = transaction.run(action)
+    private fun usableBookVoices() = registry.voices(settings.hasLicense())
+        .filter { it.usable }.associate { it.systemName to it.gender }
+
     fun prepareGlobalRole(book: BookRoleProfile, character: BookCharacter) {
         if (_uiState.value.rolesLoadError != null || _uiState.value.bookBusy) return
         _uiState.update { it.copy(bookBusy = true, bookOperationError = null) }
@@ -41,82 +46,106 @@ internal class BookOperations(
                 }
             }
             val showGlobal = result.isSuccess || preferences.contains("roleDraft")
-            _uiState.update { it.copy(bookBusy = false, globalRolesTab = showGlobal,
+            _uiState.update {
+                it.copy(
+                    bookBusy = false,
+                    globalRolesTab = showGlobal,
+                    bookOperationError = result.exceptionOrNull()?.message,
+                    statusMessage = result.exceptionOrNull()?.message
+                        ?: "已复制为全局草稿，请确认音色后保存；本书人物保持独立",
+                )
+            }
+        }
+    }
+
+    suspend fun runBookAction(action: () -> Unit): Result<Unit> {
+        if (_uiState.value.bookBusy) return Result.failure(IllegalStateException("正在处理上一项书籍变更"))
+        _uiState.update { it.copy(bookBusy = true, bookOperationError = null) }
+        val result = withContext(Dispatchers.IO) { runCatching { action(); refreshBooks() } }
+        _uiState.update {
+            it.copy(
+                bookBusy = false,
                 bookOperationError = result.exceptionOrNull()?.message,
-                statusMessage = result.exceptionOrNull()?.message
-                    ?: "已复制为全局草稿，请确认声音后保存；本书人物保持独立") }
+                statusMessage = result.exceptionOrNull()?.message ?: "书籍角色已保存，对下一次新朗读生效",
+            )
         }
+        return result
     }
 
-    private fun changeBooks(operationId: String, action: () -> Unit) {
-        if (_uiState.value.bookBusy) return
-        _uiState.update { it.copy(bookBusy = true, bookOperationId = operationId, bookOperationError = null) }
-        scope.launch(Dispatchers.IO) {
-            val result = runCatching { action(); refreshBooks() }
-            _uiState.update { it.copy(bookBusy = false, bookOperationError = result.exceptionOrNull()?.message,
-                statusMessage = result.exceptionOrNull()?.message ?: "书籍角色已保存，对下一次新朗读生效") }
-        }
+    private fun launchBookAction(action: () -> Unit) {
+        scope.launch { runBookAction(action) }
     }
 
-    private fun usableBookVoices() = registry.voices(settings.hasLicense(), settings.localTtsEnginePackage)
-        .filter { it.usable }.mapTo(HashSet()) { it.systemName }
-
-    fun createBook(operationId: String, book: BookRoleProfile) = changeBooks(operationId) {
+    suspend fun createBook(book: BookRoleProfile): Result<Unit> = runBookAction {
         bookRepository.create(book, select = true)
     }
 
-    fun selectBook(id: String, expectedRevision: String) = changeBooks(UUID.randomUUID().toString()) {
-        rulesRepository.withConfigurationLock { bookRepository.select(id, expectedRevision, usableBookVoices()) }
+    fun selectBook(id: String, expectedRevision: String) = launchBookAction {
+        rulesRepository.withConfigurationLock {
+            val voices = usableBookVoices()
+            bookRepository.select(id, expectedRevision, voices.keys, voices, rulesRepository.loadGenderHints())
+        }
     }
 
-    fun updateBook(operationId: String, expected: BookRoleProfile, name: String, pool: List<String>) = changeBooks(operationId) {
-        rulesRepository.withConfigurationLock { bookRepository.update(expected, name, pool, usableBookVoices()) }
+    suspend fun updateBook(expected: BookRoleProfile, name: String, pool: List<String>): Result<Unit> = runBookAction {
+        rulesRepository.withConfigurationLock {
+            val voices = usableBookVoices()
+            bookRepository.update(expected, name, pool, voices.keys, voices, rulesRepository.loadGenderHints())
+        }
     }
 
-    fun saveBookCharacter(operationId: String, expected: BookRoleProfile, character: BookCharacter) = changeBooks(operationId) {
-        rulesRepository.withConfigurationLock { bookRepository.saveCharacter(expected, character, usableBookVoices()) }
+    suspend fun saveBookCharacter(expected: BookRoleProfile, character: BookCharacter): Result<Unit> = runBookAction {
+        rulesRepository.withConfigurationLock {
+            val voices = usableBookVoices()
+            bookRepository.saveCharacter(expected, character, voices.keys, voices, requireAvailablePoolSelection = true,
+                genderHints = rulesRepository.loadGenderHints())
+        }
     }
 
-    fun deleteBook(operationId: String, expected: BookRoleProfile) = changeBooks(operationId) { bookRepository.delete(expected) }
+    suspend fun deleteBook(expected: BookRoleProfile): Result<Unit> = runBookAction {
+        bookRepository.delete(expected)
+    }
 
-    fun setBookDiscovery(expected: BookRoleProfile, enabled: Boolean) = changeBooks(UUID.randomUUID().toString()) {
+    fun setBookDiscovery(expected: BookRoleProfile, enabled: Boolean) = launchBookAction {
         bookRepository.setDiscovery(expected, enabled)
     }
 
-    fun setBookAutoAdopt(expected: BookRoleProfile, enabled: Boolean) = changeBooks(UUID.randomUUID().toString()) {
+    fun setBookAutoAdopt(expected: BookRoleProfile, enabled: Boolean) = launchBookAction {
         bookRepository.setAutoAdopt(expected, enabled)
     }
 
-    fun reassignBookPoolCharacters(expected: BookRoleProfile) = changeBooks(UUID.randomUUID().toString()) {
-        rulesRepository.withConfigurationLock { bookRepository.reassignPoolCharacters(expected, usableBookVoices()) }
+    fun reassignBookPoolCharacters(expected: BookRoleProfile) = launchBookAction {
+        rulesRepository.withConfigurationLock {
+            val voices = usableBookVoices()
+            bookRepository.reassignPoolCharacters(expected, voices.keys, voices, rulesRepository.loadGenderHints())
+        }
     }
 
-    fun ignoreBookCandidate(expected: BookRoleProfile, name: String) = changeBooks(UUID.randomUUID().toString()) {
+    fun ignoreBookCandidate(expected: BookRoleProfile, name: String) = launchBookAction {
         bookRepository.ignoreCandidate(expected, name)
     }
 
-    fun resetIgnoredBookNames(expected: BookRoleProfile) = changeBooks(UUID.randomUUID().toString()) {
+    fun resetIgnoredBookNames(expected: BookRoleProfile) = launchBookAction {
         bookRepository.resetIgnored(expected)
     }
 
-    fun deleteBookCharacter(operationId: String, expected: BookRoleProfile, id: String) = changeBooks(operationId) {
+    suspend fun deleteBookCharacter(expected: BookRoleProfile, id: String): Result<Unit> = runBookAction {
         bookRepository.deleteCharacter(expected, id)
     }
 
-    fun mergeBookCharacters(operationId: String, expected: BookRoleProfile, source: String, target: String) = changeBooks(operationId) {
+    suspend fun mergeBookCharacters(expected: BookRoleProfile, source: String, target: String): Result<Unit> = runBookAction {
         bookRepository.mergeCharacters(expected, source, target)
     }
 
-    suspend fun bookRecoveryPreview(): Result<Pair<String, Int>> = withContext(Dispatchers.IO) { runCatching {
-        rulesRepository.withConfigurationLock {
-            val fingerprint = bookRepository.recoveryFingerprint()
-            val backup = bookRepository.readBackup()
-            fingerprint to backup.books.size
+    suspend fun bookRecoveryPreview(): Result<Pair<String, Int>> = withContext(Dispatchers.IO) {
+        runCatching {
+            rulesRepository.withConfigurationLock {
+                bookRepository.recoveryFingerprint() to bookRepository.readBackup().books.size
+            }
         }
-    } }
-
-    fun recoverBooks(operationId: String, fingerprint: String) = changeBooks(operationId) {
-        transactionalConfiguration { bookRepository.recoverBackup(fingerprint) }
     }
 
+    suspend fun recoverBooks(fingerprint: String): Result<Unit> = runBookAction {
+        transaction.run { bookRepository.recoverBackup(fingerprint) }
+    }
 }

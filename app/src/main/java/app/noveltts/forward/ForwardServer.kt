@@ -1,18 +1,16 @@
 package app.noveltts.forward
 
-import app.noveltts.data.voicepack.VoiceCatalog
-
 import android.content.Context
 import app.noveltts.data.settings.SettingsStore
 import app.noveltts.data.voicepack.VoiceDescriptor
 import app.noveltts.domain.SynthesisPlanBuilder
 import app.noveltts.engine.Category
 import app.noveltts.engine.DiagnosticsLog
-import app.noveltts.engine.RetryPolicy
 import app.noveltts.runtime.EntryDependencies
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -60,9 +58,6 @@ class ForwardServer(context: Context) {
     val activeRequests: Int get() = queue?.activeCount ?: 0
     val queuedRequests: Int get() = queue?.pendingCount ?: 0
 
-    fun start(): Boolean = start(ForwardConfig(settings.forwardEnabled, settings.forwardBind,
-        settings.forwardPort, settings.forwardToken))
-    fun restart(config: ForwardConfig): Boolean = start(config)
     fun start(config: ForwardConfig): Boolean = synchronized(lock) {
         lastError = config.validationError()
         if (lastError != null) return@synchronized false
@@ -91,7 +86,8 @@ class ForwardServer(context: Context) {
             true
         } catch (error: Exception) {
             prepared?.close()
-            lastError = if (error is java.net.BindException) "端口 ${config.port} 已被占用" else "监听启动失败：${error.javaClass.simpleName}"
+            lastError = if (error is java.net.BindException) "启动失败：端口 ${config.port} 已被占用"
+            else "监听启动失败：${error.message ?: "请检查监听地址与端口"}"
             stopLocked()
             DiagnosticsLog.error(Category.ENGINE, lastError.orEmpty())
             false
@@ -124,7 +120,7 @@ class ForwardServer(context: Context) {
         while (!bound.isClosed) {
             val client = try { bound.accept().also { failures = 0 } } catch (error: IOException) {
                 if (bound.isClosed) return
-                lastError = "HTTP 接收连接失败：${error.javaClass.simpleName}"
+                lastError = "HTTP 接收连接失败：${error.message ?: "网络连接中断"}"
                 DiagnosticsLog.warn(Category.ENGINE, lastError.orEmpty())
                 if (++failures >= 3) { runCatching { bound.close() }; return }
                 try { Thread.sleep(100L * failures) } catch (_: InterruptedException) { Thread.currentThread().interrupt(); return }
@@ -177,22 +173,37 @@ class ForwardServer(context: Context) {
     }
 }
 
+/** A TCP FIN ends request input; the peer can still read the response after a half-close. */
+internal fun watchForwardConnection(input: InputStream, context: ForwardRequestContext, closed: () -> Boolean) {
+    while (!context.isFinished && !closed()) {
+        try {
+            if (input.read() < 0) return
+        } catch (_: SocketTimeoutException) {
+            if (runCatching { context.ensureActive() }.isFailure) return
+        } catch (_: IOException) {
+            context.cancel()
+            return
+        }
+    }
+}
+
 /** Same rules, segmentation, retries and cache as system/app synthesis, without local playback. */
 internal class EngineForwardBackend(context: Context, private val settings: SettingsStore) : ForwardSynthesisBackend {
-    private val app = context.applicationContext
-    private val dependencies = EntryDependencies.create(app, settings)
-    private val registry get() = dependencies.registry
+    private val dependencies = EntryDependencies.create(context.applicationContext, settings)
     private val rules get() = dependencies.rules
     private val books get() = dependencies.books
     private val synth get() = dependencies.synthesizer
-    private val catalog = VoiceCatalog(load = {
-        registry.voices(settings.hasLicense(), settings.localTtsEnginePackage)
-    })
-    override fun voices(): List<VoiceDescriptor> = catalog.voices()
-    override fun synthesize(voiceId: String?, text: String, rate: Float, pitch: Float, volume: Float): ForwardAudio =
-        synthesize(voiceId, text, rate, pitch, volume, ForwardRequestContext())
-    override fun synthesize(voiceId: String?, text: String, rate: Float, pitch: Float, volume: Float,
-        context: ForwardRequestContext): ForwardAudio {
+
+    override fun voices(): List<VoiceDescriptor> = dependencies.voices()
+
+    override fun synthesize(
+        voiceId: String?,
+        text: String,
+        rate: Float,
+        pitch: Float,
+        volume: Float,
+        context: ForwardRequestContext,
+    ): ForwardAudio {
         context.ensureActive()
         val prepareStarted = System.nanoTime()
         val (snapshot, config) = rules.withConfigurationLock {
@@ -204,7 +215,8 @@ internal class EngineForwardBackend(context: Context, private val settings: Sett
             val snapshot = try { SynthesisPlanBuilder.Snapshot(text,
                 config.builtInRoles.withVoices(requested ?: config.narratorVoice, config.dialogueVoice), rules.loadRoles(), rules.loadReplacements(), config.punctuationFilter,
                 available, config.maxSegmentChars, config.unattributedPolicy,
-                books.prepare(available.filter { it.usable }.mapTo(HashSet()) { it.systemName }).activeBook) }
+                books.prepare(available.filter { it.usable }.mapTo(HashSet()) { it.systemName },
+                    available.associate { it.systemName to it.gender }, rules.loadGenderHints()).activeBook) }
             catch (_: Exception) { throw ForwardHttpException(503, "rules_unavailable", "规则无法读取，请在应用内恢复配置") }
             snapshot to config
         }
@@ -216,16 +228,16 @@ internal class EngineForwardBackend(context: Context, private val settings: Sett
         DiagnosticsLog.info(Category.SPEECH, "HTTP 请求 ${context.id} 开始合成",
             "${plan.segments.size} 段 · ${DiagnosticsLog.textHint(text)} · prepare=${(System.nanoTime() - prepareStarted) / 1_000_000}ms · rate=$rate pitch=$pitch volume=$volume")
         val handle = synchronized(synth) {
-            synth.configure(RetryPolicy(config.maxRetryCount + 1), config.silenceBetweenSegmentsMs, config.options.timeoutSec)
-            synth.configureCache(config.cacheEnabled, config.cacheMaxMb)
+            dependencies.configureSynthesizer(config)
             synth.synthesize(plan.segments, rate, pitch, volume, collector, options = config.options,
                 requestId = context.id, maxBatchChars = config.maxSegmentChars)
         }
         context.attach(handle)
         return try { collector.await(context).also {
             context.ensureActive()
-            val usableIds = voices().filter { it.usable }.mapTo(HashSet()) { it.systemName }
-            books.recordCompletedCandidates(snapshot.book, snapshot.text, usableIds)
+            val usable = voices().filter { it.usable }.associate { it.systemName to it.gender }
+            val hints = runCatching { rules.loadGenderHints() }.getOrDefault(app.noveltts.domain.GenderHintSet())
+            books.recordCompletedCandidates(snapshot.book, snapshot.text, usable.keys, usable, hints)
         } }
         catch (error: Exception) { handle.cancel(); throw error }
     }

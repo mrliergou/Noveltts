@@ -32,11 +32,15 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.ui.unit.dp
 import app.noveltts.domain.RuleGroup
 import app.noveltts.ui.common.AppIcon
 import app.noveltts.ui.common.AppIconGlyph
-import app.noveltts.ui.common.Badge
 import app.noveltts.ui.theme.Ink
 import app.noveltts.ui.theme.Muted
 
@@ -48,6 +52,9 @@ import app.noveltts.ui.theme.Muted
 internal fun RuleGroupHeader(
     group: RuleGroup,
     count: Int,
+    enabledCount: Int = count,
+    sourceLabel: String = "",
+    compact: Boolean = false,
     expanded: Boolean,
     highlighted: Boolean,
     editable: Boolean,
@@ -56,6 +63,8 @@ internal fun RuleGroupHeader(
     onToggleEnabled: (Boolean) -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit,
+    onEnableAll: (() -> Unit)? = null,
+    onDisableAll: (() -> Unit)? = null,
     onBounds: ((Rect) -> Unit)? = null,
     onBoundsRemoved: () -> Unit = {},
     modifier: Modifier = Modifier,
@@ -64,63 +73,73 @@ internal fun RuleGroupHeader(
     DisposableEffect(group.id) { onDispose { onBoundsRemoved() } }
     Surface(
         shape = RoundedCornerShape(12.dp),
-        color = if (highlighted) colors.primary.copy(alpha = 0.14f) else colors.surfaceVariant,
+        color = if (highlighted) colors.primary.copy(alpha = 0.14f) else if (compact) colors.surfaceContainerHigh else colors.surfaceVariant,
         modifier = modifier
             .fillMaxWidth()
             .onGloballyPositioned { coordinates -> onBounds?.invoke(coordinates.boundsInWindow()) }
-            .clickable(onClick = onToggleExpand),
+            .semantics { stateDescription = if (expanded) "已展开" else "已收起" }
+            .clickable(onClickLabel = if (expanded) "收起分组" else "展开分组", onClick = onToggleExpand),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            modifier = Modifier.heightIn(min = 64.dp).padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             AppIconGlyph(
-                icon = if (expanded) AppIcon.CHEVRON_DOWN else AppIcon.CHEVRON_UP,
+                icon = if (expanded) AppIcon.CHEVRON_DOWN else AppIcon.CHEVRON_RIGHT,
                 size = 20.dp,
                 tint = Muted,
             )
             Spacer(Modifier.width(8.dp))
-            AppIconGlyph(AppIcon.FOLDER, size = 18.dp, tint = Muted)
-            Spacer(Modifier.width(6.dp))
+            if (!compact) {
+                AppIconGlyph(AppIcon.FOLDER, size = 18.dp, tint = Muted)
+                Spacer(Modifier.width(6.dp))
+            }
             Column(modifier = Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         text = group.name,
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                         color = Ink,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                     )
-                    Spacer(Modifier.width(6.dp))
-                    Badge(text = count.toString())
-                    if (!group.enabled) {
-                        Spacer(Modifier.width(6.dp))
-                        Badge(text = "已停用")
-                    }
-                }
+                Text(if (group.enabled) "$count 条 · 启用 $enabledCount 条" else "$count 条 · 整组已停用",
+                    style = if (compact) MaterialTheme.typography.bodySmall else MaterialTheme.typography.labelSmall, color = Muted)
+                if (sourceLabel.isNotEmpty()) Text(sourceLabel, style = if (compact) MaterialTheme.typography.bodySmall else MaterialTheme.typography.labelSmall,
+                    color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             Switch(
                 checked = group.enabled,
                 onCheckedChange = onToggleEnabled,
                 enabled = editable,
+                modifier = Modifier.semantics { contentDescription = "启用分组 ${group.name}" },
             )
-            GroupOverflowMenu(editable = editable, canDelete = canDelete, onRename = onRename, onDelete = onDelete)
+            GroupOverflowMenu(groupName = group.name, editable = editable, canDelete = canDelete, onRename = onRename, onDelete = onDelete,
+                onEnableAll = onEnableAll, onDisableAll = onDisableAll)
         }
     }
 }
 
 @Composable
 private fun GroupOverflowMenu(
+    groupName: String,
     editable: Boolean,
     canDelete: Boolean,
     onRename: () -> Unit,
     onDelete: () -> Unit,
+    onEnableAll: (() -> Unit)?,
+    onDisableAll: (() -> Unit)?,
 ) {
     var expanded by remember { mutableStateOf(false) }
     Box {
         IconButton(onClick = { expanded = true }, enabled = editable) {
-            AppIconGlyph(AppIcon.MORE, size = 20.dp, contentDescription = "分组菜单")
+            AppIconGlyph(AppIcon.MORE, size = 20.dp, contentDescription = "${groupName}分组菜单")
         }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            if (onEnableAll != null) DropdownMenuItem(text = { Text("启用组内全部规则") },
+                onClick = { expanded = false; onEnableAll() })
+            if (onDisableAll != null) DropdownMenuItem(text = { Text("停用组内全部规则") },
+                onClick = { expanded = false; onDisableAll() })
             DropdownMenuItem(
                 leadingIcon = { AppIconGlyph(AppIcon.EDIT, size = 18.dp) },
                 text = { Text("重命名") },
@@ -155,20 +174,13 @@ internal fun RuleGroupDialog(
         onDismissRequest = onDismiss,
         title = { Text(text = title, fontWeight = FontWeight.SemiBold, color = Ink) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it.take(40) },
-                    label = { Text("分组名称") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Text(
-                    text = "同名分组仍独立保存；只有导入规则时会按名称合并分组。",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Muted,
-                )
-            }
+            OutlinedTextField(
+                value = name,
+                onValueChange = { name = it.take(40) },
+                label = { Text("分组名称") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
         },
         confirmButton = {
             TextButton(

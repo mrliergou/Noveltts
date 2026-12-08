@@ -11,6 +11,19 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+/** Tagged new ciphertexts coexist with read-only legacy ciphertexts during upgrades. */
+internal object SecretEnvelope {
+    const val ALIAS = "noveltts.credentials.v1"
+    const val LEGACY_ALIAS = "multitts.license"
+    private const val PREFIX = "noveltts:v1:"
+    fun encode(base64: String) = PREFIX + base64
+    fun decode(packed: String): Pair<String, String> = when {
+        packed.startsWith(PREFIX) -> ALIAS to packed.removePrefix(PREFIX)
+        packed.startsWith("noveltts:") -> error("不支持的凭据密文版本")
+        else -> LEGACY_ALIAS to packed
+    }
+}
+
 /**
  * 用 Android Keystore 保存少量敏感配置。新密文带版本标记，载荷为 Base64(iv + ciphertext)。
  * 未标记的历史密文只用旧密钥读取；普通读取不重加密，以保持账号 stamp 稳定。

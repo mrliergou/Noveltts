@@ -44,7 +44,8 @@ object ForwardController {
             if (command.result.isCompleted) command.result.await() else {
                 command.cancelled = true
                 commands.remove(id)
-                publish(state.value.copy(applying = false, error = "监听配置未应用：${error.javaClass.simpleName}"))
+                val detail = if (error is kotlinx.coroutines.TimeoutCancellationException) "等待后台服务响应超时" else (error.message ?: "服务无响应")
+                publish(state.value.copy(applying = false, error = "监听配置未应用：$detail"))
                 Result.failure(error)
             }
         } } }
@@ -62,7 +63,7 @@ object ForwardController {
             .putExtra(ForwardForegroundService.EXTRA_COMMAND, id)) }
         catch (error: Exception) {
             commands.remove(id)
-            publish(state.value.copy(applying = false, error = "后台转发服务启动失败：${error.javaClass.simpleName}"))
+            publish(state.value.copy(applying = false, error = "后台转发服务启动失败：${error.message ?: "系统拒绝启动前台服务"}"))
             command.result.complete(Result.failure(error))
         }
         return id to command

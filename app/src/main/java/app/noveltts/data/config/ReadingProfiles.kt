@@ -1,5 +1,6 @@
 package app.noveltts.data.config
 
+import app.noveltts.data.stringMap
 import app.noveltts.data.stringOrDefault
 
 import app.noveltts.data.voicepack.VoiceDescriptor
@@ -71,7 +72,7 @@ object ReadingProfiles {
                 strings(item.optJSONArray("roleGroups")), strings(item.optJSONArray("replacementGroups")),
                 item.optInt("speed", 50).coerceIn(0, 100), item.optInt("pitch", 25).coerceIn(0, 100), item.optInt("volume", 50).coerceIn(0, 100),
                 item.optBoolean("punctuationFilter", true), item.optInt("silenceMs", 80).coerceIn(0, 2000),
-                item.optInt("maxSegmentChars", 500).coerceIn(100, 1000), hints(item.optJSONObject("voiceHints")), hints(item.optJSONObject("groupHints")),
+                item.optInt("maxSegmentChars", 500).coerceIn(100, 1000), item.optJSONObject("voiceHints").stringMap(), item.optJSONObject("groupHints").stringMap(),
                 multiplier(item, "narratorRate", RolePlaybackSettings.RATE_RANGE), multiplier(item, "narratorPitch", RolePlaybackSettings.RATE_RANGE),
                 multiplier(item, "narratorVolume", RolePlaybackSettings.VOLUME_RANGE), multiplier(item, "dialogueRate", RolePlaybackSettings.RATE_RANGE),
                 multiplier(item, "dialoguePitch", RolePlaybackSettings.RATE_RANGE), multiplier(item, "dialogueVolume", RolePlaybackSettings.VOLUME_RANGE))
@@ -84,6 +85,4 @@ object ReadingProfiles {
         require(array.length() <= 500) { "方案分组引用过多" }
         return (0 until array.length()).map { array.getString(it).take(100) }.distinct()
     }
-    private fun hints(json: JSONObject?): Map<String, String> = json?.keys()?.asSequence()?.take(1000)
-        ?.associateWith { json.getString(it).take(160) } ?: emptyMap()
 }

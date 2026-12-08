@@ -53,6 +53,16 @@ data class VoiceFilters(
             (cost == VoiceCostFilter.ALL || VoiceCosts.describe(voice).matches(cost)) && voice.matchesVoiceQuery(query)
     }
 
+    fun matchesDeclared(voice: PackVoice, query: String = ""): Boolean {
+        val needle = query.trim()
+        return (needle.isEmpty() || voice.name.contains(needle, ignoreCase = true) || voice.code.contains(needle, ignoreCase = true)) &&
+            (locale.isEmpty() || locale == voice.locale || (locale == UNKNOWN_VOICE_LOCALE && voice.locale.isBlank())) &&
+            (gender == -2 || if (gender == -1) voice.gender !in 1..2 else voice.gender == gender) &&
+            !favorites &&
+            VoiceCostInfo("费用未确认", "声明尚未接入，费用需核实").matches(cost) &&
+            (connectivity == VoiceConnectivity.ALL || voice.isOnline == (connectivity == VoiceConnectivity.ONLINE))
+    }
+
     fun reconcile(sources: Set<String>, complete: Boolean): VoiceFilters =
         if (complete && source.isNotEmpty() && source !in sources) copy(source = "") else this
 

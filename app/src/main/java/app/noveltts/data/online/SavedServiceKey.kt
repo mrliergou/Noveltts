@@ -1,7 +1,7 @@
 package app.noveltts.data.online
 
 import app.noveltts.data.voicepack.OnlinePack
-import java.security.MessageDigest
+import app.noveltts.domain.sha256Hex
 
 internal data class SavedKeyIdentity(val serviceId: String, val revision: String, val origin: String, val auth: String) {
     companion object {
@@ -35,8 +35,7 @@ internal class SavedServiceKeyAccess(
         if (current == null || current.provider != OnlinePack.MIMO || SavedKeyIdentity.from(current) != identity)
             SavedKeyInfo(SavedKeyStatus.STALE)
         else ciphertext(identity)?.let { encrypted ->
-            SavedKeyInfo(SavedKeyStatus.SAVED, MessageDigest.getInstance("SHA-256").digest(encrypted.toByteArray())
-                .joinToString("") { "%02x".format(it) })
+            SavedKeyInfo(SavedKeyStatus.SAVED, encrypted.sha256Hex())
         } ?: SavedKeyInfo(SavedKeyStatus.MISSING)
     } catch (_: Exception) { SavedKeyInfo(SavedKeyStatus.UNAVAILABLE) }
 

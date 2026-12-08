@@ -22,31 +22,6 @@ object TextPipeline {
 
     fun build(
         text: String,
-        narratorVoiceId: String?,
-        dialogueVoiceId: String?,
-        roles: List<RoleRule>,
-        replacements: List<ReplacementRule>,
-        filterPurePunctuation: Boolean,
-        roleGroups: List<RuleGroup> = emptyList(),
-        replacementGroups: List<RuleGroup> = emptyList(),
-        maxSegmentChars: Int = DEFAULT_MAX_SEGMENT_CHARS,
-        unattributedPolicy: UnattributedPolicy = UnattributedPolicy.DEFAULT,
-        preferredRoleIds: List<String> = emptyList(),
-    ): TextPipelineResult = build(
-        text = text,
-        builtInRoles = BuiltInRoleSettings().withVoices(narratorVoiceId, dialogueVoiceId),
-        roles = roles,
-        replacements = replacements,
-        filterPurePunctuation = filterPurePunctuation,
-        roleGroups = roleGroups,
-        replacementGroups = replacementGroups,
-        maxSegmentChars = maxSegmentChars,
-        unattributedPolicy = unattributedPolicy,
-        preferredRoleIds = preferredRoleIds,
-    )
-
-    fun build(
-        text: String,
         builtInRoles: BuiltInRoleSettings,
         roles: List<RoleRule>,
         replacements: List<ReplacementRule>,
@@ -58,9 +33,18 @@ object TextPipeline {
         preferredRoleIds: List<String> = emptyList(),
     ): TextPipelineResult {
         if (text.length > 1_000_000) throw PipelineLimitException("输入文本超过上限（1000000 字符）")
-        return requireNotNull(RuleRuntime.execute(RuleWork(text, builtInRoles, roles.map { it.copy(voiceIds = it.voiceIds.toList()) }, replacements.toList(),
-            filterPurePunctuation, roleGroups.toList(), replacementGroups.toList(), maxSegmentChars, unattributedPolicy,
-            preferredRoleIds = preferredRoleIds.toList())).pipeline)
+        return requireNotNull(RuleRuntime.execute(RuleWork(
+            text = text,
+            builtIn = builtInRoles,
+            roles = roles,
+            replacements = replacements,
+            punctuation = filterPurePunctuation,
+            roleGroups = roleGroups,
+            replacementGroups = replacementGroups,
+            maxSegmentChars = maxSegmentChars,
+            policy = unattributedPolicy,
+            preferredRoleIds = preferredRoleIds,
+        )).pipeline)
     }
 
     internal fun buildLocal(
@@ -69,7 +53,6 @@ object TextPipeline {
         maxSegmentChars: Int, unattributedPolicy: UnattributedPolicy,
         preferredRoleIds: List<String> = emptyList(),
     ): TextPipelineResult {
-        if (text.length > 1_000_000) throw PipelineLimitException("输入文本超过上限（1000000 字符）")
         val budget = ReplacementBudget()
         val segmentLimit = maxSegmentChars.coerceIn(MIN_SEGMENT_CHARS, MAX_SEGMENT_LIMIT)
         val normalized = normalize(text)

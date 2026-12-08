@@ -23,9 +23,9 @@ class RuleMutations(private val repository: RulesRepository) {
                     current.groups, current.items,
                 ).changed(strategy))
             } else {
-                val merged = RulesImport.mergeRoles(preview, current, strategy)
-                repository.saveRoles(merged)
-                RulesImportApplyResult.Applied(merged)
+                val merged = RulesImport.mergeRolesResult(preview, current, strategy)
+                repository.saveRoles(merged.configuration)
+                RulesImportApplyResult.Applied(merged.configuration, merged.report)
             }
         }
 
@@ -33,14 +33,12 @@ class RuleMutations(private val repository: RulesRepository) {
         repository.withConfigurationLock {
             val current = repository.loadReplacements()
             if (preview.baseFingerprint != RulesImport.replacementsFingerprint(current)) {
-                RulesImportApplyResult.PreviewChanged(RulesImport.previewReplacements(
-                    preview.sourceText ?: RulesImport.exportReplacements(RuleSet(preview.groups, preview.entries.map { it.rule })),
-                    current.groups, current.items,
-                ).changed(strategy))
+                RulesImportApplyResult.PreviewChanged(RulesImport.refreshReplacements(preview, current).changed(strategy))
             } else {
-                val merged = RulesImport.mergeReplacements(preview, current, strategy)
-                repository.saveReplacements(merged)
-                RulesImportApplyResult.Applied(merged)
+                require(preview.entries.isNotEmpty()) { "没有有效规则可导入，已保留当前配置" }
+                val merged = RulesImport.mergeReplacementsResult(preview, current, strategy)
+                if (merged.report.imported > 0) repository.saveReplacements(merged.configuration)
+                RulesImportApplyResult.Applied(merged.configuration, merged.report)
             }
         }
 
@@ -92,6 +90,6 @@ class RuleMutations(private val repository: RulesRepository) {
 }
 
 sealed interface RulesImportApplyResult<T> {
-    data class Applied<T>(val configuration: RuleSet<T>) : RulesImportApplyResult<T>
+    data class Applied<T>(val configuration: RuleSet<T>, val report: RulesImportReport) : RulesImportApplyResult<T>
     data class PreviewChanged<T>(val preview: RulesImportPreview<T>) : RulesImportApplyResult<T>
 }

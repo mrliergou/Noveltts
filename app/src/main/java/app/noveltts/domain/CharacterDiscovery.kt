@@ -1,7 +1,5 @@
 package app.noveltts.domain
 
-import java.security.MessageDigest
-
 /** Proposes names from complete direct-speech clauses; never assigns a voice or speaker. */
 object CharacterDiscovery {
     private val pairs = mapOf('“' to '”', '「' to '」', '『' to '』', '"' to '"')
@@ -47,8 +45,7 @@ object CharacterDiscovery {
                 if (name !in found && found.size >= 100) continue
                 val quote = input.substring(start + 1, index).trim()
                 if (quote.none { it.isLetterOrDigit() }) continue
-                val digest = MessageDigest.getInstance("SHA-256").digest((name + "\n" + quote).toByteArray())
-                    .joinToString("") { "%02x".format(it) }
+                val digest = (name + "\n" + quote).sha256Hex()
                 val evidence = found.getOrPut(name) { linkedSetOf() }
                 if (evidence.size < 3) evidence += digest
             } else if (char in pairs) nested = true

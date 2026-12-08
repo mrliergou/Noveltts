@@ -135,11 +135,5 @@ val Muted: Color @Composable @ReadOnlyComposable get() = MaterialTheme.colorSche
 /** 主题辅助色（默认青绿，用于图表、信息级日志）。 */
 val Teal: Color @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme.secondary
 
-/** 主题主色（默认深青绿，用于主按钮底色）。 */
-val TealDark: Color @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme.primary
-
 /** 强调色（告警、错误提示文字）。 */
 val Accent: Color @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme.tertiary
-
-/** 页面底色。 */
-val AppBackground: Color @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme.background

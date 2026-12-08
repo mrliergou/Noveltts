@@ -111,6 +111,7 @@ data class RoleRule(
     val speechRate: Float = 1f,
     val speechPitch: Float = 1f,
     val speechVolume: Float = 1f,
+    val voicePreference: VoicePreference = VoicePreference.UNSPECIFIED,
 ) : java.io.Serializable {
     val primaryVoiceId: String? get() = voiceIds.firstOrNull { it.isNotBlank() }
 }
@@ -122,12 +123,12 @@ data class ReplacementRule(
     val replaceWith: String,
     val isRegex: Boolean = false,
     val enabled: Boolean = true,
-    /** v1 遗留的执行顺序；v2 起执行顺序由所在分组 order + [sortIndex] 决定。 */
-    val order: Int = 100,
     val sortIndex: Int = 0,
     val groupId: String = RuleGroup.DEFAULT_ID,
     val scope: ReplacementScope = ReplacementScope.ALL,
     val targetRoleId: String = "",
+    val importSourceId: String = "",
+    val importSourceName: String = "",
 ) : java.io.Serializable
 
 data class PipelineIssue(
