@@ -6,6 +6,9 @@ local.properties
 *.iml
 *.apk
 *.idsig
+*.jks
+*.keystore
+signing.properties
 .DS_Store
 .gradle-home/
 .tmp/
@@ -15,6 +18,8 @@ local.properties
 voicepacks-local/
 语音包/
 小说/
+# 本机测试资料：第三方规则、小说与语音包统一存放，原件与派生产物均不分发
+/test-fixtures/
 
 # Claude Code 本地目录（计划文件、本地设置）
 .claude/
@@ -24,6 +29,7 @@ app/src/main/jniLibs/
 
 # UI/UX 本地预览输出（Compose 截图、临时导出，不提交源代码资产）
 .ui-preview/
+.playwright-mcp/
 # 本机 Agent 维护约束与交接
 /AGENTS.md
 /HANDOFF.md
@@ -33,10 +39,4 @@ app/src/main/jniLibs/
 # 本机交接原文、旧审计/研究及工具会话，不随产品源码分发
 /docs/archive/
 /.ccg/
-/build.gradle.kts
-/settings.gradle.kts
-/gradle.properties
-/app/build.gradle.kts
-/app/src/test/
-/app/src/androidTest/
 .ace-tool/
