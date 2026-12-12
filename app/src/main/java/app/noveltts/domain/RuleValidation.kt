@@ -43,8 +43,7 @@ object RuleValidation {
         return runCatching {
             val pattern = Regex(rule.find).toPattern()
             val groupCount = pattern.matcher("").groupCount()
-            val names = Regex("\\(\\?<([A-Za-z][A-Za-z0-9]*)>")
-                .findAll(rule.find).map { it.groupValues[1] }.toSet()
+            val names = extractNamedGroups(rule.find)
             var index = 0
             while (index < rule.replaceWith.length) {
                 when (rule.replaceWith[index]) {
@@ -71,5 +70,35 @@ object RuleValidation {
                 }
             }
         }.exceptionOrNull()?.let { "替换规则无效：${it.message}" }
+    }
+
+    /** Extract real (?<name>...) capturing groups while ignoring escaped sequences and character classes [...]. */
+    private fun extractNamedGroups(regex: String): Set<String> {
+        val names = HashSet<String>()
+        var i = 0
+        var inClass = false
+        while (i < regex.length) {
+            when (regex[i]) {
+                '\\' -> i += 2
+                '[' -> { inClass = true; i++ }
+                ']' -> { inClass = false; i++ }
+                '(' -> {
+                    if (!inClass && i + 3 < regex.length && regex[i + 1] == '?' && regex[i + 2] == '<') {
+                        val end = regex.indexOf('>', i + 3)
+                        if (end > i + 3) {
+                            val candidate = regex.substring(i + 3, end)
+                            if (candidate.first() in 'A'..'Z' || candidate.first() in 'a'..'z') {
+                                if (candidate.all { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' }) {
+                                    names += candidate
+                                }
+                            }
+                        }
+                    }
+                    i++
+                }
+                else -> i++
+            }
+        }
+        return names
     }
 }

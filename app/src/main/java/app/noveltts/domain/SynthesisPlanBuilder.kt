@@ -12,8 +12,8 @@ object SynthesisPlanBuilder {
     data class Snapshot(val text: String, val builtInRoles: BuiltInRoleSettings,
         val roles: RuleSet<RoleRule>, val replacements: RuleSet<ReplacementRule>, val punctuation: Boolean,
         val voices: List<VoiceDescriptor>, val maxChars: Int, val policy: UnattributedPolicy,
-        val book: BookRoleProfile? = null) {
-        fun build() = SynthesisPlanBuilder.build(text, builtInRoles, roles, replacements, punctuation, voices, maxChars, policy, book)
+        val book: BookRoleProfile? = null, val carryover: DialogueCarryover? = null) {
+        fun build() = SynthesisPlanBuilder.build(text, builtInRoles, roles, replacements, punctuation, voices, maxChars, policy, book, carryover)
     }
     fun build(
         text: String,
@@ -25,6 +25,7 @@ object SynthesisPlanBuilder {
         maxSegmentChars: Int = TextPipeline.DEFAULT_MAX_SEGMENT_CHARS,
         unattributedPolicy: UnattributedPolicy = UnattributedPolicy.DEFAULT,
         book: BookRoleProfile? = null,
+        carryover: DialogueCarryover? = null,
     ): BuiltSynthesisPlan {
         val usable = voices.filter { it.usable }
         val byId = usable.associateBy { it.systemName }
@@ -46,6 +47,7 @@ object SynthesisPlanBuilder {
             maxSegmentChars = maxSegmentChars,
             unattributedPolicy = unattributedPolicy,
             preferredRoleIds = bookRoleIds.toList(),
+            carryover = carryover,
         )
         val segments = pipeline.segments.mapNotNull { segment ->
             val fallbackVoice = if (segment.isDialogue) dialogue else narrator

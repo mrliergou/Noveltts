@@ -11,6 +11,7 @@ import app.noveltts.domain.sha256Hex
 import java.io.File
 import java.nio.file.Files
 import java.util.UUID
+import java.util.zip.CRC32
 
 /** Main-process repositories share the configuration lock; the rule worker receives snapshots only. */
 class BookRolesRepository(private val directory: File) {
@@ -20,8 +21,24 @@ class BookRolesRepository(private val directory: File) {
     fun readBackup(): BookLibrary = synchronized(CONFIGURATION_LOCK) { read(File(directory, "$FILE.bak")) }
 
     fun load(): BookLibrary = synchronized(CONFIGURATION_LOCK) {
-        if (!file.exists()) BookLibrary() else try { read(file) }
-        catch (error: Exception) { throw RulesStoreException("书籍配置无法读取，原文件已保留；请从备份恢复", error) }
+        val target = file
+        val key = target.canonicalPath
+        if (!target.exists()) {
+            bookCache.remove(key)
+            BookLibrary()
+        } else try {
+            val bytes = target.inputStream().use { PackInput.readBytes(it, BookLibraryJson.MAX_BYTES.toLong()) }
+            val stamp = BookFileStamp(bytes.size, target.lastModified(), CRC32().apply { update(bytes) }.value)
+            val cached = bookCache[key]
+            if (cached != null && cached.stamp == stamp) return@synchronized cached.value
+            val decoded = BookLibraryJson.decode(bytes.toString(Charsets.UTF_8))
+            if (bookCache.size >= MAX_CACHE_ENTRIES) bookCache.clear()
+            bookCache[key] = CachedBooks(stamp, decoded)
+            decoded
+        } catch (error: Exception) {
+            bookCache.remove(key)
+            throw RulesStoreException("书籍配置无法读取，原文件已保留；请从备份恢复", error)
+        }
     }
 
     fun prepare(
@@ -77,6 +94,7 @@ class BookRolesRepository(private val directory: File) {
         voiceGenders: Map<String, Int> = emptyMap(),
         requireAvailablePoolSelection: Boolean = false,
         genderHints: GenderHintSet = GenderHintSet(),
+        resolvedCandidateName: String? = null,
     ): BookLibrary = edit(expected) { book ->
         val cleaned = character.copy(name = character.name.trim(),
             aliases = character.aliases.map { it.trim() }.filter { it.isNotBlank() && it != character.name.trim() }.distinct())
@@ -91,8 +109,9 @@ class BookRolesRepository(private val directory: File) {
         if (index < 0) characters += cleaned else characters[index] = cleaned
         val previousNames = book.characters.firstOrNull { it.id == cleaned.id }?.names
             ?: expected.characters.firstOrNull { it.id == cleaned.id && book.candidates.any { candidate -> candidate.name == it.name } }?.names.orEmpty()
-        val removedNames = previousNames - cleaned.names.toSet()
-        book.copy(characters = characters, candidates = book.candidates.filterNot { it.name in cleaned.names || it.name in removedNames },
+        val resolvedName = resolvedCandidateName?.trim()?.takeIf { it.isNotEmpty() }
+        val removedNames = (previousNames + listOfNotNull(resolvedName)) - cleaned.names.toSet()
+        book.copy(characters = characters, candidates = book.candidates.filterNot { it.name in cleaned.names || it.name in removedNames || it.name == resolvedName },
             ignoredNames = ((book.ignoredNames + removedNames).distinct() - cleaned.names.toSet()).takeLast(BookLibraryJson.MAX_IGNORED_NAMES))
             .assignPending(usableIds, voiceGenders, genderHints)
     }
@@ -115,10 +134,22 @@ class BookRolesRepository(private val directory: File) {
         require(book.voicePool.any { it in usableIds }) { "当前声音池没有可用音色，请先在声音池中选择可用声音" }
         book.reassignPoolCharacters(usableIds, voiceGenders, genderHints)
     }
-    fun ignoreCandidate(expected: BookRoleProfile, name: String): BookLibrary = edit(expected) { book ->
-        check(book.candidates.any { it.name == name }) { "候选已变化，请刷新" }
-        book.copy(candidates = book.candidates.filterNot { it.name == name },
-            ignoredNames = (book.ignoredNames + name).distinct().takeLast(BookLibraryJson.MAX_IGNORED_NAMES))
+    fun ignoreCandidate(expected: BookRoleProfile, name: String): BookLibrary = synchronized(CONFIGURATION_LOCK) {
+        val current = load()
+        val book = current.books.firstOrNull { it.id == expected.id } ?: error("书籍已删除")
+        val cleaned = name.trim()
+        require(cleaned.isNotEmpty()) { "忽略称呼不能为空" }
+        val updated = book.copy(
+            candidates = book.candidates.filterNot { it.name == cleaned },
+            ignoredNames = (book.ignoredNames + cleaned).distinct().takeLast(BookLibraryJson.MAX_IGNORED_NAMES),
+        )
+        replace(current, updated)
+    }
+
+    fun removeIgnoredName(expected: BookRoleProfile, name: String): BookLibrary = synchronized(CONFIGURATION_LOCK) {
+        val current = load()
+        val book = current.books.firstOrNull { it.id == expected.id } ?: error("书籍已删除")
+        replace(current, book.copy(ignoredNames = book.ignoredNames.filterNot { it == name }))
     }
     fun resetIgnored(expected: BookRoleProfile): BookLibrary = edit(expected) { it.copy(ignoredNames = emptyList()) }
 
@@ -129,36 +160,44 @@ class BookRolesRepository(private val directory: File) {
         usableIds: Set<String> = emptySet(),
         voiceGenders: Map<String, Int> = emptyMap(),
         genderHints: GenderHintSet = GenderHintSet(),
+        excludedNames: Set<String> = emptySet(),
     ): BookLibrary? {
         if (expected?.discoverCharacters != true) return null
-        val found = app.noveltts.domain.CharacterDiscovery.find(text)
+        val known = expected.characters.flatMap { it.names }.toSet() + excludedNames
+        val found = app.noveltts.domain.CharacterDiscovery.find(text, known)
         if (found.isEmpty()) return null
         return synchronized(CONFIGURATION_LOCK) {
             val current = load()
             val book = current.activeBook
             if (book == null || book.id != expected.id || book.revision != expected.revision || !book.discoverCharacters) return@synchronized null
-            val owned = book.characters.flatMap { it.names }.toSet() + book.ignoredNames
+            val owned = book.characters.flatMap { it.names }.toSet() + book.ignoredNames + excludedNames
             val fresh = found.filterNot { it.name in owned }
             if (fresh.isEmpty()) return@synchronized current
+            val candidates = book.candidates.associateByTo(linkedMapOf()) { it.name }
+            fresh.forEach { candidate ->
+                val prior = candidates[candidate.name]
+                if (prior != null || candidates.size < BookLibraryJson.MAX_CANDIDATES) {
+                    candidates[candidate.name] = candidate.copy(
+                        evidence = (prior?.evidence.orEmpty() + candidate.evidence).distinct().take(3),
+                    )
+                }
+            }
             val updated = if (book.autoAdoptCharacters) {
                 val existingCharacters = book.characters.toMutableList()
                 val adoptedNames = HashSet<String>()
                 fresh.forEach { candidate ->
-                    if (existingCharacters.size < BookLibraryJson.MAX_CHARACTERS && adoptedNames.add(candidate.name)) {
-                        existingCharacters += BookCharacter(name = candidate.name, voiceMode = app.noveltts.domain.BookVoiceMode.POOL)
+                    val staged = candidates[candidate.name] ?: candidate
+                    val qualifies = app.noveltts.domain.CharacterDiscovery.isFastTrackName(staged.name) ||
+                        staged.evidence.size >= AUTO_ADOPT_MIN_EVIDENCE
+                    if (qualifies && existingCharacters.size < BookLibraryJson.MAX_CHARACTERS && adoptedNames.add(staged.name)) {
+                        existingCharacters += BookCharacter(name = staged.name, voiceMode = app.noveltts.domain.BookVoiceMode.POOL)
                     }
                 }
                 book.copy(
                     characters = existingCharacters,
-                    candidates = book.candidates.filterNot { it.name in adoptedNames },
+                    candidates = candidates.values.filterNot { it.name in adoptedNames },
                 ).assignPending(usableIds, voiceGenders, genderHints)
             } else {
-                val candidates = book.candidates.associateByTo(linkedMapOf()) { it.name }
-                fresh.forEach { candidate ->
-                    val prior = candidates[candidate.name]
-                    if (prior != null || candidates.size < BookLibraryJson.MAX_CANDIDATES)
-                        candidates[candidate.name] = candidate.copy(evidence = (prior?.evidence.orEmpty() + candidate.evidence).distinct().take(3))
-                }
                 book.copy(candidates = candidates.values.toList())
             }
             if (updated == book) current else replace(current, updated)
@@ -172,8 +211,9 @@ class BookRolesRepository(private val directory: File) {
         usableIds: Set<String> = emptySet(),
         voiceGenders: Map<String, Int> = emptyMap(),
         genderHints: GenderHintSet = GenderHintSet(),
+        excludedNames: Set<String> = emptySet(),
     ): BookLibrary? = try {
-        recordCandidates(expected, text, usableIds, voiceGenders, genderHints)
+        recordCandidates(expected, text, usableIds, voiceGenders, genderHints, excludedNames)
     } catch (_: Exception) {
         app.noveltts.engine.DiagnosticsLog.warn(app.noveltts.engine.Category.STORAGE, "本次人物候选未保存，请在书籍页刷新配置")
         null
@@ -237,16 +277,28 @@ class BookRolesRepository(private val directory: File) {
     private fun write(library: BookLibrary, backupCurrent: Boolean = true): BookLibrary {
         val next = library.copy(revision = revision())
         val text = BookLibraryJson.encode(next)
+        val key = file.canonicalPath
+        bookCache.remove(key)
         AtomicFiles.writeText(
             target = file,
             text = text,
             backupFile = if (backupCurrent) File(directory, "$FILE.bak") else null,
         )
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        if (file.exists()) {
+            bookCache[key] = CachedBooks(BookFileStamp(bytes.size, file.lastModified(), CRC32().apply { update(bytes) }.value), next)
+        }
         return next
     }
 
+    private data class BookFileStamp(val length: Int, val lastModified: Long, val crc32: Long)
+    private data class CachedBooks(val stamp: BookFileStamp, val value: BookLibrary)
+
     companion object {
         const val FILE = "book-roles.json"
+        const val AUTO_ADOPT_MIN_EVIDENCE = 2
+        private const val MAX_CACHE_ENTRIES = 16
+        private val bookCache = HashMap<String, CachedBooks>()
         private fun revision() = UUID.randomUUID().toString()
 
         /** Conflicts are whole books by stable ID; same titles may belong to different books. */

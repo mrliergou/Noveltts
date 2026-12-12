@@ -50,7 +50,42 @@ internal class SpeakerEvidence(regexes: List<Regex?>, private val preferredRoles
                 else -> resolved[resolved.lastIndex] = Mention(prior.start, hit.end, prior.owners + hit.owners)
             }
         }
-        return Matches(resolved)
+        return Matches(collapseAppositives(text, resolved))
+    }
+
+    /**
+     * Adjacent title/occupation + proper name (e.g. 教职工陆野, 杜鹃老师) refers to the same person;
+     * let the specific name win so occupation rules never collide with proper characters.
+     */
+    private fun collapseAppositives(text: String, mentions: List<Mention>): List<Mention> {
+        if (mentions.size < 2) return mentions
+        val collapsed = mutableListOf<Mention>()
+        var i = 0
+        while (i < mentions.size) {
+            val current = mentions[i]
+            val next = mentions.getOrNull(i + 1)
+            if (next != null && current.end == next.start &&
+                current.owner != null && next.owner != null && current.owner != next.owner
+            ) {
+                val left = text.substring(current.start, current.end)
+                val right = text.substring(next.start, next.end)
+                val leftIsTitle = left in SpeechCues.OCCUPATION_TITLES || left in SpeechCues.TITLE_SUFFIXES
+                val rightIsTitle = right in SpeechCues.OCCUPATION_TITLES || right in SpeechCues.TITLE_SUFFIXES
+                if (leftIsTitle && !rightIsTitle) {
+                    collapsed += Mention(current.start, next.end, next.owners)
+                    i += 2
+                    continue
+                }
+                if (!leftIsTitle && rightIsTitle) {
+                    collapsed += Mention(current.start, next.end, current.owners)
+                    i += 2
+                    continue
+                }
+            }
+            collapsed += current
+            i++
+        }
+        return collapsed
     }
 
     fun explicit(sentence: String, barred: Set<Int>): Result {
@@ -63,7 +98,7 @@ internal class SpeakerEvidence(regexes: List<Regex?>, private val preferredRoles
             val matched = mentions(clause)
             if (matched.overflow) return Result(blocksWeak = true)
             val hits = matched.mentions
-            val verb = SPEECH_END.find(clause)
+            val verb = SpeechCues.SPEECH_END.find(clause)
             if (NO_SPEECH.containsMatchIn(clause) || REPORTED_SPEECH.containsMatchIn(clause)) {
                 blocksWeak = true
             } else if (verb != null) {
@@ -71,12 +106,12 @@ internal class SpeakerEvidence(regexes: List<Regex?>, private val preferredRoles
                 val body = clause.substring(0, verb.range.first).trim()
                 val speaker = when {
                     hits.any { it.owner == null } -> null
-                    beforeVerb.isEmpty() && MODIFIERS.matches(body) -> subject
+                    beforeVerb.isEmpty() && CARRY_MODIFIERS.matches(body) -> subject
                     beforeVerb.size == 1 -> {
                         val hit = beforeVerb.single()
                         val prefix = clause.substring(0, hit.start).trim()
                         val tail = clause.substring(hit.end, verb.range.first).trim()
-                        if (!objectPrefix(prefix) && (MODIFIERS.matches(tail) || PRONOUN_ADDRESSEE.matches(tail))) hit.owner else null
+                        if (!objectPrefix(prefix) && (PRONOUN_ADDRESSEE.matches(tail) || validSpeakerTail(tail))) hit.owner else null
                     }
                     beforeVerb.size == 2 -> {
                         val first = beforeVerb[0]
@@ -84,7 +119,7 @@ internal class SpeakerEvidence(regexes: List<Regex?>, private val preferredRoles
                         val relation = clause.substring(first.end, last.start).trim()
                         val tail = clause.substring(last.end, verb.range.first).trim()
                         when {
-                            !MODIFIERS.matches(tail) -> null
+                            !validSpeakerTail(tail) -> null
                             ADDRESSEE.matches(relation) && !objectPrefix(clause.substring(0, first.start).trim()) -> first.owner
                             PERCEIVED.matches(relation) -> last.owner
                             else -> null
@@ -104,7 +139,10 @@ internal class SpeakerEvidence(regexes: List<Regex?>, private val preferredRoles
             }
             // Only carry a locally named subject; an unknown intervening actor breaks the link.
             subject = if (hits.isNotEmpty() && hits.first().start == 0 && hits.all { it.owner != null }) {
-                hits.mapNotNull { it.owner }.distinct().singleOrNull()
+                val first = hits.first()
+                val afterFirst = clause.substring(first.end).trimStart()
+                if (afterFirst.startsWith('的') && !SpeechCues.isSelfPossessive(afterFirst)) null
+                else hits.mapNotNull { it.owner }.distinct().singleOrNull()
             } else null
         }
         return Result(speakers, blocksWeak, conflict || speakers.size > 1)
@@ -128,18 +166,118 @@ internal class SpeakerEvidence(regexes: List<Regex?>, private val preferredRoles
                 return source.owner?.takeUnless { it in barred }
             }
             val first = matches.mentions.firstOrNull() ?: continue
-            // A listener/object does not become a speaker just because it is the only known name.
+            // A listener/object/possessor does not become a speaker just because it is the only known name.
+            val after = clause.substring(first.end).trimStart()
             if (objectPrefix(clause.substring(0, first.start).trim()) ||
-                LISTENER.containsMatchIn(clause.substring(first.end).trimStart())) continue
+                (after.startsWith('的') && !SpeechCues.isSelfPossessive(after)) ||
+                LISTENER.containsMatchIn(after)) continue
             return first.owner?.takeUnless { it in barred }
         }
         return null
+    }
+
+    /**
+     * Extract a single salient acting character from a narration-only paragraph so an immediately
+     * following bare quote can inherit it (e.g. "常磐丁香叹了口气。\n“还是没能说出口……”").
+     */
+    fun narrationActor(paragraph: String): Int? {
+        if (paragraph.length > MAX_NARRATION_CHARS ||
+            SpeechCues.isChapterOrSceneBreak(paragraph) ||
+            SpeechCues.hasCrowdCue(paragraph) ||
+            NO_SPEECH.containsMatchIn(paragraph) ||
+            REPORTED_SPEECH.containsMatchIn(paragraph)
+        ) return null
+        val trimmed = paragraph.trim().trimEnd { it in SENTENCE_STOPS }
+        if (trimmed.isEmpty()) return null
+        val lastSentence = trimmed.substring(trimmed.indexOfLast { it in SENTENCE_STOPS } + 1).trim()
+        if (lastSentence.isEmpty()) return null
+        val actors = linkedSetOf<Int>()
+        for (clause in clauses(lastSentence)) {
+            val matches = mentions(clause)
+            if (matches.overflow || matches.mentions.any { it.owner == null }) return null
+            val heardVoice = HEARD_VOICE.find(clause)
+            if (heardVoice != null) {
+                val suffix = heardVoice.groups[1] ?: return null
+                val source = matches.mentions.firstOrNull { it.end == suffix.range.first } ?: return null
+                val prefix = clause.substring(0, source.start)
+                if (!DIRECT_HEARING.containsMatchIn(prefix) || NEGATED_HEARING.containsMatchIn(prefix)) return null
+                source.owner?.let { actors += it }
+                continue
+            }
+            for (hit in matches.mentions) {
+                val prefix = clause.substring(0, hit.start).trim()
+                val after = clause.substring(hit.end).trimStart()
+                if (objectPrefix(prefix) || (after.startsWith('的') && !SpeechCues.isSelfPossessive(after)) || LISTENER.containsMatchIn(after)) continue
+                hit.owner?.let { actors += it }
+            }
+        }
+        return actors.singleOrNull()
     }
 
     fun vocatives(quote: String): Set<Int> {
         val text = quote.trimStart()
         val first = mentions(text.take(MAX_VOCATIVE_CHARS)).mentions.firstOrNull() ?: return emptySet()
         return if (first.start == 0 && text.getOrNull(first.end) in VOCATIVE_SEPARATORS) first.owners else emptySet()
+    }
+
+    data class PronounCue(val pronoun: Char, val excludedOwners: Set<Int>)
+
+    /**
+     * Double-guarded pronoun cue (他/她) for narration adjacent to dialogue or narration-only paragraphs:
+     * Guard 1: excludes any known character appearing in object position in the same sentence (e.g. 他瞪向方源).
+     * Guard 2: aborts if an earlier clause in the sentence introduces an unknown named subject (e.g. 贾金生的脸上……他背部一挺).
+     */
+    fun pronounCue(sentence: String): PronounCue? {
+        if (sentence.length > MAX_NARRATION_CHARS ||
+            SpeechCues.isChapterOrSceneBreak(sentence) ||
+            SpeechCues.hasCrowdCue(sentence) ||
+            NO_SPEECH.containsMatchIn(sentence) ||
+            REPORTED_SPEECH.containsMatchIn(sentence)
+        ) return null
+        val parts = clauses(sentence)
+        val excluded = linkedSetOf<Int>()
+        var foundPronoun: Char? = null
+        for ((idx, clause) in parts.withIndex()) {
+            val matched = mentions(clause)
+            if (matched.overflow) return null
+            for (hit in matched.mentions) {
+                val prefix = clause.substring(0, hit.start).trim()
+                if (objectPrefix(prefix) || PRONOUN_TARGET_VERB.containsMatchIn(prefix)) {
+                    excluded += hit.owners
+                } else {
+                    // A known non-object character exists in this sentence; prefer named attribution over pronoun guessing.
+                    return null
+                }
+            }
+            val pm = PRONOUN_SUBJECT.find(clause)
+            if (pm != null) {
+                val pIndex = pm.groups[1]!!.range.first
+                val pre = clause.substring(0, pIndex).trim()
+                val post = clause.substring(pIndex + 1).trimStart()
+                if (!objectPrefix(pre) && !PRONOUN_TARGET_VERB.containsMatchIn(pre) &&
+                    !post.startsWith('们') && (!post.startsWith('的') || SpeechCues.isSelfPossessive(post)) &&
+                    !LISTENER.containsMatchIn(post)
+                ) {
+                    // Guard 2: if a prior clause started with an unknown named subject (not a known role), do not hijack its pronoun.
+                    for (prevIdx in 0 until idx) {
+                        if (UNKNOWN_SUBJECT_CLAUSE.containsMatchIn(parts[prevIdx])) return null
+                    }
+                    foundPronoun = pm.groupValues[1][0]
+                }
+            }
+        }
+        return foundPronoun?.let { PronounCue(it, excluded) }
+    }
+
+    /**
+     * Allow any concise manner/emotion/action predicate between a known subject and a speech verb
+     * (e.g. 陆野硬气道, 陆野诧异道, 经理乐呵呵道) while blocking possessives (except self mind/body/voice), negation, and second actors.
+     */
+    private fun validSpeakerTail(tail: String): Boolean {
+        if (tail.isEmpty()) return true
+        if (tail.length > MAX_SPEAKER_TAIL_CHARS) return false
+        if (tail.startsWith('的') && !SpeechCues.isSelfPossessive(tail)) return false
+        return !TAIL_BLOCKERS.containsMatchIn(tail)
     }
 
     private fun objectPrefix(prefix: String): Boolean = OBJECT_PREFIX.containsMatchIn(prefix)
@@ -152,24 +290,33 @@ internal class SpeakerEvidence(regexes: List<Regex?>, private val preferredRoles
         private const val MAX_VOCATIVE_CHARS = 128
         private const val MAX_CLAUSE_CHARS = 512
         private const val MAX_NARRATION_CHARS = 2048
+        private const val MAX_SPEAKER_TAIL_CHARS = 12
+        private val SENTENCE_STOPS = setOf('。', '！', '？', '!', '?', '；', ';', '…')
         private val VOCATIVE_SEPARATORS = setOf('，', ',', '！', '!', '？', '?', '：', ':')
         private const val MODIFIER =
             "(?:\\s|又|也|才|便|就|则|則|却|卻|仍|还|還|忙|急忙|连忙|連忙|随即|隨即|接着|接著|继续|繼續|" +
             "缓缓|緩緩|轻轻|輕輕|低声|低聲|小声|小聲|大声|大聲|高声|高聲|沉声|沉聲|冷冷|厉声|厲聲|" +
             "诚恳|誠懇|平静|平靜|认真|認真|无奈|無奈|痛快|沉思|笑着|笑著|笑|叹息|嘆息|开口|開口|" +
-            "转头|轉頭|转身|轉身|回头|回頭|忍不住|不禁|地)*"
-        private val MODIFIERS = Regex(MODIFIER)
-        private val ADDRESSEE = Regex("$MODIFIER(?:对|對|向|朝|冲|衝)")
-        private val PRONOUN_ADDRESSEE = Regex("$MODIFIER(?:对|對|向|朝|冲|衝)(?:他|她|它|他们|他們|她们|她們|众人|眾人|大家|对方|對方)$MODIFIER")
+            "转头|轉頭|转身|轉身|回头|回頭|忍不住|不禁|不由|微笑|轻笑|冷笑|苦笑|干笑|诧异|惊讶|硬气|" +
+            "好奇|犹豫|淡然|激动|得意|主动|结巴|乐呵呵|笑眯眯|地|着|著)*"
+        private val CARRY_MODIFIERS = Regex(MODIFIER)
+        private val TAIL_BLOCKERS = Regex(
+            "(?:没|沒|未|不肯|不愿|不願|不再|不敢|拒绝|拒絕|让|讓|叫|被|请|請|" +
+                "听见|聽見|听到|聽到|听着|聽著|听|聽|想起|回忆|回憶|忆起|憶起|记得|記得|听说|聽說|和|与|與|跟)"
+        )
+        private val ADDRESSEE = Regex("$MODIFIER(?:对|對|向|朝|冲|衝)(?:(?:那位|这位|那名|这名|那个|这个|一旁|身旁|眼前)[\\p{IsHan}]{0,2})?")
+        private val PRONOUN_ADDRESSEE = Regex("$MODIFIER(?:对|對|向|朝|冲|衝)(?:他|她|它|他们|他們|她们|她們|众人|眾人|大家|对方|對方).{0,10}")
         private val PERCEIVED = Regex("$MODIFIER(?:听见|聽見|听到|聽到|听着|聽著|听|聽)")
         private const val HEARING_VERB = "(?:听见|聽見|听到|聽到|传来|傳來)"
         private val HEARD_VOICE = Regex("${HEARING_VERB}.*?(的(?:声音|聲音|说话声|說話聲))$")
         private val DIRECT_HEARING = Regex("${HEARING_VERB}了?\\s*$")
         private val NEGATED_HEARING = Regex("(?:没|沒|未|不)(?:有|能|曾|再)?${HEARING_VERB}了?\\s*$")
         private val ACTION_TARGET = Regex("$MODIFIER(?:看向|看着|看著|望向|望着|望著|盯着|盯著)")
-        private val OBJECT_PREFIX = Regex("(?:对|對|向|朝|冲|衝|让|讓|叫|请|請|看着|看著|看向|望着|望著|望向|盯着|盯著)$")
+        private val OBJECT_PREFIX = Regex("(?:对|對|向|朝|冲|衝|让|讓|叫|请|請|从|從|看着|看著|看向|望着|望著|望向|盯着|盯著|瞪向|瞪着|回复完|回復完|问完|問完|跟着|跟著|陪着|陪著)$")
+        private val PRONOUN_TARGET_VERB = Regex("(?:瞪向|瞪着|看着|看向|望着|望向|盯着|对着|对|向|朝|冲|拍了拍|拉住|抓住|指着)$")
+        private val PRONOUN_SUBJECT = Regex("(?:^|\\s|此时|这时|此刻|旋即|随后|终于|于是|但|而|可|却)(他|她)")
+        private val UNKNOWN_SUBJECT_CLAUSE = Regex("^[\\p{IsHan}]{2,4}(?:的(?:脸|眉|眼|神色|神情|心中|心里|声音|语气|嘴角)|一愣|一怔|皱眉|冷笑|微笑|点头|摇头|起身|站起|走上|脸色|神色|呆立)")
         private val LISTENER = Regex("^(?:\\s|仔细|仔細|认真|認真|静静|靜靜|默默|地)*(?:闻言|聞言|听了|聽了|听罢|聽罷|听到|聽到|听见|聽見|听完|聽完|听后|聽後|听着|聽著|听|聽)")
-        private val SPEECH_END = Regex("(?:说道|說道|问道|問道|答道|喊道|叫道|大喝(?:道)?|喝道|吼道|骂道|罵道|笑道|叹道|嘆道|回答|反问|反問|询问|詢問|说|說|问|問|答|喊|吼|喝|骂|罵|道|曰)$")
         private val NO_SPEECH = Regex("(?:没有|沒有|没|沒|并未|並未|未曾|从未|從未|不曾|不肯|不愿|不願|不再|不敢|拒绝|拒絕)(?:\\s|开口|開口)*(?:说|說|问|問|答|回答|开口|開口)|沉默不语|沉默不語|一言不发|一言不發")
         private val REPORTED_SPEECH = Regex("(?:想起|回忆|回憶|忆起|憶起|记得|記得|听说|聽說).*(?:说过|說過|问过|問過|曾说|曾說)")
     }

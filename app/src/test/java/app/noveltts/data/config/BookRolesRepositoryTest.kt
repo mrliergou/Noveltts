@@ -142,5 +142,43 @@ class BookRolesRepositoryTest {
         assertEquals(listOf("沈砚", "账房先生", "叔父", "伯母", "陈嬷嬷"), saved.characters.map { it.name })
         assertTrue(saved.candidates.isEmpty())
         assertTrue(saved.characters.drop(2).all { it.voiceMode == BookVoiceMode.POOL && it.voiceId == voice })
+
+        // Global active AUTO roles must not be auto-adopted into book pool to hijack their voice
+        val globalRoles = app.noveltts.domain.RuleSet(items = listOf(
+            app.noveltts.domain.RoleRule(
+                id = "hero", name = "主角", pattern = "陆离|阿离", voiceIds = listOf(voice),
+                matchScope = app.noveltts.domain.RoleMatchScope.AUTO, enabled = true,
+            ),
+            app.noveltts.domain.RoleRule(
+                id = "disabled", name = "小智", pattern = "小智", voiceIds = listOf(voice),
+                matchScope = app.noveltts.domain.RoleMatchScope.AUTO, enabled = false,
+            ),
+        ))
+        val excluded = app.noveltts.domain.RoleAliases.activeGlobalNames(globalRoles)
+        assertEquals(setOf("主角", "陆离", "阿离"), excluded)
+        autoRepo.recordCompletedCandidates(
+            autoRepo.load().activeBook,
+            "陆离也说道：“出发。”\n小智惊讶地问道：“去哪？”",
+            setOf(voice),
+            excludedNames = excluded,
+        )
+        val afterGlobal = autoRepo.load().activeBook!!
+        assertTrue(afterGlobal.characters.none { it.name == "陆离" || it.name == "陆离也" })
+        assertTrue(afterGlobal.characters.any { it.name == "小智" })
+
+        // Staged auto-adoption (Option A): Tier-S adopts on 1st hit; Tier-B (non-surname / occupation) adopts on 2nd distinct quote;
+        // known characters anchor modifiers like 陆野硬气 so no duplicate character is created.
+        val stagedRepo = BookRolesRepository(Files.createTempDirectory("staged-adopt").toFile())
+        stagedRepo.create(BookRoleProfile(name = "staged", voicePool = listOf(voice), discoverCharacters = true, autoAdoptCharacters = true), true)
+        stagedRepo.recordCompletedCandidates(stagedRepo.load().activeBook, "陆野道：“你好。”\n铁旋笑道：“欢迎！”\n教职工提醒道：“上课了。”", setOf(voice))
+        val afterFirst = stagedRepo.load().activeBook!!
+        assertEquals(listOf("陆野"), afterFirst.characters.map { it.name })
+        assertEquals(setOf("铁旋", "教职工"), afterFirst.candidates.map { it.name }.toSet())
+
+        // Second distinct quote promotes Tier-B; 陆野硬气 is anchored to known 陆野 and ignored.
+        stagedRepo.recordCompletedCandidates(stagedRepo.load().activeBook, "陆野硬气道：“买！”\n铁旋答道：“来战吧！”\n教职工出声道：“明天比赛。”", setOf(voice))
+        val afterSecond = stagedRepo.load().activeBook!!
+        assertEquals(listOf("陆野", "铁旋", "教职工"), afterSecond.characters.map { it.name })
+        assertTrue(afterSecond.candidates.isEmpty())
     }
 }

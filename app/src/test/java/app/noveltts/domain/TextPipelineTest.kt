@@ -217,5 +217,14 @@ class TextPipelineTest {
         assertEquals(2f, SynthesisParameters.pitch(4f))
         assertEquals(1f, SynthesisParameters.rate(Float.NaN))
         assertEquals(0f, SynthesisParameters.volume(-2f))
+
+        // Regression: ASCII-only group digits preserve fullwidth digits like ０ after $0, and escaped (?<name>) is rejected
+        val fullwidthRule = ReplacementRule(name = "fw", find = "(abc)", replaceWith = "$0０", isRegex = true)
+        assertNull(RuleValidation.localReplacementError(fullwidthRule))
+        assertEquals("abc０", ReplacementBudget().replace("abc", fullwidthRule))
+        val nonMatching = "unchanged-text"
+        org.junit.Assert.assertSame(nonMatching, ReplacementBudget().replace(nonMatching, ReplacementRule(name = "miss", find = "xyz", replaceWith = "123")))
+        val escapedGroupRule = ReplacementRule(name = "esc", find = "\\(\\?<foo>abc", replaceWith = "\${foo}", isRegex = true)
+        assertNotNull(RuleValidation.localReplacementError(escapedGroupRule))
     }
 }

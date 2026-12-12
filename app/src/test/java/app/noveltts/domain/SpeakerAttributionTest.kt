@@ -132,4 +132,129 @@ class SpeakerAttributionTest {
         assertEquals(listOf("易心"), quoteVoices(build("易心道：“走吧。”")))
         assertEquals(listOf("dialogue"), quoteVoices(build("“到了。”")))
     }
+
+    @Test
+    fun tolerantEmotionPredicatesAppositivesInlineQuotesAndCarryover() {
+        val luye = auto("陆野")
+        val chihong = auto("赤红")
+        val dingxiang = auto("常磐丁香")
+        val dujuan = auto("杜鹃")
+        val staff = auto("教职工")
+        val roles = listOf(luye, chihong, dingxiang, dujuan, staff)
+
+        // Same character keeps consistent voice across arbitrary manner/emotion verbs
+        val emotions = listOf(
+            "陆野微笑道：“你好。”",
+            "“买！”陆野硬气道。",
+            "陆野诧异道：“真的吗？”",
+            "回复完陆野后，赤红一拍脑袋，惊呼道：“差点忘了！”",
+            "“有第二次，就有第三次嘛。”教职工乐呵呵道，“您一看就是冠军。”",
+        ).joinToString("\n")
+        val emotionResult = build(emotions, roles)
+        assertEquals(listOf("陆野", "陆野", "陆野", "赤红", "教职工", "教职工"), quoteVoices(emotionResult))
+        assertTrue(dialogue(emotionResult).all { it.attribution?.confidence == Confidence.HIGH })
+
+        // Possessive guard: 陆野的朋友说道 must not attribute to 陆野
+        assertEquals(listOf("dialogue"), quoteVoices(build("陆野的朋友说道：“你好。”", roles)))
+
+        // Appositive priority: 教职工陆野 -> 陆野, while standalone 教职工 -> 教职工
+        val appositive = "教职工陆野道：“安静。”\n教职工提醒道：“开课了。”"
+        assertEquals(listOf("陆野", "教职工"), quoteVoices(build(appositive, roles)))
+
+        // Inline scare-quotes stay narration without switching voices mid-sentence
+        val inline = build("挠了挠头，陆野给“战斗之人”的评论点了个赞，顺手点开他的主页。", roles)
+        assertTrue(dialogue(inline).isEmpty())
+        assertTrue(inline.segments.all { !it.isDialogue && it.voiceId == "narrator" })
+
+        // Narration-only paragraph subject carries over to immediately following bare quote
+        val narrationLead = "常磐丁香一愣，望着赤红急匆匆的背影，但还是遗憾地叹了口气。\n“还是，没能把电影的事说出口呢……”"
+        assertEquals(listOf("常磐丁香"), quoteVoices(build(narrationLead, roles)))
+
+        // Crowd cue or chapter break clears narration carry-over
+        val crowdBreak = "陆野乐呵呵地刷着弹幕。\n“封面通知书。”"
+        assertEquals(listOf("dialogue"), quoteVoices(build(crowdBreak, roles)))
+        val chapterBreak = "陆野微笑道：“下章见。”\n第十二章 新的开始\n“你好。”"
+        assertEquals(listOf("陆野", "dialogue"), quoteVoices(build(chapterBreak, roles)))
+
+        // Cross-request DialogueCarryover + DialogueSessionMemory (external reader per-paragraph flow)
+        DialogueSessionMemory.clearAll()
+        val rolesSet = RuleSet(items = roles)
+        val digest = DialogueSessionMemory.rolesDigest(rolesSet)
+        val p1 = TextPipeline.build(
+            "常磐丁香一愣，望着赤红急匆匆的背影，叹了口气。",
+            defaultVoices, roles, emptyList(), true,
+            unattributedPolicy = UnattributedPolicy.INHERIT,
+        )
+        DialogueSessionMemory.commit("system", "b1", "rev1", digest, p1.nextCarryover, nowMs = 1_000L)
+        val carry1 = DialogueSessionMemory.peek("system", "b1", "rev1", digest, nowMs = 2_000L)
+        val p2 = TextPipeline.build(
+            "“还是，没能说出口呢……”",
+            defaultVoices, roles, emptyList(), true,
+            unattributedPolicy = UnattributedPolicy.INHERIT,
+            carryover = carry1,
+        )
+        assertEquals(listOf("常磐丁香"), quoteVoices(p2))
+        // Expired TTL, backward clock jump, changed book revision, or group toggle invalidates carryover cleanly
+        assertNull(DialogueSessionMemory.peek("system", "b1", "rev1", digest, nowMs = 100_000L))
+        assertNull(DialogueSessionMemory.peek("system", "b1", "rev1", digest, nowMs = 500L))
+        DialogueSessionMemory.commit("system", "b1", "rev1", digest, p2.nextCarryover, nowMs = 2_000L)
+        assertNull(DialogueSessionMemory.peek("system", "b1", "rev2", digest, nowMs = 3_000L))
+        val toggledGroupDigest = DialogueSessionMemory.rolesDigest(
+            RuleSet(groups = listOf(RuleGroup(RuleGroup.DEFAULT_ID, "默认", enabled = false)), items = roles),
+        )
+        org.junit.Assert.assertNotEquals(digest, toggledGroupDigest)
+        DialogueSessionMemory.clearAll()
+    }
+
+    @Test
+    fun curatedSievesHandleMidClauseInlineSelfPossessiveAddresseeDeterminerAndGuardedPronouns() {
+        val fangyuan = auto("方源").copy(voicePreference = VoicePreference.MALE)
+        val gushi = auto("女蛊师").copy(voicePreference = VoicePreference.FEMALE)
+        val luye = auto("陆野").copy(voicePreference = VoicePreference.MALE)
+        val shanli = auto("山梨博士").copy(voicePreference = VoicePreference.MALE)
+        val roles = listOf(fangyuan, gushi, luye, shanli)
+
+        // Sieve 1: mid-clause embedded scare-quotes stay narration (0 dialogue segments)
+        val inlineTerms = listOf(
+            "打开电脑，输入密码“樱岛麻衣”，皮卡丘的动态屏保顿时亮起。",
+            "这也是为何陆野总是被观众老爷调侃“下饭”的缘故。",
+            "人生就像一个天平，一端放着“现实”，一端放着“内心”。",
+            "生活没有准备，就算是“万事俱备”，不是还欠一缕东风么？",
+        ).joinToString("\n")
+        assertTrue(dialogue(build(inlineTerms, roles)).isEmpty())
+
+        // Sieve 2: self body/mind/voice possessive allowed while other-person possessive stays blocked
+        assertEquals(listOf("山梨博士"), quoteVoices(build("山梨博士的眉头舒展：“下午有几门专业课程。”", roles)))
+        assertEquals(listOf("方源"), quoteVoices(build("“不过就算是没了，也可以再炼制一只。”可惜之后，方源的心中又不禁涌起一阵壮志豪情。", roles)))
+        assertEquals(listOf("dialogue"), quoteVoices(build("方源的朋友说道：“你好。”", roles)))
+
+        // Addressee determiner + new verb (赞道)
+        assertEquals(listOf("方源"), quoteVoices(build("“我要购买一些石头。”方源便对那位女蛊师道。", roles)))
+        assertEquals(listOf("女蛊师"), quoteVoices(build("“公子好手段！”女蛊师立即开口赞道。", roles)))
+
+        // Sieve 3: gender-aware pronoun coreference (他/她) works across paragraphs
+        val pronounFlow = listOf(
+            "方源伸出手，目光定定地看着掌心。",
+            "耳畔是细雨声，他缓缓地闭上眼，喟然一叹：“五百年的经历，真像是个梦啊。”",
+            "女蛊师微笑点头。",
+            "“看来这少年赌性不小。”她心中暗暗评价。",
+        ).joinToString("\n")
+        assertEquals(listOf("方源", "女蛊师"), quoteVoices(build(pronounFlow, roles)))
+
+        // Sieve 3 Guard 1: pronoun targeting a known character as object (他瞪向方源) must NOT attribute to 方源
+        val guardObject = "方源走了进来。\n“是你！”他瞪向方源，有些恼怒。"
+        assertEquals(listOf("dialogue"), quoteVoices(build(guardObject, roles)))
+
+        // Sieve 3 Guard 2: unknown named subject before pronoun (贾金生的脸上……他背部一挺) must NOT hijack to 方源
+        val guardUnknownSubject = "方源看着对面。\n贾金生的脸上顿时流露出惊疑之色，他背部一挺：“你怎么知道？”"
+        assertEquals(listOf("dialogue"), quoteVoices(build(guardUnknownSubject, roles)))
+
+        // Sieve 3 Guard 3: opposite-side explicit conflict must block pronoun hijacking
+        val guardOppositeConflict = "方源走了进来。\n陌生人说道：“我是陌生人。”他拍了拍桌子。\n他看了看四周。“我也是陌生人。”陌生人笑道。"
+        assertEquals(listOf("dialogue", "dialogue"), quoteVoices(build(guardOppositeConflict, roles)))
+
+        // Unknown actor intro resets carryover (走进一位少年 -> bare quote must not inherit 方源)
+        val guardUnknownIntro = "方源站在窗边。\n就在这时，房门被轻轻推开，走进一位少年。\n“哥哥，你怎么站在窗边淋雨？”"
+        assertEquals(listOf("dialogue"), quoteVoices(build(guardUnknownIntro, roles)))
+    }
 }

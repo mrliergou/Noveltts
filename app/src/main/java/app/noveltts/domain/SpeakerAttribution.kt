@@ -59,6 +59,22 @@ object RoleAliases {
     fun wideAlternatives(input: String): List<String>? =
         if ('｜' in input && '\\' !in input) decode(input.replace('｜', '|')) else null
 
+    /** Active global AUTO role names and literal aliases so book discovery does not hijack configured global roles. */
+    fun activeGlobalNames(ruleSet: RuleSet<RoleRule>): Set<String> {
+        val groups = ruleSet.groups.associateBy { it.id }
+        val names = HashSet<String>()
+        ruleSet.items.forEach { rule ->
+            if (!rule.enabled || rule.primaryVoiceId == null) return@forEach
+            if (groups[rule.groupId]?.enabled == false) return@forEach
+            if (rule.matchScope != RoleMatchScope.AUTO) return@forEach
+            rule.name.trim().takeIf { it.isNotEmpty() }?.let { names += it }
+            val aliases = decode(rule.pattern) ?: wideAlternatives(rule.pattern)
+            if (aliases != null) aliases.forEach { alias -> alias.trim().takeIf { it.isNotEmpty() }?.let { names += it } }
+            else if (rule.matchMode == RoleMatchMode.LITERAL_EXACT) rule.pattern.trim().takeIf { it.isNotEmpty() }?.let { names += it }
+        }
+        return names
+    }
+
     fun matchingPattern(rule: RoleRule): String {
         if (rule.matchScope != RoleMatchScope.AUTO || rule.matchMode != RoleMatchMode.REGEX_CONTAINS) return rule.pattern
         return wideAlternatives(rule.pattern)?.let(::encode) ?: rule.pattern
@@ -102,8 +118,8 @@ class SpeakerDecision(val roleIndex: Int, val attribution: Attribution)
 /**
  * 按段落判定每句引语的说话人。只使用用户建好的 AUTO 角色，不猜测新人物。
  *
- * 判定顺序：明确说话证据（前后冲突则放弃）> 不确定的动作/提及 > 沿用上一人。引语内部出现的名字不算证据，
- * 开头被称呼的角色还会被排除，避免把「易心，当初……」读成易心自己的声音。
+ * 判定顺序：明确说话证据（前后冲突则放弃）> 不确定的动作/提及 > 纯旁白段主语承接 / 沿用与问答轮转。
+ * 引语内部出现的名字不算证据，开头被称呼的角色还会被排除，避免把「易心，当初……」读成易心自己的声音。
  *
  * @param regexes 每个 AUTO 角色的称呼正则，无效正则传 null。
  */
@@ -111,16 +127,85 @@ class SpeakerAttributor(
     regexes: List<Regex?>,
     private val policy: UnattributedPolicy,
     preferredRoles: Set<Int> = emptySet(),
+    private val roleIds: List<String> = emptyList(),
+    initialCarryover: DialogueCarryover? = null,
+    private val roleGenders: List<VoicePreference> = emptyList(),
 ) {
     private val evidence = SpeakerEvidence(regexes, preferredRoles)
     private var last = NONE
     private var other = NONE
+    private var narrationActor = NONE
+    private var lastActor = NONE
+    private var lastMale = NONE
+    private var lastFemale = NONE
+    private var narrationGap = 0
     private var previousParagraphHadDialogue = false
+    private var consecutiveBareTurns = 0
+
+    init {
+        if (policy == UnattributedPolicy.INHERIT && initialCarryover != null && roleIds.isNotEmpty()) {
+            val idToIndex = roleIds.withIndex().associate { it.value to it.index }
+            last = initialCarryover.lastRoleId?.let(idToIndex::get) ?: NONE
+            other = initialCarryover.otherRoleId?.let(idToIndex::get) ?: NONE
+            narrationActor = initialCarryover.narrationActorRoleId?.let(idToIndex::get) ?: NONE
+            lastActor = initialCarryover.lastActorRoleId?.let(idToIndex::get) ?: (if (narrationActor != NONE) narrationActor else last)
+            lastMale = initialCarryover.lastMaleRoleId?.let(idToIndex::get) ?: NONE
+            lastFemale = initialCarryover.lastFemaleRoleId?.let(idToIndex::get) ?: NONE
+            narrationGap = initialCarryover.narrationGap.coerceAtLeast(0)
+            consecutiveBareTurns = initialCarryover.consecutiveBareTurns.coerceAtLeast(0)
+            previousParagraphHadDialogue = last != NONE && narrationGap == 0
+        }
+    }
+
+    /** Export minimal in-memory state for sequential external-reader requests. */
+    fun exportCarryover(): DialogueCarryover? {
+        if (policy != UnattributedPolicy.INHERIT || roleIds.isEmpty()) return null
+        val carryover = DialogueCarryover(
+            lastRoleId = roleIds.getOrNull(last),
+            otherRoleId = roleIds.getOrNull(other),
+            narrationActorRoleId = roleIds.getOrNull(narrationActor),
+            narrationGap = narrationGap,
+            consecutiveBareTurns = consecutiveBareTurns,
+            lastActorRoleId = roleIds.getOrNull(lastActor),
+            lastMaleRoleId = roleIds.getOrNull(lastMale),
+            lastFemaleRoleId = roleIds.getOrNull(lastFemale),
+        )
+        return carryover.takeUnless { it.isEmpty }
+    }
 
     /** 逐段调用，顺序必须与原文一致；旁白单元对应 null。 */
     fun paragraph(units: List<SpeechUnit>): List<SpeakerDecision?> {
         if (units.none { it.isDialogue }) {
-            reset()
+            val raw = units.joinToString("") { it.text }
+            if (policy != UnattributedPolicy.INHERIT || SpeechCues.isChapterOrSceneBreak(raw) || SpeechCues.hasCrowdCue(raw)) {
+                reset()
+            } else {
+                narrationGap++
+                val namedActor = evidence.narrationActor(raw)
+                val actor = when {
+                    namedActor != null -> namedActor
+                    SpeechCues.hasUnknownActorIntro(raw) -> {
+                        reset()
+                        return List(units.size) { null }
+                    }
+                    narrationGap <= MAX_NARRATION_GAP -> evidence.pronounCue(raw)?.let { resolvePronoun(it, emptySet()) }
+                    else -> null
+                }
+                if (actor != null) {
+                    narrationActor = actor
+                    recordActor(actor)
+                    if (narrationGap >= MAX_NARRATION_GAP) {
+                        last = NONE
+                        other = NONE
+                        consecutiveBareTurns = 0
+                    }
+                } else if (narrationGap >= MAX_NARRATION_GAP) {
+                    reset()
+                } else {
+                    narrationActor = NONE
+                }
+                previousParagraphHadDialogue = false
+            }
             return List(units.size) { null }
         }
         var dialogueSeen = false
@@ -135,9 +220,22 @@ class SpeakerAttributor(
             val decision = decide(unit.text, lead, trailing, canInherit = previousParagraphHadDialogue || dialogueSeen)
             dialogueSeen = true
             when {
-                decision.roleIndex != NONE -> remember(decision.roleIndex)
+                decision.roleIndex != NONE -> {
+                    remember(decision.roleIndex)
+                    recordActor(decision.roleIndex)
+                    if (before != null || after != null) {
+                        consecutiveBareTurns = 0
+                    } else {
+                        consecutiveBareTurns++
+                    }
+                    narrationActor = NONE
+                    narrationGap = 0
+                }
                 // 旁白交代了一个没建角色的说话人，后面的话不能再算到之前那位头上。
                 before != null || after != null -> reset()
+                else -> {
+                    narrationActor = NONE
+                }
             }
             decision
         }
@@ -145,9 +243,19 @@ class SpeakerAttributor(
         return decisions
     }
 
-    /** Separate a trailing attribution from the next quote's colon-led introduction. */
+    /** Separate a trailing attribution from the next quote's lead-in, supporting both colon and comma bridges. */
     private fun bridge(narration: String): Pair<String?, String> {
-        if (narration.trimEnd().lastOrNull() !in COLONS) return narration to narration
+        val trimmed = narration.trimEnd()
+        val lastStop = trimmed.indexOfLast { it in SENTENCE_ENDS }
+        if (lastStop in 0 until trimmed.lastIndex) {
+            val prefix = trimmed.substring(0, lastStop + 1).trim()
+            val suffix = trimmed.substring(lastStop + 1).trim()
+            if (prefix.isNotEmpty() && suffix.isNotEmpty()) return prefix to suffix
+        }
+        if (trimmed.lastOrNull() !in COLONS) {
+            // Comma-ended split quote ("前半句，" 陆野笑道， "后半句。") shares the same speaker on both sides.
+            return narration to narration
+        }
         val split = narration.indexOfLast { it == '，' || it == ',' }
         if (split < 0) return null to narration
         val prefix = narration.substring(0, split)
@@ -168,36 +276,91 @@ class SpeakerAttributor(
             evidence.explicit(previous, barred) else SpeakerEvidence.Result()
         val back = following?.let { evidence.explicit(it, barred) } ?: SpeakerEvidence.Result()
         val speakers = front.speakers + back.speakers
-        if (front.conflict || back.conflict || speakers.size > 1) return SpeakerDecision(NONE, Attribution.UNKNOWN)
-        speakers.singleOrNull()?.let { speaker ->
-            val fromFront = speaker in front.speakers
-            return decision(speaker, if (fromFront) AttributionKind.LEAD_IN else AttributionKind.TRAILING,
-                Confidence.HIGH, if (fromFront) previous.orEmpty() else following.orEmpty())
-        }
-        if (previous != null && !front.blocksWeak && lead.lastOrNull() in LEAD_IN_ENDINGS) {
-            evidence.weak(previous, reverse = true, barred)?.let {
-                return decision(it, AttributionKind.LEAD_IN, Confidence.MEDIUM, previous)
+        if (speakers.size > 1) return SpeakerDecision(NONE, Attribution.UNKNOWN)
+        if (!front.conflict && !back.conflict) {
+            speakers.singleOrNull()?.let { speaker ->
+                val fromFront = speaker in front.speakers
+                return decision(speaker, if (fromFront) AttributionKind.LEAD_IN else AttributionKind.TRAILING,
+                    Confidence.HIGH, if (fromFront) previous.orEmpty() else following.orEmpty())
             }
         }
-        if (following != null && !back.blocksWeak) {
-            evidence.weak(following, reverse = false, barred)?.let {
-                return decision(it, AttributionKind.TRAILING, Confidence.MEDIUM, following)
+        if (!front.conflict && !back.conflict) {
+            if (previous != null && !front.blocksWeak && lead.lastOrNull() in LEAD_IN_ENDINGS) {
+                evidence.weak(previous, reverse = true, barred)?.let {
+                    return decision(it, AttributionKind.LEAD_IN, Confidence.MEDIUM, previous)
+                }
+            }
+            if (following != null && !back.blocksWeak) {
+                evidence.weak(following, reverse = false, barred)?.let {
+                    return decision(it, AttributionKind.TRAILING, Confidence.MEDIUM, following)
+                }
+            }
+            if (previous != null && !front.blocksWeak) {
+                evidence.weak(previous, reverse = true, barred)?.let {
+                    return decision(it, AttributionKind.NEARBY, Confidence.MEDIUM, previous)
+                }
             }
         }
-        if (previous != null && !front.blocksWeak) {
-            evidence.weak(previous, reverse = true, barred)?.let {
-                return decision(it, AttributionKind.NEARBY, Confidence.MEDIUM, previous)
+        // Double-guarded pronoun coreference (他/她) when no known character spoke in adjacent narration.
+        if (policy == UnattributedPolicy.INHERIT && speakers.isEmpty() && (before != null || after != null)) {
+            if (previous != null && !back.conflict) {
+                evidence.pronounCue(previous)?.let { cue ->
+                    resolvePronoun(cue, barred)?.let { resolved ->
+                        val kind = if (lead.lastOrNull() in LEAD_IN_ENDINGS) AttributionKind.LEAD_IN else AttributionKind.NEARBY
+                        return decision(resolved, kind, Confidence.MEDIUM, previous)
+                    }
+                }
+            }
+            if (following != null && !front.conflict) {
+                evidence.pronounCue(following)?.let { cue ->
+                    resolvePronoun(cue, barred)?.let { resolved ->
+                        return decision(resolved, AttributionKind.TRAILING, Confidence.MEDIUM, following)
+                    }
+                }
             }
         }
-        if (policy == UnattributedPolicy.INHERIT && canInherit && before == null && after == null && last != NONE) {
-            if (last !in barred) return SpeakerDecision(last, Attribution(AttributionKind.CONTINUED, Confidence.MEDIUM))
-            if (other != NONE && other !in barred) return SpeakerDecision(other, Attribution(AttributionKind.CONTINUED, Confidence.LOW))
+        if (front.conflict || back.conflict) return SpeakerDecision(NONE, Attribution.UNKNOWN)
+        if (policy == UnattributedPolicy.INHERIT && before == null && after == null) {
+            // Immediately preceding narration-only paragraph had a single clear acting subject.
+            if (narrationActor != NONE && narrationActor !in barred) {
+                return SpeakerDecision(narrationActor, Attribution(AttributionKind.NEARBY, Confidence.MEDIUM))
+            }
+            if (canInherit && last != NONE && consecutiveBareTurns < MAX_BARE_TURNS) {
+                if (last !in barred) return SpeakerDecision(last, Attribution(AttributionKind.CONTINUED, Confidence.MEDIUM))
+                if (other != NONE && other !in barred) return SpeakerDecision(other, Attribution(AttributionKind.CONTINUED, Confidence.LOW))
+            }
         }
         return SpeakerDecision(NONE, Attribution.UNKNOWN)
     }
 
     private fun decision(role: Int, kind: AttributionKind, confidence: Confidence, text: String) =
         SpeakerDecision(role, Attribution(kind, confidence, text.take(Attribution.EVIDENCE_CHARS)))
+
+    private fun resolvePronoun(cue: SpeakerEvidence.PronounCue, barred: Set<Int>): Int? {
+        val blocked = barred + cue.excludedOwners
+        return when (cue.pronoun) {
+            '他' -> when {
+                lastMale != NONE && lastMale !in blocked -> lastMale
+                lastActor != NONE && lastActor !in blocked && roleGenders.getOrNull(lastActor) != VoicePreference.FEMALE -> lastActor
+                else -> null
+            }
+            '她' -> when {
+                lastFemale != NONE && lastFemale !in blocked -> lastFemale
+                lastActor != NONE && lastActor !in blocked && roleGenders.getOrNull(lastActor) != VoicePreference.MALE -> lastActor
+                else -> null
+            }
+            else -> null
+        }
+    }
+
+    private fun recordActor(roleIndex: Int) {
+        lastActor = roleIndex
+        when (roleGenders.getOrNull(roleIndex)) {
+            VoicePreference.MALE -> lastMale = roleIndex
+            VoicePreference.FEMALE -> lastFemale = roleIndex
+            else -> Unit
+        }
+    }
 
     private fun remember(roleIndex: Int) {
         if (roleIndex != last) other = last
@@ -207,16 +370,24 @@ class SpeakerAttributor(
     private fun reset() {
         last = NONE
         other = NONE
+        narrationActor = NONE
+        lastActor = NONE
+        lastMale = NONE
+        lastFemale = NONE
+        narrationGap = 0
         previousParagraphHadDialogue = false
+        consecutiveBareTurns = 0
     }
 
     companion object {
         private const val NONE = -1
+        private const val MAX_NARRATION_GAP = 2
+        private const val MAX_BARE_TURNS = 6
         private val SENTENCE_ENDS = setOf('。', '！', '？', '!', '?', '；', ';', '…')
         private val COLONS = setOf('：', ':')
         private val LEAD_IN_ENDINGS = setOf('：', ':', '，', ',')
 
-        /** 把正文切成段落，每段再切成旁白 / 引语单元；引号不跨段，未闭合的引语到段尾为止。 */
+        /** 把正文切成段落，每段再切成旁白 / 引语单元；引号不跨段，未闭合的引语到段尾为止，句内强调短引号保持旁白。 */
         fun paragraphs(text: String, quotePairs: Map<Char, Char>): List<List<SpeechUnit>> =
             text.split('\n').map { units(it, quotePairs) }.filter { it.isNotEmpty() }
 
@@ -225,17 +396,27 @@ class SpeakerAttributor(
             var cursor = 0
             var quoteStart = -1
             var closing: Char? = null
-            paragraph.forEachIndexed { index, char ->
+            var index = 0
+            while (index < paragraph.length) {
+                val char = paragraph[index]
                 if (quoteStart < 0) {
-                    val close = quotePairs[char] ?: return@forEachIndexed
-                    units += SpeechUnit(paragraph.substring(cursor, index), isDialogue = false)
-                    quoteStart = index + 1
-                    closing = close
+                    val close = quotePairs[char]
+                    if (close != null) {
+                        val closeIndex = paragraph.indexOf(close, index + 1)
+                        if (closeIndex > index && SpeechCues.isInlineQuote(paragraph, index, closeIndex)) {
+                            index = closeIndex + 1
+                            continue
+                        }
+                        units += SpeechUnit(paragraph.substring(cursor, index), isDialogue = false)
+                        quoteStart = index + 1
+                        closing = close
+                    }
                 } else if (char == closing) {
                     units += SpeechUnit(paragraph.substring(quoteStart, index), isDialogue = true)
                     cursor = index + 1
                     quoteStart = -1
                 }
+                index++
             }
             units += if (quoteStart >= 0) SpeechUnit(paragraph.substring(quoteStart), isDialogue = true)
             else SpeechUnit(paragraph.substring(cursor), isDialogue = false)

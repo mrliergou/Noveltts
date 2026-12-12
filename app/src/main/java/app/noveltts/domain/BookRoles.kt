@@ -97,7 +97,8 @@ data class BookRoleProfile(
                 ?: dialogueId.orEmpty()
             RoleRule(id = roleId(character.id), name = character.name,
                 pattern = RoleAliases.encode(character.names), voiceIds = listOf(voice),
-                priority = Int.MAX_VALUE, groupId = groupId, sortIndex = index, matchScope = RoleMatchScope.AUTO)
+                priority = Int.MAX_VALUE, groupId = groupId, sortIndex = index, matchScope = RoleMatchScope.AUTO,
+                voicePreference = character.voicePreference)
         }
         return RuleSet(listOf(RuleGroup(groupId, name, order = Int.MIN_VALUE)) + global.groups, local + global.items)
     }

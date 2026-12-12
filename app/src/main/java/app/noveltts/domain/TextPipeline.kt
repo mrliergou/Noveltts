@@ -11,14 +11,12 @@ object TextPipeline {
     const val DEFAULT_MAX_SEGMENT_CHARS = 500
     const val MIN_SEGMENT_CHARS = 80
     const val MAX_SEGMENT_LIMIT = 2_000
-    private val quotePairs = mapOf(
-        '“' to '”',
-        '「' to '」',
-        '『' to '』',
-        '"' to '"',
-    )
     private val boundaries = setOf('。', '！', '？', '!', '?', '；', ';', '…')
     private val softBoundaries = setOf('，', ',', '、', '：', ':', ' ')
+    private val controlCharsRegex = Regex("[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F]")
+    private val tabsRegex = Regex("\\t+")
+    private val newlineSpaceRegex = Regex(" *\\n *")
+    private val multiSpaceRegex = Regex(" {2,}")
 
     fun build(
         text: String,
@@ -31,6 +29,7 @@ object TextPipeline {
         maxSegmentChars: Int = DEFAULT_MAX_SEGMENT_CHARS,
         unattributedPolicy: UnattributedPolicy = UnattributedPolicy.DEFAULT,
         preferredRoleIds: List<String> = emptyList(),
+        carryover: DialogueCarryover? = null,
     ): TextPipelineResult {
         if (text.length > 1_000_000) throw PipelineLimitException("输入文本超过上限（1000000 字符）")
         return requireNotNull(RuleRuntime.execute(RuleWork(
@@ -44,6 +43,7 @@ object TextPipeline {
             maxSegmentChars = maxSegmentChars,
             policy = unattributedPolicy,
             preferredRoleIds = preferredRoleIds,
+            carryover = carryover,
         )).pipeline)
     }
 
@@ -52,8 +52,11 @@ object TextPipeline {
         filterPurePunctuation: Boolean, roleGroups: List<RuleGroup>, replacementGroups: List<RuleGroup>,
         maxSegmentChars: Int, unattributedPolicy: UnattributedPolicy,
         preferredRoleIds: List<String> = emptyList(),
+        compiledReplacements: CompiledReplacements? = null,
+        carryover: DialogueCarryover? = null,
     ): TextPipelineResult {
-        val budget = ReplacementBudget()
+        val compiled = compiledReplacements ?: CompiledReplacements(null, activeReplacements(replacements, replacementGroups))
+        val budget = ReplacementBudget(compiled = compiled)
         val segmentLimit = maxSegmentChars.coerceIn(MIN_SEGMENT_CHARS, MAX_SEGMENT_LIMIT)
         val normalized = normalize(text)
         if (normalized.isBlank()) {
@@ -62,12 +65,11 @@ object TextPipeline {
 
         val issues = mutableListOf<PipelineIssue>()
         val traces = mutableListOf<ReplacementTrace>()
-        val activeReplacements = activeReplacements(replacements, replacementGroups)
-        activeReplacements.filter { it.scope == ReplacementScope.ROLE && roles.none { role -> role.id == it.targetRoleId } }
+        compiled.role.filter { roles.none { role -> role.id == it.targetRoleId } }
             .forEach { issues += PipelineIssue("replacement", "「${it.name}」目标角色缺失，已跳过；原引用已保留", it.id) }
         val transformed = applyReplacements(
             normalized,
-            activeReplacements.filter { it.scope == ReplacementScope.ALL },
+            compiled.all,
             issues,
             traces,
             budget,
@@ -76,17 +78,32 @@ object TextPipeline {
         val scopedMatcher = RoleMatcher(scopedRoles, issues)
         val autoMatcher = RoleMatcher(autoRoles, issues)
         val preferred = autoRoles.indices.filterTo(HashSet()) { autoRoles[it].id in preferredRoleIds }
-        val attributor = SpeakerAttributor(autoMatcher.regexes, unattributedPolicy, preferred)
+        val roleGenders = autoRoles.map { role ->
+            if (role.voicePreference != VoicePreference.UNSPECIFIED) role.voicePreference
+            else GenderHintBuiltin.match(listOf(role.name))?.preference ?: VoicePreference.UNSPECIFIED
+        }
+        val attributor = SpeakerAttributor(
+            autoMatcher.regexes,
+            unattributedPolicy,
+            preferred,
+            roleIds = autoRoles.map { it.id },
+            initialCarryover = carryover,
+            roleGenders = roleGenders,
+        )
         val segments = mutableListOf<PipelineSegment>()
 
-        val paragraphs = SpeakerAttributor.paragraphs(transformed, quotePairs)
+        val paragraphs = SpeakerAttributor.paragraphs(transformed, SpeechCues.QUOTE_PAIRS)
         val units = paragraphs.flatten()
         val decisions = paragraphs.flatMap(attributor::paragraph)
         val context = NarrationContext(units)
         units.forEachIndexed { unitIndex, unit ->
-            val scoped = applyReplacements(unit.text, activeReplacements.filter {
-                it.scope == if (unit.isDialogue) ReplacementScope.DIALOGUE else ReplacementScope.NARRATION
-            }, issues, traces, budget)
+            val scoped = applyReplacements(
+                unit.text,
+                if (unit.isDialogue) compiled.dialogue else compiled.narration,
+                issues,
+                traces,
+                budget,
+            )
             val decision = decisions[unitIndex]
             val autoMatch = decision?.roleIndex?.takeIf { it >= 0 }?.let(autoMatcher::pick)
             val previous = context.previous(unitIndex)
@@ -102,11 +119,14 @@ object TextPipeline {
                 val builtIn = if (unit.isDialogue) builtInRoles.dialogue else builtInRoles.narrator
                 val voiceId = match?.voiceId ?: builtIn.voiceId.takeIf { it.isNotBlank() }
                 val role = match?.rule
-                cleaned = applyReplacements(cleaned, activeReplacements.filter {
-                    it.scope == ReplacementScope.ROLE && role != null && it.targetRoleId == role.id
-                }, issues, traces, budget)
-                val finalChunks = sentenceChunks(cleaned, segmentLimit).map(::cleanupChunk).filter {
-                    it.isNotBlank() && (!filterPurePunctuation || it.any(Char::isLetterOrDigit))
+                val roleReplacements = if (role != null) compiled.rolesFor(role.id) else emptyList()
+                val finalChunks = if (roleReplacements.isNotEmpty()) {
+                    val roleReplaced = applyReplacements(cleaned, roleReplacements, issues, traces, budget)
+                    sentenceChunks(roleReplaced, segmentLimit).map(::cleanupChunk).filter {
+                        it.isNotBlank() && (!filterPurePunctuation || it.any(Char::isLetterOrDigit))
+                    }
+                } else {
+                    listOf(cleaned)
                 }
                 finalChunks.forEachIndexed { childIndex, finalText ->
                     segments += PipelineSegment(
@@ -130,6 +150,7 @@ object TextPipeline {
             transformedText = transformed,
             issues = issues,
             replacements = traces,
+            nextCarryover = attributor.exportCarryover(),
         )
     }
 
@@ -137,10 +158,10 @@ object TextPipeline {
         .replace("\r\n", "\n")
         .replace('\r', '\n')
         .replace('\u00A0', ' ')
-        .replace(Regex("[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F]"), " ")
-        .replace(Regex("[\\t\\u000B\\u000C]+"), " ")
-        .replace(Regex(" *\\n *"), "\n")
-        .replace(Regex(" {2,}"), " ")
+        .replace(controlCharsRegex, " ")
+        .replace(tabsRegex, " ")
+        .replace(newlineSpaceRegex, "\n")
+        .replace(multiSpaceRegex, " ")
         .trim()
 
     private fun applyReplacements(
@@ -257,7 +278,7 @@ object TextPipeline {
         text.trim().trim('“', '”', '「', '」', '『', '』', '"').trim()
 
     /** 启用且所在分组未停用的替换规则，按 (分组 order, sortIndex) 排序。未知分组按默认分组处理。 */
-    private fun activeReplacements(
+    internal fun activeReplacements(
         rules: List<ReplacementRule>,
         groups: List<RuleGroup>,
     ): List<ReplacementRule> {

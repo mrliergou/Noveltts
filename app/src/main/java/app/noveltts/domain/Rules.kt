@@ -160,4 +160,5 @@ data class TextPipelineResult(
     val transformedText: String,
     val issues: List<PipelineIssue> = emptyList(),
     val replacements: List<ReplacementTrace> = emptyList(),
+    val nextCarryover: DialogueCarryover? = null,
 ) : java.io.Serializable
