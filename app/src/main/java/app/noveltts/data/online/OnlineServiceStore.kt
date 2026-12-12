@@ -9,6 +9,7 @@ import app.noveltts.domain.sha256Hex
 import java.io.File
 import java.nio.file.Files
 import java.util.UUID
+import java.util.zip.CRC32
 
 class OnlineServiceStore(private val directory: File) {
     constructor(context: Context) : this(File(context.applicationContext.filesDir, "config"))
@@ -33,9 +34,24 @@ class OnlineServiceStore(private val directory: File) {
         }
 
     fun load(): List<OnlineService> = synchronized(CONFIGURATION_LOCK) {
-        if (!file.exists()) emptyList() else try {
-            file.inputStream().use { OnlineServiceJson.decode(PackInput.readBytes(it, OnlineServiceJson.MAX_BYTES.toLong()).toString(Charsets.UTF_8)) }
-        } catch (e: Exception) { throw IllegalStateException("在线服务配置无法读取，原文件已保留，请从备份恢复", e) }
+        val target = file
+        val key = target.canonicalPath
+        if (!target.exists()) {
+            cache.remove(key)
+            emptyList()
+        } else try {
+            val bytes = target.inputStream().use { PackInput.readBytes(it, OnlineServiceJson.MAX_BYTES.toLong()) }
+            val stamp = ServiceFileStamp(bytes.size, target.lastModified(), CRC32().apply { update(bytes) }.value)
+            val cached = cache[key]
+            if (cached != null && cached.stamp == stamp) return@synchronized cached.value
+            val decoded = OnlineServiceJson.decode(bytes.toString(Charsets.UTF_8))
+            if (cache.size >= MAX_CACHE_ENTRIES) cache.clear()
+            cache[key] = CachedServices(stamp, decoded)
+            decoded
+        } catch (e: Exception) {
+            cache.remove(key)
+            throw IllegalStateException("在线服务配置无法读取，原文件已保留，请从备份恢复", e)
+        }
     }
 
     fun current(id: String, revision: String): Boolean = runCatching {
@@ -56,20 +72,32 @@ class OnlineServiceStore(private val directory: File) {
         val current = load()
         check(current.firstOrNull { it.id == expected.id }?.revision == expected.revision) { "服务已被修改或删除，请刷新" }
         write(current.filterNot { it.id == expected.id }, transaction)
+        OnlineBudgetGuard.invalidate(expected.id)
     }
 
     private fun write(services: List<OnlineService>, transaction: ((() -> Unit) -> Unit) = { it() }, backupCurrent: Boolean = true) {
         val text = OnlineServiceJson.encode(services)
+        val key = file.canonicalPath
+        cache.remove(key)
         AtomicFiles.writeText(
             target = file,
             text = text,
             backupFile = if (backupCurrent) File(directory, "$FILE.bak") else null,
             transaction = transaction,
         )
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        if (file.exists()) {
+            cache[key] = CachedServices(ServiceFileStamp(bytes.size, file.lastModified(), CRC32().apply { update(bytes) }.value), services)
+        }
     }
+
+    private data class ServiceFileStamp(val length: Int, val lastModified: Long, val crc32: Long)
+    private data class CachedServices(val stamp: ServiceFileStamp, val value: List<OnlineService>)
 
     companion object {
         const val FILE = "online-services.json"
+        private const val MAX_CACHE_ENTRIES = 16
+        private val cache = HashMap<String, CachedServices>()
         fun merge(current: List<OnlineService>, incoming: List<OnlineService>, strategy: RuleImportStrategy): List<OnlineService> {
             val restored = incoming.map { it.validate().copy(revision = UUID.randomUUID().toString()) }
             val merged = when (strategy) {

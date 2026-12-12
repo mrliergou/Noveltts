@@ -6,6 +6,7 @@ import app.noveltts.data.JsonInput
 import app.noveltts.data.voicepack.OnlineConnection
 import app.noveltts.data.voicepack.OnlinePack
 import app.noveltts.data.voicepack.PackInput
+import app.noveltts.domain.sha256Hex
 import app.noveltts.engine.Category
 import app.noveltts.engine.DiagnosticsLog
 import app.noveltts.engine.online.OnlineRequests
@@ -196,17 +197,31 @@ internal class OnlineUsageStore(private val directory: File) {
 
 internal object OnlineBudgetGuard {
     private const val BALANCE_REFRESH_INTERVAL_MS = 3L * 60L * 1000L
+    private const val BALANCE_FAILURE_BACKOFF_MS = 30L * 1000L
     private const val BALANCE_REFRESH_REQUESTS = 10
 
-    private val cachedBalances = ConcurrentHashMap<String, ServiceBalance>()
+    private data class CachedEntry(val balance: ServiceBalance, val keyStamp: String?)
+
+    private val cachedBalances = ConcurrentHashMap<String, CachedEntry>()
     private val requestsSinceBalanceCheck = ConcurrentHashMap<String, AtomicInteger>()
+    private val lastFailureMillis = ConcurrentHashMap<String, Long>()
 
-    fun cachedBalance(serviceId: String): ServiceBalance? = cachedBalances[serviceId]
+    fun cachedBalance(serviceId: String): ServiceBalance? = cachedBalances[serviceId]?.balance
 
-    fun updateBalance(serviceId: String, balance: ServiceBalance) {
-        cachedBalances[serviceId] = balance
+    fun updateBalance(serviceId: String, balance: ServiceBalance, keyStamp: String? = null) {
+        cachedBalances[serviceId] = CachedEntry(balance, keyStamp)
         requestsSinceBalanceCheck.computeIfAbsent(serviceId) { AtomicInteger(0) }.set(0)
+        lastFailureMillis.remove(serviceId)
     }
+
+    fun invalidate(serviceId: String) {
+        cachedBalances.remove(serviceId)
+        requestsSinceBalanceCheck.remove(serviceId)
+        lastFailureMillis.remove(serviceId)
+    }
+
+    private fun keyStamp(key: String?): String? =
+        key?.takeIf { it.isNotBlank() }?.sha256Hex()?.take(16)
 
     /**
      * Returns null when allowed, or a user-facing stop message when any limit is reached.
@@ -229,15 +244,29 @@ internal object OnlineBudgetGuard {
         }
         val minBalance = service.minBalance?.takeIf { it > 0.0 } ?: return null
         val connection = service.connection()
-        val cached = cachedBalances[service.id]
+        val stamp = keyStamp(key)
+        val entry = cachedBalances[service.id]
+        // Rotating an API key immediately invalidates any cached balance from the previous key.
+        val keyChanged = entry != null && entry.keyStamp != null && stamp != null && entry.keyStamp != stamp
+        val cached = if (keyChanged) {
+            invalidate(service.id)
+            null
+        } else entry?.balance
         val counter = requestsSinceBalanceCheck.computeIfAbsent(service.id) { AtomicInteger(0) }
+        val lastFail = lastFailureMillis[service.id]
+        val inBackoff = !keyChanged && lastFail != null && nowMillis >= lastFail && (nowMillis - lastFail) < BALANCE_FAILURE_BACKOFF_MS
         val needsRefresh = cached == null ||
+            nowMillis < cached.checkedAtMillis ||
             (nowMillis - cached.checkedAtMillis) >= BALANCE_REFRESH_INTERVAL_MS ||
             counter.get() >= BALANCE_REFRESH_REQUESTS
 
-        val effective = if (needsRefresh && !key.isNullOrBlank() && MimoBalanceClient.isOfficialBalanceEndpoint(service.provider, connection)) {
+        val effective = if (needsRefresh && !inBackoff && !key.isNullOrBlank() && MimoBalanceClient.isOfficialBalanceEndpoint(service.provider, connection)) {
             runCatching { balanceFetcher(connection, key) }
-                .onSuccess { updateBalance(service.id, it) }
+                .onSuccess { updateBalance(service.id, it, stamp) }
+                .onFailure {
+                    lastFailureMillis[service.id] = nowMillis
+                    counter.set(0)
+                }
                 .getOrElse { cached }
         } else {
             cached

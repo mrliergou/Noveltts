@@ -18,6 +18,7 @@ internal object PcmSpeedProcessor {
     private const val WINDOW = 480   // 20 ms at 24 kHz
     private const val OVERLAP = 240  // 10 ms half-window
     private const val SEARCH = 192   // 8 ms pitch-period search tolerance
+    private const val EMIT_BATCH_SAMPLES = 2048 // ~4 KiB (~85 ms) coalesced chunks to avoid 10 ms syscall storms
 
     private val hann = FloatArray(WINDOW) { i ->
         (0.5 * (1.0 - cos(2.0 * PI * i / (WINDOW - 1)))).toFloat()
@@ -35,6 +36,8 @@ internal object PcmSpeedProcessor {
         private var previous = 0
         private val output = FloatArray(WINDOW)
         private val weights = FloatArray(WINDOW)
+        private val emitBuffer = ShortArray(EMIT_BATCH_SAMPLES)
+        private var emitBuffered = 0
         private var ended = false
 
         fun append(pcm: ByteArray) {
@@ -45,16 +48,20 @@ internal object PcmSpeedProcessor {
             val count = pcm.size / 2
             total += count
             if (abs(speed - 1f) < 0.01f) {
-                send(PcmAudio.bytesToShorts(pcm))
+                AudioBudget.check(emitted.toLong() * 2, pcm.size.toLong(), AudioBudget.NORMALIZED_PCM, "变速后 PCM")
+                emitted += count
+                if (pcm.isNotEmpty()) emit(PcmAudio.applyGain(pcm, gain))
                 return
             }
             if (size + count > input.size) input = input.copyOf(maxOf(size + count, input.size * 2))
             ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(input, size, count)
             size += count
             while (total >= WINDOW + OVERLAP && nominal.roundToInt() + SEARCH + WINDOW <= total &&
-                emitted + OVERLAP <= (total / speed).roundToInt()) {
+                emitted + emitBuffered + OVERLAP <= (total / speed).roundToInt()) {
                 step(OVERLAP)
             }
+            // Flush first chunk immediately to preserve low time-to-first-audio; coalesce subsequent chunks to ~4 KiB.
+            if (emitted == 0 && emitBuffered > 0) flushBuffered()
             // Keep the correlation reference, next search range, and final tail.
             val keep = minOf(previous + OVERLAP, nominal.roundToInt() - SEARCH, total - WINDOW).coerceAtLeast(base)
             val drop = keep - base
@@ -75,28 +82,37 @@ internal object PcmSpeedProcessor {
                 return
             }
             val target = (total / speed).roundToInt().coerceAtLeast(1)
-            while (emitted < target) step(minOf(OVERLAP, target - emitted))
+            while (emitted + emitBuffered < target) step(minOf(OVERLAP, target - (emitted + emitBuffered)))
+            flushBuffered()
         }
 
         private fun step(count: Int) {
             checkActive()
             val center = nominal.roundToInt().coerceIn(base, total - WINDOW)
-            val best = if (emitted == 0) center else base +
+            val best = if (emitted + emitBuffered == 0) center else base +
                 findBestOffset(input, previous + OVERLAP - base, center - base, size)
             for (i in 0 until WINDOW) {
                 output[i] += input[best - base + i] * hann[i]
                 weights[i] += hann[i]
             }
-            send(ShortArray(count) { i ->
-                (if (weights[i] > 1e-4f) output[i] / weights[i] else 0f)
+            for (i in 0 until count) {
+                emitBuffer[emitBuffered++] = (if (weights[i] > 1e-4f) output[i] / weights[i] else 0f)
                     .roundToInt().coerceIn(-32768, 32767).toShort()
-            })
+                if (emitBuffered >= EMIT_BATCH_SAMPLES) flushBuffered()
+            }
             output.copyInto(output, 0, OVERLAP, WINDOW)
             weights.copyInto(weights, 0, OVERLAP, WINDOW)
             output.fill(0f, OVERLAP)
             weights.fill(0f, OVERLAP)
             previous = best
             nominal += OVERLAP * speed.toDouble()
+        }
+
+        private fun flushBuffered() {
+            if (emitBuffered <= 0) return
+            val batch = emitBuffer.copyOf(emitBuffered)
+            emitBuffered = 0
+            send(batch)
         }
 
         private fun send(samples: ShortArray) {
@@ -163,11 +179,14 @@ internal object PcmSpeedProcessor {
             inPos += OVERLAP * speed.toDouble()
             if (inPos >= input.size - WINDOW && outPos < targetLength) {
                 val tailStart = (input.size - WINDOW).coerceAtLeast(0)
-                val remaining = minOf(WINDOW, targetLength - outPos, input.size - tailStart)
-                for (i in 0 until remaining) {
-                    val w = hann[i]
-                    output[outPos + i] += input[tailStart + i] * w
-                    weight[outPos + i] += w
+                while (outPos < targetLength) {
+                    val remaining = minOf(WINDOW, targetLength - outPos, input.size - tailStart)
+                    for (i in 0 until remaining) {
+                        val w = hann[i]
+                        output[outPos + i] += input[tailStart + i] * w
+                        weight[outPos + i] += w
+                    }
+                    outPos += OVERLAP
                 }
                 break
             }

@@ -6,7 +6,6 @@ import app.noveltts.engine.api.*
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.*
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.URLEncoder
 import java.nio.charset.Charset
@@ -78,9 +77,23 @@ internal object BaiduSpeech {
         }
     }
 
-    fun synthesize(url: String, token: String, cuid: String, per: String, request: SynthesisRequest,
-        execute: (Request) -> Response, checkActive: () -> Unit): ByteArray {
-        val pcm = ByteArrayOutputStream()
+    /**
+     * Streams Baidu multi-chunk WAV responses sequentially: peeks the first byte of each part to catch
+     * HTTP-200 JSON business errors before emitting PCM, and delivers chunk 1 immediately without waiting
+     * for subsequent sub-requests to finish.
+     */
+    fun synthesizeStream(
+        url: String,
+        token: String,
+        cuid: String,
+        per: String,
+        request: SynthesisRequest,
+        execute: (Request) -> Response,
+        checkActive: () -> Unit,
+        onPcm: (ByteArray) -> Unit,
+    ) {
+        var totalNormalizedBytes = 0L
+        val buffer = ByteArray(8192)
         for (part in chunks(request.text)) {
             checkActive()
             execute(form(url, token, cuid, per, part, request)).use { response ->
@@ -94,14 +107,33 @@ internal object BaiduSpeech {
                     throw serviceFailure(JSONObject(bytes.toString(Charsets.UTF_8)))
                 }
                 AudioBudget.check(0, body.contentLength().coerceAtLeast(0), AudioBudget.COMPRESSED, "百度音频")
-                val wav = PackInput.readBytes(source.inputStream(), AudioBudget.COMPRESSED)
-                val samples = try { OnlineWav.decode(wav, request.volume, checkActive) }
-                    catch (e: IllegalArgumentException) { throw Failure(SynthesisError.UNSUPPORTED_AUDIO, "百度未返回可解码的 WAV") }
-                AudioBudget.check(pcm.size().toLong(), samples.size.toLong(), AudioBudget.NORMALIZED_PCM, "百度合成")
-                pcm.write(samples)
+                val wavStream = OnlineWav.Stream(request.volume, checkActive) { pcm ->
+                    AudioBudget.check(totalNormalizedBytes, pcm.size.toLong(), AudioBudget.NORMALIZED_PCM, "百度合成")
+                    totalNormalizedBytes += pcm.size
+                    onPcm(pcm)
+                }
+                var partBytes = 0L
+                val input = source.inputStream()
+                while (true) {
+                    checkActive()
+                    val n = input.read(buffer)
+                    if (n < 0) break
+                    if (n == 0) throw IOException()
+                    AudioBudget.check(partBytes, n.toLong(), AudioBudget.COMPRESSED, "百度音频")
+                    partBytes += n
+                    try {
+                        wavStream.feed(buffer, 0, n)
+                    } catch (e: IllegalArgumentException) {
+                        throw Failure(SynthesisError.UNSUPPORTED_AUDIO, "百度未返回可解码的 WAV")
+                    }
+                }
+                try {
+                    wavStream.finish()
+                } catch (e: IllegalArgumentException) {
+                    throw Failure(SynthesisError.UNSUPPORTED_AUDIO, "百度未返回可解码的 WAV")
+                }
             }
         }
-        return pcm.toByteArray()
     }
 
     suspend fun exchangeToken(apiKey: String, secretKey: String, client: OkHttpClient = onlineClient): String = suspendCancellableCoroutine { cont ->

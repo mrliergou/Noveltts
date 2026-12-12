@@ -33,6 +33,8 @@ class PcmSpeedProcessorTest {
         assertEquals(input.size * 2, slow.size)
         assertTrue(hasSignal(fast))
         assertTrue(hasSignal(slow))
+        // Regression: slow time-stretch tail must not end in zero-filled silence
+        assertTrue(hasSignal(slow.copyOfRange(slow.size - 1920, slow.size)))
     }
 
     @Test fun pitchChangeKeepsDurationAndRemainsAudible() {

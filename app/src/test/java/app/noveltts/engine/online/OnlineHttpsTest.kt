@@ -79,7 +79,7 @@ class OnlineHttpsTest {
         fun decode(s: String) = java.net.URLDecoder.decode(s, "UTF-8")
         decode(it.substringBefore('=')) to decode(it.substringAfter('='))
     }
-    private fun baiduAdapter() = OnlineEngineAdapter(dir, OnlinePack.BAIDU, client, { "fixture-token" }, { true },
+    private fun baiduAdapter() = OnlineEngineAdapter(OnlinePack.BAIDU, client, { "fixture-token" }, { true },
         baiduClientId = { "fixture-client" })
 
     private fun mimoVoice(path: String) = voice(cfg(path, "mimo-key").copy(model = "mimo-v2.5-tts", timeoutSec = 60))
@@ -114,7 +114,7 @@ class OnlineHttpsTest {
             e.beginSse(); e.audioEvent(); release.await(5, TimeUnit.SECONDS); e.audioEvent(); e.finishSse()
         }
         val root = Files.createTempDirectory("stream-spool").toFile()
-        val adapter = OnlineEngineAdapter(dir, OnlinePack.MIMO, streamingClient("/stream-first"), { "fixture-key" }, { true },
+        val adapter = OnlineEngineAdapter(OnlinePack.MIMO, streamingClient("/stream-first"), { "fixture-key" }, { true },
             usageRecord = { _, _, n -> tokens.set(n) })
         val synth = app.noveltts.engine.MultiSegmentSynthesizer(spoolDir = root, silenceBetweenSegmentsMs = 0,
             engineCall = adapter::synthesize)
@@ -149,7 +149,7 @@ class OnlineHttpsTest {
             val path = "/stream-revoke-$cancel"; val release = CountDownLatch(1); val first = CountDownLatch(1)
             val valid = java.util.concurrent.atomic.AtomicBoolean(true); val hits = AtomicInteger()
             route(path) { e -> hits.incrementAndGet(); e.beginSse(); e.audioEvent(); release.await(5, TimeUnit.SECONDS); e.audioEvent(); e.finishSse() }
-            val adapter = OnlineEngineAdapter(dir, OnlinePack.MIMO, streamingClient(path), { "fixture-key" }, { valid.get() })
+            val adapter = OnlineEngineAdapter(OnlinePack.MIMO, streamingClient(path), { "fixture-key" }, { valid.get() })
             val out = Result()
             val listener = object : SynthesisListener by out {
                 override fun onAudio(pcm: ByteArray, offset: Int, length: Int) { out.onAudio(pcm, offset, length); first.countDown() }
@@ -174,7 +174,7 @@ class OnlineHttpsTest {
                 if (headers) e.beginSse()
                 e.finishSse()
             }
-            val adapter = OnlineEngineAdapter(dir, OnlinePack.MIMO, streamingClient(path), { "fixture-key" }, { true })
+            val adapter = OnlineEngineAdapter(OnlinePack.MIMO, streamingClient(path), { "fixture-key" }, { true })
             val request = SynthesisRequest("private text", deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(1))
             try {
                 val out = Result(); adapter.synthesize(officialVoice(), request, out); out.await()
@@ -194,7 +194,7 @@ class OnlineHttpsTest {
             received.add(e.requestHeaders.getFirst("api-key") to JSONObject(e.requestBody.bufferedReader().readText()))
             e.send(200, mimoAudioResponse().toByteArray())
         }
-        val adapter = OnlineEngineAdapter(dir, OnlinePack.MIMO, client, { "fixture-mimo-key" }, { true })
+        val adapter = OnlineEngineAdapter(OnlinePack.MIMO, client, { "fixture-mimo-key" }, { true })
         try {
             val out = Result()
             adapter.synthesize(mimoVoice("/mimo-speech"), SynthesisRequest("待朗读文本\n🙂", rate = 1.5f, pitch = 1.5f), out)
@@ -221,7 +221,7 @@ class OnlineHttpsTest {
                 if (http == 503) e.responseHeaders.add("Retry-After", "0")
                 e.send(http, mimoAudioResponse(finish = "length").toByteArray())
             }
-            val adapter = OnlineEngineAdapter(dir, OnlinePack.MIMO, client, { "key" }, { true })
+            val adapter = OnlineEngineAdapter(OnlinePack.MIMO, client, { "key" }, { true })
             try {
                 val out = Result()
                 adapter.synthesize(mimoVoice(path), SynthesisRequest("text"), out)
@@ -237,7 +237,7 @@ class OnlineHttpsTest {
             if (calls.incrementAndGet() == 1) { entered.countDown(); release.await(5, TimeUnit.SECONDS) }
             e.send(200, mimoAudioResponse().toByteArray())
         }
-        val adapter = OnlineEngineAdapter(dir, OnlinePack.MIMO, client, { "key" }, { true })
+        val adapter = OnlineEngineAdapter(OnlinePack.MIMO, client, { "key" }, { true })
         try {
             val out = Result()
             val handle = adapter.synthesize(mimoVoice("/mimo-cancel"), SynthesisRequest("cancel"), out)
@@ -258,7 +258,7 @@ class OnlineHttpsTest {
         route("/mimo-revision/chat/completions") { e ->
             entered.countDown(); release.await(5, TimeUnit.SECONDS); e.send(200, mimoAudioResponse().toByteArray())
         }
-        val adapter = OnlineEngineAdapter(dir, OnlinePack.MIMO, client, { "key" }, { store.current(saved.id, saved.revision) })
+        val adapter = OnlineEngineAdapter(OnlinePack.MIMO, client, { "key" }, { store.current(saved.id, saved.revision) })
         try {
             val out = Result()
             adapter.synthesize(mimoVoice("/mimo-revision/chat/completions"), SynthesisRequest("test"), out)
@@ -344,22 +344,49 @@ class OnlineHttpsTest {
         } finally { adapter.shutdown() }
     }
 
-    @Test fun baiduJsonOnHttp200DoesNotDeliverPartialAudio() {
-        val count=AtomicInteger()
-        route("/baidu-middle") { e ->
-            if(count.incrementAndGet()==1) e.send(200,wav()) else {
-                e.responseHeaders.add("Content-Type","application/json")
-                e.send(200, """{"err_no":502,"err_msg":"test"}""".toByteArray())
-            }
+    @Test fun baiduJsonOnHttp200ReportsErrorAndStreamsMultiChunkWav() {
+        // Chunk 1 JSON error on HTTP 200 delivers 0 bytes
+        route("/baidu-first-json") { e ->
+            e.responseHeaders.add("Content-Type", "application/json")
+            e.send(200, """{"err_no":502,"err_msg":"test"}""".toByteArray())
         }
-        val adapter=baiduAdapter()
+        val adapter = baiduAdapter()
         try {
-            val out=Result()
-            adapter.synthesize(voice(cfg("/baidu-middle","baidu-token")).copy(providerVoiceId="4114"),SynthesisRequest("语".repeat(1600)),out)
-            out.await()
-            assertEquals(SynthesisError.SERVICE_ACCESS,out.error)
-            assertEquals(2,count.get()); assertEquals(0,out.bytes); assertTrue(out.calls.isEmpty())
-        } finally {adapter.shutdown()}
+            val out1 = Result()
+            adapter.synthesize(voice(cfg("/baidu-first-json", "baidu-token")).copy(providerVoiceId = "4114"), SynthesisRequest("短句测试"), out1)
+            out1.await()
+            assertEquals(SynthesisError.SERVICE_ACCESS, out1.error)
+            assertEquals(0, out1.bytes); assertTrue(out1.calls.isEmpty())
+
+            // Multi-chunk: chunk 1 streams immediately before chunk 2 returns JSON error; never calls onComplete
+            val count = AtomicInteger()
+            val chunk1Delivered = CountDownLatch(1)
+            val releaseChunk2 = CountDownLatch(1)
+            route("/baidu-middle") { e ->
+                if (count.incrementAndGet() == 1) {
+                    e.send(200, wav())
+                } else {
+                    releaseChunk2.await(5, TimeUnit.SECONDS)
+                    e.responseHeaders.add("Content-Type", "application/json")
+                    e.send(200, """{"err_no":502,"err_msg":"test"}""".toByteArray())
+                }
+            }
+            val out2 = Result()
+            val streamListener = object : SynthesisListener by out2 {
+                override fun onAudio(pcm: ByteArray, offset: Int, length: Int) {
+                    out2.onAudio(pcm, offset, length)
+                    chunk1Delivered.countDown()
+                }
+            }
+            adapter.synthesize(voice(cfg("/baidu-middle", "baidu-token")).copy(providerVoiceId = "4114"), SynthesisRequest("语".repeat(1600)), streamListener)
+            // Chunk 1 arrives while chunk 2 is still blocked!
+            assertTrue(chunk1Delivered.await(5, TimeUnit.SECONDS))
+            assertEquals(1L, releaseChunk2.count)
+            releaseChunk2.countDown()
+            out2.await()
+            assertEquals(SynthesisError.SERVICE_ACCESS, out2.error)
+            assertEquals(2, count.get()); assertEquals(12, out2.bytes); assertFalse(out2.calls.contains("done"))
+        } finally { adapter.shutdown() }
     }
 
     @Test fun baiduCredentialExchangeUsesPostBodyAndAcceptsOnlyIssuedTokens() = kotlinx.coroutines.runBlocking {
@@ -387,7 +414,7 @@ class OnlineHttpsTest {
             e.send(200, bytes)
         }
         val reported = mutableListOf<Int>()
-        val adapter = OnlineEngineAdapter(dir, OnlinePack.BAIDU, client, { "fixture" }, { true },
+        val adapter = OnlineEngineAdapter(OnlinePack.BAIDU, client, { "fixture" }, { true },
             report = { _, status -> reported.add(status) }, baiduClientId = { "fixture-client" })
         try {
             val v = voice(cfg("/baidu-silent", "baidu-token")).copy(providerVoiceId = "0")
@@ -422,13 +449,15 @@ class OnlineHttpsTest {
         }
         val c = cfg("/audio").copy(catalog = SpeakerCatalogSpec("/catalog", "voices", mapOf("id" to "id", "name" to "name", "locale" to "locale")))
         assertEquals("remote", SpeakerDirectory.fetch(c, null, client).single().id)
-        val adapter = OnlineEngineAdapter(dir, OnlinePack.HTTP, client, { null }, { true })
+        val adapter = OnlineEngineAdapter(OnlinePack.HTTP, client, { null }, { true })
         try {
             val out = Result()
             adapter.synthesize(voice(c), SynthesisRequest("本地 HTTPS 核对"), out)
             out.await()
             assertEquals(0, out.error)
-            assertEquals(listOf("start:24000:1", "audio", "done"), out.calls)
+            assertEquals("start:24000:1", out.calls.first())
+            assertEquals("done", out.calls.last())
+            assertTrue(out.calls.size >= 3 && out.calls.drop(1).dropLast(1).all { it == "audio" })
             assertEquals(12, out.bytes)
             assertEquals("remote", bodies.remove().getString("voice"))
         } finally { adapter.shutdown() }
@@ -442,7 +471,7 @@ class OnlineHttpsTest {
             if(hits.incrementAndGet() == 1) { started.countDown(); release.await(5, TimeUnit.SECONDS) }
             e.send(200, wav())
         }
-        val adapter = OnlineEngineAdapter(dir, OnlinePack.HTTP, client, { null }, { true })
+        val adapter = OnlineEngineAdapter(OnlinePack.HTTP, client, { null }, { true })
         try {
             val first = Result()
             val v = voice(cfg("/slow"))
@@ -463,7 +492,7 @@ class OnlineHttpsTest {
         route("/forbidden") { it.send(403, byteArrayOf(1)) }
         route("/quota") { it.send(429, byteArrayOf(1)) }
         for ((path, expected) in mapOf("/redirect" to 302, "/forbidden" to 403, "/quota" to 429)) {
-            val adapter = OnlineEngineAdapter(dir, OnlinePack.HTTP, client, { "fixture" }, { true })
+            val adapter = OnlineEngineAdapter(OnlinePack.HTTP, client, { "fixture" }, { true })
             try {
                 val out = Result(); adapter.synthesize(voice(cfg(path, "bearer")), SynthesisRequest("x"), out)
                 out.await(); assertEquals(expected, out.error); assertEquals(0, out.bytes)
@@ -472,7 +501,7 @@ class OnlineHttpsTest {
         assertEquals(0, forwarded.get())
         val read = AtomicInteger()
         route("/session") { it.send(200, wav()) }
-        val adapter = OnlineEngineAdapter(dir, OnlinePack.HTTP, client, { "fixture" }, { read.getAndIncrement() == 0 })
+        val adapter = OnlineEngineAdapter(OnlinePack.HTTP, client, { "fixture" }, { read.getAndIncrement() == 0 })
         try {
             val out = Result(); adapter.synthesize(voice(cfg("/session","bearer")), SynthesisRequest("x"), out)
             out.await(); assertEquals(401, out.error); assertEquals(0, out.bytes)
@@ -484,7 +513,7 @@ class OnlineHttpsTest {
         route("/once") { e ->
             hits.incrementAndGet(); e.responseHeaders.add("Retry-After", "0"); e.send(503, byteArrayOf(1))
         }
-        val adapter = OnlineEngineAdapter(dir, OnlinePack.HTTP, client, { "fixture" }, { true })
+        val adapter = OnlineEngineAdapter(OnlinePack.HTTP, client, { "fixture" }, { true })
         try {
             val out = Result()
             adapter.synthesize(voice(cfg("/once", "bearer")), SynthesisRequest("x"), out)
@@ -496,7 +525,7 @@ class OnlineHttpsTest {
         route("/oversize") { e -> e.sendResponseHeaders(200, AudioBudget.COMPRESSED + 1); e.close() }
         val attempts = AtomicInteger()
         route("/always401") { e -> attempts.incrementAndGet(); e.send(401, byteArrayOf(1)) }
-        val adapter = OnlineEngineAdapter(dir, OnlinePack.HTTP, client, { "one" }, { true }, { _, _ -> "two" })
+        val adapter = OnlineEngineAdapter(OnlinePack.HTTP, client, { "one" }, { true }, { _, _ -> "two" })
         try {
             val denied = Result()
             adapter.synthesize(voice(cfg("/always401","device-code")), SynthesisRequest("x"), denied)
@@ -536,10 +565,156 @@ class OnlineHttpsTest {
         val renewed = JSONObject(auth.refresh(c, initial))
         assertEquals(initial.getString("session"), renewed.getString("session"))
         assertEquals("refresh", renewed.getString("refresh"))
-        val adapter = OnlineEngineAdapter(dir, OnlinePack.HTTP, client, { "first" }, { true }, { _, _ -> "second" })
+        val adapter = OnlineEngineAdapter(OnlinePack.HTTP, client, { "first" }, { true }, { _, _ -> "second" })
         try {
             val out = Result(); adapter.synthesize(voice(c), SynthesisRequest("x"), out)
             out.await(); assertEquals(0,out.error); assertEquals(2,seen.get())
         } finally { adapter.shutdown() }
+    }
+
+    @Test fun wavHttpStreamDeliversBeforeResponseClosesAndWritesAudioCache() {
+        val release = CountDownLatch(1); val first = CountDownLatch(1); val done = CountDownLatch(1)
+        val hits = AtomicInteger(); val receivedBytes = AtomicInteger()
+        val header = PcmAudio.wavHeader(8192, sampleRateHz = 24_000, channels = 1)
+        val chunk1 = ByteArray(4096) { 2 }
+        val chunk2 = ByteArray(4096) { 3 }
+        route("/stream-wav") { e ->
+            hits.incrementAndGet()
+            e.responseHeaders.add("Content-Type", "audio/wav")
+            e.sendResponseHeaders(200, 0)
+            e.responseBody.write(header); e.responseBody.write(chunk1); e.responseBody.flush()
+            release.await(5, TimeUnit.SECONDS)
+            e.responseBody.write(chunk2); e.responseBody.flush()
+        }
+        val spoolRoot = Files.createTempDirectory("wav-stream-spool").toFile()
+        val cacheRoot = Files.createTempDirectory("wav-stream-cache").toFile()
+        val adapter = OnlineEngineAdapter(OnlinePack.HTTP, client, { null }, { true })
+        val synth = app.noveltts.engine.MultiSegmentSynthesizer(
+            spoolDir = spoolRoot, cacheDir = cacheRoot, silenceBetweenSegmentsMs = 0, engineCall = adapter::synthesize,
+        )
+        try {
+            val v = voice(cfg("/stream-wav").copy(format = "wav"))
+            val seg = listOf(app.noveltts.engine.PlannedSegment(app.noveltts.domain.PipelineSegment("流式测试", false, v.systemName), v))
+            synth.synthesize(seg, 1f, 1f, 1f, object : SynthesisListener {
+                override fun onStart(sampleRateHz: Int, audioFormat: Int, channelCount: Int) {}
+                override fun onAudio(pcm: ByteArray, offset: Int, length: Int) { receivedBytes.addAndGet(length); first.countDown() }
+                override fun onComplete() { done.countDown() }
+                override fun onError(code: Int, message: String?) { fail("unexpected error $code: $message") }
+            })
+            assertTrue("first PCM must arrive before server finishes", first.await(5, TimeUnit.SECONDS))
+            assertEquals(1L, release.count); assertEquals(1L, done.count)
+            release.countDown()
+            assertTrue(done.await(5, TimeUnit.SECONDS))
+            assertEquals(8192, receivedBytes.get()); assertEquals(1, hits.get())
+
+            // Second run hits AudioCache without calling server again
+            val cachedDone = CountDownLatch(1); val cachedBytes = AtomicInteger()
+            synth.synthesize(seg, 1f, 1f, 1f, object : SynthesisListener {
+                override fun onStart(sampleRateHz: Int, audioFormat: Int, channelCount: Int) {}
+                override fun onAudio(pcm: ByteArray, offset: Int, length: Int) { cachedBytes.addAndGet(length) }
+                override fun onComplete() { cachedDone.countDown() }
+                override fun onError(code: Int, message: String?) { fail("unexpected cache error $code") }
+            })
+            assertTrue(cachedDone.await(5, TimeUnit.SECONDS))
+            assertEquals(8192, cachedBytes.get()); assertEquals(1, hits.get())
+        } finally {
+            release.countDown(); synth.shutdown(); adapter.shutdown()
+            spoolRoot.deleteRecursively(); cacheRoot.deleteRecursively()
+        }
+    }
+
+    @Test fun mp3StreamAvoidsTempFilesMapsBadPayloadToUnsupportedAndUsesStandbyBeforeAudio() {
+        val tempDir = Files.createTempDirectory("mp3-no-temp").toFile()
+        route("/mp3-ok") { e ->
+            e.responseHeaders.add("Content-Type", "audio/mpeg")
+            e.send(200, byteArrayOf(0xFF.toByte(), 0xF3.toByte(), 0x60, 0xC4.toByte(), 1, 2, 3, 4))
+        }
+        route("/mp3-bad") { e ->
+            e.responseHeaders.add("Content-Type", "text/html")
+            e.send(200, "<html>error</html>".toByteArray())
+        }
+        val fakeDecoder: (Float, Long?, () -> Boolean, (ByteArray) -> Unit) -> OnlineMp3Decoder = { _, _, _, onPcm ->
+            object : OnlineMp3Decoder {
+                override var emittedBytes = 0L
+                override fun feed(chunk: ByteArray, offset: Int, length: Int) {
+                    if (length >= 2 && chunk[offset] == 0xFF.toByte()) {
+                        val pcm = ByteArray(1024) { 7 }
+                        emittedBytes += pcm.size
+                        onPcm(pcm)
+                    }
+                }
+                override fun finish() {}
+                override fun close() {}
+            }
+        }
+        val adapter = OnlineEngineAdapter(OnlinePack.HTTP, client, { null }, { true }, mp3DecoderFactory = fakeDecoder)
+        val spoolRoot = Files.createTempDirectory("mp3-standby-spool").toFile()
+        val synth = app.noveltts.engine.MultiSegmentSynthesizer(
+            spoolDir = spoolRoot, silenceBetweenSegmentsMs = 0,
+            retryPolicy = app.noveltts.engine.RetryPolicy(maxAttemptsPerVoice = 1, allowStandbyVoice = true),
+            engineCall = adapter::synthesize,
+        )
+        try {
+            // Valid MP3 streams without creating temp files and records desensitized online timing
+            val okReq = SynthesisRequest("secret text")
+            val okOut = Result()
+            adapter.synthesize(voice(cfg("/mp3-ok").copy(format = "mp3")), okReq, okOut)
+            okOut.await()
+            assertEquals(0, okOut.error); assertEquals(1024, okOut.bytes)
+            assertTrue("no temp mp3 files should be created", tempDir.listFiles().orEmpty().isEmpty())
+            val snap = okReq.timing.snapshot()
+            assertTrue(snap, snap.contains("online-"))
+            assertFalse(snap.contains("secret text")); assertFalse(snap.contains(origin))
+
+            // Bad HTML on HTTP 200 maps to UNSUPPORTED_AUDIO (not NETWORK_FAILED)
+            val badOut = Result()
+            adapter.synthesize(voice(cfg("/mp3-bad").copy(format = "mp3")), SynthesisRequest("bad"), badOut)
+            badOut.await()
+            assertEquals(SynthesisError.UNSUPPORTED_AUDIO, badOut.error); assertEquals(0, badOut.bytes)
+
+            // Pre-audio failure falls back to standby voice cleanly via MultiSegmentSynthesizer
+            val badVoice = voice(cfg("/mp3-bad").copy(format = "mp3")).copy(systemName = "noveltts:p:http-audio:bad")
+            val goodVoice = voice(cfg("/mp3-ok").copy(format = "mp3")).copy(systemName = "noveltts:p:http-audio:good")
+            val done = CountDownLatch(1); val bytes = AtomicInteger()
+            synth.synthesize(
+                listOf(app.noveltts.engine.PlannedSegment(
+                    app.noveltts.domain.PipelineSegment("测试备用", true, badVoice.systemName),
+                    badVoice, standbyVoice = goodVoice, useDefaultStandby = true,
+                )),
+                1f, 1f, 1f,
+                object : SynthesisListener {
+                    override fun onStart(sampleRateHz: Int, audioFormat: Int, channelCount: Int) {}
+                    override fun onAudio(pcm: ByteArray, offset: Int, length: Int) { bytes.addAndGet(length) }
+                    override fun onComplete() { done.countDown() }
+                    override fun onError(code: Int, message: String?) { fail("standby should recover, got $code") }
+                },
+            )
+            assertTrue(done.await(5, TimeUnit.SECONDS))
+            assertEquals(1024, bytes.get())
+        } finally {
+            synth.shutdown(); adapter.shutdown()
+            tempDir.deleteRecursively(); spoolRoot.deleteRecursively()
+        }
+    }
+
+    @Test fun onlineNetworkTimingRecordsStallPhaseWithoutLeakingSecrets() {
+        val release = CountDownLatch(1)
+        route("/online-stall") { e ->
+            release.await(5, TimeUnit.SECONDS)
+            e.send(200, wav())
+        }
+        val adapter = OnlineEngineAdapter(OnlinePack.HTTP, client, { "super-secret-token" }, { true })
+        val req = SynthesisRequest("private paragraph", deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(1))
+        try {
+            val out = Result()
+            adapter.synthesize(voice(cfg("/online-stall", "bearer")), req, out)
+            out.await()
+            assertEquals(SynthesisError.NETWORK_FAILED, out.error)
+            val snapshot = req.timing.snapshot()
+            assertTrue(snapshot, snapshot.contains("phase=online-wait-headers"))
+            assertFalse(snapshot.contains("super-secret-token"))
+            assertFalse(snapshot.contains("private paragraph"))
+            assertFalse(snapshot.contains(origin))
+        } finally { release.countDown(); adapter.shutdown() }
     }
 }

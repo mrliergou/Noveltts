@@ -70,7 +70,7 @@ internal object SpeakerDirectory {
             var ordinal = 0
             while (!codes.add(code)) { code = "v-$hash-" + (++ordinal) }
             result.add(PackVoice("$engine:$code", s.name, s.locale, engineCode = engine, code = code, param = s.id,
-                isOnline = true, requiresNetwork = true, styles = s.styles))
+                isOnline = true, styles = s.styles))
         }
         return result
     }

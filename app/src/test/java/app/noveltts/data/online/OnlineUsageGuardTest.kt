@@ -110,4 +110,49 @@ class OnlineUsageGuardTest {
         assertEquals(0, decoded.dailyCharLimit)
         assertEquals(0, decoded.dailyTokenLimit)
     }
+
+    @Test fun budgetGuardInvalidatesOnKeyRotationAndBacksOffOnFetchError() {
+        val svc = officialService.copy(id = "svc-rotate-test", minBalance = 5.0)
+        val usage = ServiceDailyUsage("2026-12-11")
+        OnlineBudgetGuard.invalidate(svc.id)
+        try {
+            val fetches = java.util.concurrent.atomic.AtomicInteger(0)
+            // First key has low balance -> blocks
+            val blocked = OnlineBudgetGuard.checkBeforeSynthesis(
+                svc, usage, key = "old-exhausted-key", nowMillis = 1_000L,
+                balanceFetcher = { _, _ ->
+                    fetches.incrementAndGet()
+                    ServiceBalance("CNY", 1.0, "1.0", "0", "0", isAvailable = true, checkedAtMillis = 1_000L)
+                },
+            )
+            assertNotNull(blocked)
+            assertEquals(1, fetches.get())
+
+            // Rotating to a new key immediately refreshes balance without waiting 3 minutes
+            val allowed = OnlineBudgetGuard.checkBeforeSynthesis(
+                svc, usage, key = "new-funded-key", nowMillis = 2_000L,
+                balanceFetcher = { _, _ ->
+                    fetches.incrementAndGet()
+                    ServiceBalance("CNY", 50.0, "50.0", "0", "0", isAvailable = true, checkedAtMillis = 2_000L)
+                },
+            )
+            assertNull(allowed)
+            assertEquals(2, fetches.get())
+
+            // Failing balance fetch enters 30s backoff instead of retrying on every segment
+            val failSvc = officialService.copy(id = "svc-backoff-test", minBalance = 5.0)
+            OnlineBudgetGuard.invalidate(failSvc.id)
+            val failCalls = java.util.concurrent.atomic.AtomicInteger(0)
+            repeat(5) { step ->
+                assertNull(OnlineBudgetGuard.checkBeforeSynthesis(
+                    failSvc, usage, key = "key-x", nowMillis = 10_000L + step * 1_000L,
+                    balanceFetcher = { _, _ -> failCalls.incrementAndGet(); error("network timeout") },
+                ))
+            }
+            assertEquals(1, failCalls.get())
+            OnlineBudgetGuard.invalidate(failSvc.id)
+        } finally {
+            OnlineBudgetGuard.invalidate(svc.id)
+        }
+    }
 }

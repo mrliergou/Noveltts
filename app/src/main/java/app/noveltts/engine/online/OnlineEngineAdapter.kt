@@ -6,6 +6,7 @@ import app.noveltts.data.online.OnlineBudgetGuard
 import app.noveltts.data.online.OnlineServiceStore
 import app.noveltts.data.online.OnlineUsageStore
 import app.noveltts.data.voicepack.OnlineAccounts
+import app.noveltts.data.voicepack.OnlineConnection
 import app.noveltts.data.voicepack.VoiceDescriptor
 import app.noveltts.engine.Category
 import app.noveltts.engine.DiagnosticsLog
@@ -13,8 +14,8 @@ import app.noveltts.engine.EngineAdapter
 import app.noveltts.engine.api.*
 import app.noveltts.engine.edge.Mp3PcmDecoder
 import okhttp3.*
-import java.io.File
 import java.io.IOException
+import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -30,8 +31,14 @@ internal val onlineClient = OkHttpClient.Builder().followRedirects(false).follow
     }
     .callTimeout(30, TimeUnit.SECONDS).build()
 
+/** Minimal incremental MP3 decoder contract so OnlineEngineAdapter stays testable on JVM without MediaCodec hardware. */
+internal interface OnlineMp3Decoder : AutoCloseable {
+    val emittedBytes: Long
+    fun feed(chunk: ByteArray, offset: Int, length: Int)
+    fun finish()
+}
+
 internal class OnlineEngineAdapter(
-    private val directory: File,
     override val engineCode: String,
     private val client: OkHttpClient,
     private val credential: (VoiceDescriptor) -> String?,
@@ -41,6 +48,7 @@ internal class OnlineEngineAdapter(
     private val baiduClientId: () -> String = { error("缺少百度客户端标识") },
     private val budgetCheck: (VoiceDescriptor, String?) -> String? = { _, _ -> null },
     private val usageRecord: (VoiceDescriptor, Int, Long) -> Unit = { _, _, _ -> },
+    private val mp3DecoderFactory: (Float, Long?, () -> Boolean, (ByteArray) -> Unit) -> OnlineMp3Decoder = ::defaultMp3Decoder,
 ) : EngineAdapter {
     constructor(context: Context, engineCode: String) : this(
         appContext = context.applicationContext,
@@ -57,7 +65,6 @@ internal class OnlineEngineAdapter(
         serviceStore: OnlineServiceStore,
         usageStore: OnlineUsageStore,
     ) : this(
-        directory = appContext.cacheDir,
         engineCode = engineCode,
         client = onlineClient,
         credential = accounts::credential,
@@ -88,6 +95,9 @@ internal class OnlineEngineAdapter(
             }
         },
     )
+
+    private class StreamFailure(val code: Int, message: String) : IOException(message)
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val active = mutableSetOf<SynthesisHandle>()
     @Volatile private var closed = false
@@ -95,11 +105,12 @@ internal class OnlineEngineAdapter(
 
     override fun synthesize(descriptor: VoiceDescriptor, request: SynthesisRequest, listener: SynthesisListener): SynthesisHandle {
         val cfg = requireNotNull(descriptor.connection)
+        val timingPrefix = if (cfg.auth == "mimo-key") "mimo" else "online"
         val done = AtomicBoolean(false)
         val current = AtomicReference<Call?>()
         fun fail(code: Int, message: String) {
             if (done.compareAndSet(false, true) && !closed) {
-                if (cfg.auth == "mimo-key") request.timing.failure("mimo-error-$code")
+                request.timing.failure("$timingPrefix-error-$code")
                 listener.onError(code, message)
             }
         }
@@ -115,22 +126,23 @@ internal class OnlineEngineAdapter(
         }
         scope.launch {
             fun checkActive() {
-                if (done.get() || closed || request.remainingTimeoutMillis() == 0L) throw IOException()
+                if (done.get() || closed) throw IOException("已取消")
+                if (request.remainingTimeoutMillis() == 0L) throw SocketTimeoutException("请求超时")
             }
             fun execute(http: Request): Response {
                 checkActive()
                 val remaining = request.remainingTimeoutMillis() ?: ((cfg.timeoutSec ?: request.options?.timeoutSec ?: 30) * 1000L)
-                val timeout = cfg.timeoutSec?.let { minOf(remaining, it * 1000L) } ?: remaining
+                val timeout = (cfg.timeoutSec?.let { minOf(remaining, it * 1000L) } ?: remaining).coerceAtLeast(1L)
                 val requestClient = client.newBuilder().apply {
-                    if (cfg.timeoutSec != null) {
-                        readTimeout(timeout.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
-                        writeTimeout(timeout.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
-                    }
-                    if (cfg.auth == "mimo-key") eventListener(MimoNetworkTiming(request.timing))
+                    // Always apply effective timeout so non-MiMo packs aren't capped at OkHttp's 10s default readTimeout.
+                    readTimeout(timeout, TimeUnit.MILLISECONDS)
+                    writeTimeout(timeout, TimeUnit.MILLISECONDS)
+                    callTimeout(timeout, TimeUnit.MILLISECONDS)
+                    eventListener(OnlineNetworkTiming(request.timing, timingPrefix))
                 }.build()
-                if (cfg.auth == "mimo-key") request.timing.enter("mimo-http")
+                request.timing.enter("$timingPrefix-http")
                 val call = requestClient.newCall(http)
-                call.timeout().timeout(timeout.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
+                call.timeout().timeout(timeout, TimeUnit.MILLISECONDS)
                 current.set(call)
                 checkActive()
                 return call.execute()
@@ -139,11 +151,39 @@ internal class OnlineEngineAdapter(
                 checkActive()
                 if (!accountCurrent(descriptor)) { fail(401, "账号已变更"); return }
                 if (done.compareAndSet(false, true)) {
+                    request.timing.mark("$timingPrefix-first-pcm")
                     if (!request.voiceCheck) report(descriptor, 200)
                     listener.onStart(24_000, AudioFormat.ENCODING_PCM_16BIT, 1)
                     listener.onAudio(pcm, 0, pcm.size)
                     listener.onComplete()
                 }
+            }
+            fun openStreamSink(localRate: Float, volumeGain: Float = 1f): Pair<PcmSpeedProcessor.Stream, () -> Unit> {
+                var started = false
+                val processor = PcmSpeedProcessor.Stream(localRate, volumeGain, ::checkActive) { pcm ->
+                    checkActive()
+                    if (!accountCurrent(descriptor)) throw StreamFailure(401, "账号已变更")
+                    if (!started) {
+                        started = true
+                        request.timing.mark("$timingPrefix-first-pcm")
+                        listener.onStart(24_000, AudioFormat.ENCODING_PCM_16BIT, 1)
+                    }
+                    checkActive()
+                    if (cfg.auth == "mimo-key") request.timing.mark("mimo-output-first")
+                    listener.onAudio(pcm, 0, pcm.size)
+                }
+                val complete = {
+                    processor.finish()
+                    checkActive()
+                    if (!accountCurrent(descriptor)) throw StreamFailure(401, "账号已变更")
+                    if (!started) throw StreamFailure(SynthesisError.UNSUPPORTED_AUDIO, "在线音频未产生有效 PCM")
+                    if (done.compareAndSet(false, true)) {
+                        request.timing.enter("$timingPrefix-complete")
+                        if (!request.voiceCheck) report(descriptor, 200)
+                        listener.onComplete()
+                    }
+                }
+                return processor to complete
             }
             try {
                 checkActive()
@@ -164,13 +204,16 @@ internal class OnlineEngineAdapter(
                         break
                     }
                     if (cfg.auth == "baidu-token") {
-                        val pcm = BaiduSpeech.synthesize(cfg.origin + cfg.path, requireNotNull(secret), baiduClientId(),
+                        val (processor, complete) = openStreamSink(localRate = 1f)
+                        BaiduSpeech.synthesizeStream(cfg.origin + cfg.path, requireNotNull(secret), baiduClientId(),
                             descriptor.providerVoiceId, request, execute = { http ->
                                 checkActive()
                                 if (!accountCurrent(descriptor)) throw BaiduSpeech.Failure(401, "账号已变更")
                                 execute(http)
-                            }, checkActive = ::checkActive)
-                        deliver(pcm)
+                            }, checkActive = ::checkActive) { pcm ->
+                            processor.append(pcm)
+                        }
+                        complete()
                         break
                     }
                     val http = OnlineRequests.synthesis(cfg, secret, descriptor.providerVoiceId, descriptor.localeTag, request, descriptor.style,
@@ -191,32 +234,14 @@ internal class OnlineEngineAdapter(
                             if (MimoSpeech.supportsStreaming(cfg)) {
                                 if (body.contentType()?.subtype != "event-stream")
                                     throw MimoSpeech.Failure(SynthesisError.UNSUPPORTED_AUDIO, "MiMo 未返回流式音频")
-                                var started = false
-                                val processor = PcmSpeedProcessor.Stream(request.rate, request.volume, ::checkActive) { pcm ->
-                                    checkActive()
-                                    if (!accountCurrent(descriptor)) throw MimoSpeech.Failure(401, "账号已变更")
-                                    if (!started) {
-                                        started = true
-                                        listener.onStart(24_000, AudioFormat.ENCODING_PCM_16BIT, 1)
-                                    }
-                                    checkActive()
-                                    request.timing.mark("mimo-output-first")
-                                    listener.onAudio(pcm, 0, pcm.size)
-                                }
+                                val (processor, complete) = openStreamSink(localRate = request.rate, volumeGain = request.volume)
                                 val tokens = MimoStream.decode(body, request.timing, ::checkActive) { pcm ->
                                     request.timing.enter("mimo-speed")
                                     processor.append(pcm)
                                 }
                                 request.timing.enter("mimo-speed-finish")
-                                processor.finish()
-                                checkActive()
-                                if (!accountCurrent(descriptor)) throw MimoSpeech.Failure(401, "账号已变更")
                                 usageRecord(descriptor, request.text.length, tokens)
-                                if (done.compareAndSet(false, true)) {
-                                    request.timing.enter("mimo-complete")
-                                    if (!request.voiceCheck) report(descriptor, 200)
-                                    listener.onComplete()
-                                }
+                                complete()
                                 return@use
                             }
                             request.timing.enter("mimo-full-decode")
@@ -230,34 +255,18 @@ internal class OnlineEngineAdapter(
                         }
                         AudioBudget.check(0, body.contentLength().coerceAtLeast(0), AudioBudget.COMPRESSED, "在线音频")
                         val gain = if ("{volume}" in cfg.fields.values) 1f else request.volume
-                        val rawPcm = try {
-                            if (cfg.format == "wav") OnlineWav.decode(readAudio(body, AudioBudget.COMPRESSED, ::checkActive), gain, ::checkActive)
-                            else {
-                                val file = File.createTempFile("online-audio-", ".mp3", directory)
-                                try {
-                                    file.outputStream().use { out -> copyAudio(body.byteStream(), out, AudioBudget.COMPRESSED, ::checkActive) }
-                                    try {
-                                        Mp3PcmDecoder.decodeToPcm16(file, gain, request.deadlineNanos) { done.get() || closed }
-                                    } catch (e: ResourceLimitException) {
-                                        throw e
-                                    } catch (e: IOException) {
-                                        checkActive()
-                                        fail(SynthesisError.UNSUPPORTED_AUDIO, "在线 MP3 无法解码")
-                                        return@use
-                                    } catch (e: android.media.MediaCodec.CodecException) {
-                                        checkActive()
-                                        fail(SynthesisError.UNSUPPORTED_AUDIO, "设备无法解码本次 MP3")
-                                        return@use
-                                    }
-                                } finally { file.delete() }
-                            }
-                        } catch (e: ResourceLimitException) { throw e }
-                        catch (e: IllegalArgumentException) {
-                            fail(SynthesisError.UNSUPPORTED_AUDIO, "不支持的音频内容")
-                            return@use
-                        }
                         val localRate = if (cfg.auth == "azure-key" || "{rate}" in cfg.fields.values) 1f else request.rate
-                        deliver(PcmSpeedProcessor.process(rawPcm, localRate, 1f, ::checkActive))
+                        val (processor, complete) = openStreamSink(localRate = localRate)
+                        if (cfg.format == "wav") {
+                            streamWavResponse(body, gain, ::checkActive, request.timing, timingPrefix) { pcm ->
+                                processor.append(pcm)
+                            }
+                        } else {
+                            streamMp3Response(body, gain, request.deadlineNanos, { done.get() || closed }, ::checkActive, request.timing, timingPrefix) { pcm ->
+                                processor.append(pcm)
+                            }
+                        }
+                        complete()
                     }
                     if (!retryAuth) break
                     checkActive()
@@ -265,14 +274,15 @@ internal class OnlineEngineAdapter(
                     if (secret == null && accountCurrent(descriptor)) report(descriptor, 401)
                     refreshed = true
                 }
-            } catch (e: MimoSpeech.Failure) { fail(e.code, e.message ?: "MiMo 合成失败") }
+            } catch (e: StreamFailure) { fail(e.code, e.message ?: "在线音频合成失败") }
+            catch (e: MimoSpeech.Failure) { fail(e.code, e.message ?: "MiMo 合成失败") }
             catch (e: BaiduSpeech.Failure) {
                 if (!done.get() && (!request.voiceCheck || e.status == 401) && accountCurrent(descriptor)) report(descriptor, e.status)
                 fail(e.status, e.message ?: "百度合成失败")
             } catch (e: ResourceLimitException) { fail(SynthesisError.RESOURCE_LIMIT, "在线音频超过资源上限") }
             catch (e: OutOfMemoryError) { fail(SynthesisError.RESOURCE_LIMIT, "在线音频内存不足") }
             catch (e: Exception) {
-                if (cfg.auth == "mimo-key" && !done.get()) request.timing.failure("mimo-exception-${e.javaClass.simpleName}")
+                if (!done.get()) request.timing.failure("$timingPrefix-exception-${e.javaClass.simpleName}")
                 val message = when (e) {
                     is java.net.SocketTimeoutException, is java.io.InterruptedIOException -> "在线语音请求超时，请检查网络或调大超时时间"
                     is java.net.UnknownHostException, is java.net.ConnectException, is javax.net.ssl.SSLException -> "无法连接在线语音服务，请检查网络或服务地址"
@@ -290,29 +300,135 @@ internal class OnlineEngineAdapter(
         return handle
     }
 
+    private fun streamWavResponse(
+        body: ResponseBody,
+        gain: Float,
+        checkActive: () -> Unit,
+        timing: app.noveltts.engine.RequestTiming,
+        prefix: String,
+        onPcm: (ByteArray) -> Unit,
+    ) {
+        val wavStream = OnlineWav.Stream(gain, checkActive, onPcm)
+        val buffer = ByteArray(8192)
+        var count = 0L
+        var firstChunk = false
+        body.byteStream().use { input ->
+            while (true) {
+                checkActive()
+                val n = input.read(buffer)
+                if (n < 0) break
+                if (n == 0) throw IOException()
+                if (!firstChunk) {
+                    firstChunk = true
+                    timing.mark("$prefix-body-first")
+                }
+                AudioBudget.check(count, n.toLong(), AudioBudget.COMPRESSED, "在线音频")
+                count += n
+                try {
+                    wavStream.feed(buffer, 0, n)
+                } catch (e: IllegalArgumentException) {
+                    throw StreamFailure(SynthesisError.UNSUPPORTED_AUDIO, "不支持的音频内容")
+                }
+            }
+        }
+        try {
+            wavStream.finish()
+        } catch (e: IllegalArgumentException) {
+            throw StreamFailure(SynthesisError.UNSUPPORTED_AUDIO, "不支持的音频内容")
+        }
+    }
+
+    private fun streamMp3Response(
+        body: ResponseBody,
+        gain: Float,
+        deadlineNanos: Long?,
+        cancelled: () -> Boolean,
+        checkActive: () -> Unit,
+        timing: app.noveltts.engine.RequestTiming,
+        prefix: String,
+        onPcm: (ByteArray) -> Unit,
+    ) {
+        val buffer = ByteArray(8192)
+        var count = 0L
+        var firstChunk = false
+        mp3DecoderFactory(gain, deadlineNanos, cancelled, onPcm).use { decoder ->
+            body.byteStream().use { input ->
+                while (true) {
+                    checkActive()
+                    val n = input.read(buffer)
+                    if (n < 0) break
+                    if (n == 0) throw IOException()
+                    if (!firstChunk) {
+                        firstChunk = true
+                        timing.mark("$prefix-body-first")
+                    }
+                    AudioBudget.check(count, n.toLong(), AudioBudget.COMPRESSED, "在线音频")
+                    count += n
+                    try {
+                        decoder.feed(buffer, 0, n)
+                    } catch (e: ResourceLimitException) {
+                        throw e
+                    } catch (e: StreamFailure) {
+                        throw e
+                    } catch (e: android.media.MediaCodec.CodecException) {
+                        checkActive()
+                        throw StreamFailure(SynthesisError.UNSUPPORTED_AUDIO, "设备无法解码本次 MP3")
+                    } catch (e: IOException) {
+                        checkActive()
+                        throw StreamFailure(SynthesisError.UNSUPPORTED_AUDIO, "在线 MP3 无法解码")
+                    } catch (e: IllegalArgumentException) {
+                        checkActive()
+                        throw StreamFailure(SynthesisError.UNSUPPORTED_AUDIO, "不支持的音频内容")
+                    }
+                }
+            }
+            try {
+                decoder.finish()
+            } catch (e: ResourceLimitException) {
+                throw e
+            } catch (e: StreamFailure) {
+                throw e
+            } catch (e: android.media.MediaCodec.CodecException) {
+                checkActive()
+                throw StreamFailure(SynthesisError.UNSUPPORTED_AUDIO, "设备无法解码本次 MP3")
+            } catch (e: IOException) {
+                checkActive()
+                throw StreamFailure(SynthesisError.UNSUPPORTED_AUDIO, "在线 MP3 无法解码")
+            } catch (e: IllegalArgumentException) {
+                checkActive()
+                throw StreamFailure(SynthesisError.UNSUPPORTED_AUDIO, "不支持的音频内容")
+            }
+            if (decoder.emittedBytes <= 0L) {
+                checkActive()
+                throw StreamFailure(SynthesisError.UNSUPPORTED_AUDIO, "在线 MP3 无法解码")
+            }
+        }
+    }
+
     override fun shutdown() {
         val pending = synchronized(active) { closed = true; active.toList().also { active.clear() } }
         pending.forEach { it.cancel() }
         scope.cancel()
     }
 
-    private fun readAudio(body: ResponseBody, limit: Long, checkActive: () -> Unit): ByteArray {
-        val out = java.io.ByteArrayOutputStream()
-        body.byteStream().use { copyAudio(it, out, limit, checkActive) }
-        return out.toByteArray()
-    }
+    companion object {
+        /** All non-MiMo online packs (WAV / MP3 / Baidu) and official streaming MiMo support incremental PCM delivery. */
+        fun supportsStreaming(connection: OnlineConnection?): Boolean =
+            connection != null && (connection.auth != "mimo-key" || MimoSpeech.supportsStreaming(connection))
 
-    private fun copyAudio(input: java.io.InputStream, out: java.io.OutputStream, limit: Long, checkActive: () -> Unit) {
-        val buffer = ByteArray(8192)
-        var count = 0L
-        while (true) {
-            checkActive()
-            val n = input.read(buffer)
-            if (n < 0) return
-            if (n == 0) throw IOException()
-            AudioBudget.check(count, n.toLong(), limit, "在线音频")
-            out.write(buffer, 0, n)
-            count += n
+        private fun defaultMp3Decoder(
+            gain: Float,
+            deadlineNanos: Long?,
+            cancelled: () -> Boolean,
+            onPcm: (ByteArray) -> Unit,
+        ): OnlineMp3Decoder {
+            val delegate = Mp3PcmDecoder.Stream(gain, deadlineNanos, cancelled, onPcm)
+            return object : OnlineMp3Decoder {
+                override val emittedBytes: Long get() = delegate.emittedBytes
+                override fun feed(chunk: ByteArray, offset: Int, length: Int) = delegate.feed(chunk, offset, length)
+                override fun finish() = delegate.finish()
+                override fun close() = delegate.close()
+            }
         }
     }
 }
