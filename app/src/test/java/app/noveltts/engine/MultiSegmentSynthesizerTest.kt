@@ -255,5 +255,79 @@ class MultiSegmentSynthesizerTest {
             longSynth.shutdown()
             longDir.deleteRecursively()
         }
+
+        // Edge TTS uses incremental growing spool AND commits completed audio to cache
+        val edgeVoice = VoiceDescriptor(
+            "noveltts:p:edgetts:yunxi", "p", "p", "edgetts", "yunxi", "yunxi", "云希", "zh-CN",
+            0, true, 24000, 1f, 1f, 1f, "", false, true, null,
+        )
+        val edgeDir = Files.createTempDirectory("edge-stream-cache").toFile()
+        val edgeCalls = AtomicInteger()
+        val edgeRelease = CountDownLatch(1)
+        val edgeSynth = MultiSegmentSynthesizer(
+            spoolDir = edgeDir.resolve("spool"), cacheDir = edgeDir.resolve("cache"), silenceBetweenSegmentsMs = 0,
+            engineCall = { _, _, listener ->
+                edgeCalls.incrementAndGet()
+                val worker = Thread {
+                    listener.onStart(24_000, 2, 1)
+                    listener.onAudio(byteArrayOf(7, 0), 0, 2)
+                    edgeRelease.await(5, TimeUnit.SECONDS)
+                    listener.onAudio(byteArrayOf(8, 0), 0, 2)
+                    listener.onComplete()
+                }.apply { isDaemon = true; start() }
+                object : SynthesisHandle { override fun cancel() { worker.interrupt() } }
+            },
+        )
+        try {
+            val seg = listOf(PlannedSegment(PipelineSegment("你好", false, edgeVoice.systemName, id = "e0"), edgeVoice))
+            val firstRec = Recorder()
+            edgeSynth.synthesize(seg, 1f, 1f, 1f, firstRec)
+            // First PCM must arrive BEFORE engine finishes
+            assertTrue(firstRec.first.await(5, TimeUnit.SECONDS))
+            edgeRelease.countDown()
+            assertTrue(firstRec.done.await(5, TimeUnit.SECONDS))
+            assertArrayEquals(byteArrayOf(7, 0, 8, 0), firstRec.pcm.toByteArray())
+
+            val cachedRec = Recorder()
+            edgeSynth.synthesize(seg, 1f, 1f, 1f, cachedRec)
+            assertTrue(cachedRec.done.await(5, TimeUnit.SECONDS))
+            assertArrayEquals(byteArrayOf(7, 0, 8, 0), cachedRec.pcm.toByteArray())
+            assertEquals(1, edgeCalls.get())
+        } finally {
+            edgeSynth.shutdown()
+            edgeDir.deleteRecursively()
+        }
+
+        // Regression: streamGrowing must never truncate final PCM chunks when onComplete() races with read loop
+        val tailDir = Files.createTempDirectory("edge-stream-tail").toFile()
+        val tailSynth = MultiSegmentSynthesizer(
+            spoolDir = tailDir.resolve("spool"), silenceBetweenSegmentsMs = 0,
+            engineCall = { _, _, listener ->
+                val worker = Thread {
+                    listener.onStart(24_000, 2, 1)
+                    listener.onAudio(ByteArray(4096) { 1 }, 0, 4096)
+                    Thread.sleep(2)
+                    listener.onAudio(ByteArray(4096) { 2 }, 0, 4096)
+                    listener.onAudio(byteArrayOf(9, 10, 11, 12), 0, 4)
+                    listener.onComplete()
+                }.apply { isDaemon = true; start() }
+                object : SynthesisHandle { override fun cancel() { worker.interrupt() } }
+            },
+        )
+        try {
+            val seg = listOf(PlannedSegment(PipelineSegment("尾音测试", false, edgeVoice.systemName, id = "t0"), edgeVoice))
+            repeat(10) {
+                val rec = Recorder()
+                tailSynth.synthesize(seg, 1f, 1f, 1f, rec)
+                assertTrue(rec.done.await(5, TimeUnit.SECONDS))
+                assertEquals(0, rec.error)
+                val out = rec.pcm.toByteArray()
+                assertEquals(8196, out.size)
+                assertArrayEquals(byteArrayOf(9, 10, 11, 12), out.copyOfRange(out.size - 4, out.size))
+            }
+        } finally {
+            tailSynth.shutdown()
+            tailDir.deleteRecursively()
+        }
     }
 }

@@ -125,8 +125,12 @@ object BackupManager {
         "cacheMaxMb" to SettingType.INT,
         "bgmEnabled" to SettingType.BOOLEAN,
         "bgmVolume" to SettingType.INT,
-        "bgmLoop" to SettingType.BOOLEAN,
-        "bgmDuck" to SettingType.BOOLEAN,
+        "bgmPlayMode" to SettingType.STRING,
+        "chapterSfxEnabled" to SettingType.BOOLEAN,
+        "chapterSfxPreset" to SettingType.STRING,
+        "chapterSfxVolume" to SettingType.INT,
+        "packSpeedMultiplier" to SettingType.FLOAT,
+        "onlineServiceSpeedMultiplier" to SettingType.FLOAT,
     ) + SettingsStore.BUILT_IN_MULTIPLIER_RANGES.keys.map { it to SettingType.FLOAT }
 
     /** 默认文件名：noveltts-backup-yyyyMMdd.json。 */
@@ -216,9 +220,9 @@ object BackupManager {
             profiles = root.optJSONArray("profiles")?.let(ReadingProfiles::fromArray) ?: emptyList(),
             includesProfiles = root.has("profiles"),
             voiceOverrides = root.optJSONObject("voiceOverrides")?.let { app.noveltts.data.voicepack.VoiceOverrides.decode(it.toString()) },
-            bookLibrary = if (root.has("bookLibrary")) BookLibraryJson.decode(root.getJSONObject("bookLibrary").toString()) else null,
-            onlineServices = if (root.has("onlineServices")) app.noveltts.data.online.OnlineServiceJson.decode(root.getJSONObject("onlineServices").toString()) else null,
-            genderHints = if (root.has("genderHints")) RuleJsonCodec.decodeGenderHints(root.getJSONObject("genderHints")) else null,
+            bookLibrary = if (root.has("bookLibrary")) BookLibraryJson.decode(requireObject(root, "bookLibrary").toString()) else null,
+            onlineServices = if (root.has("onlineServices")) app.noveltts.data.online.OnlineServiceJson.decode(requireObject(root, "onlineServices").toString()) else null,
+            genderHints = if (root.has("genderHints")) RuleJsonCodec.decodeGenderHints(requireObject(root, "genderHints")) else null,
             voiceHints = root.optJSONObject("voiceHints").stringMap(),
         )
     }
@@ -272,6 +276,9 @@ object BackupManager {
     fun readText(input: InputStream): String =
         PackInput.readUtf8(input, MAX_FILE_BYTES, "备份文件超过 4 MB 上限")
 
+    private fun requireObject(root: JSONObject, key: String): JSONObject =
+        root.optJSONObject(key) ?: throw IllegalArgumentException("备份中的 $key 格式无效")
+
     private fun copyArray(source: JSONObject, key: String): JSONArray =
         JSONArray(source.optJSONArray(key)?.toString() ?: "[]")
 
@@ -315,6 +322,7 @@ object BackupManager {
                 SettingType.FLOAT -> {
                     val number = (json.opt(key) as? Number)?.toFloat()
                     val range = SettingsStore.BUILT_IN_MULTIPLIER_RANGES[key]
+                        ?: if (key == "packSpeedMultiplier" || key == "onlineServiceSpeedMultiplier") SettingsStore.SOURCE_SPEED_RANGE else null
                     if (number != null && number.isFinite() && range != null) values[key] = number.coerceIn(range)
                 }
 

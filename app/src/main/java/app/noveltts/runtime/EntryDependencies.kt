@@ -1,6 +1,8 @@
 package app.noveltts.runtime
 
 import android.content.Context
+import app.noveltts.audio.ChapterSfx
+import app.noveltts.audio.ChapterSfxPreset
 import app.noveltts.data.cache.AudioCache
 import app.noveltts.data.config.BookRolesRepository
 import app.noveltts.data.config.RulesRepository
@@ -37,12 +39,15 @@ class EntryDependencies private constructor(context: Context, suppliedSettings: 
 
     fun voices(): List<VoiceDescriptor> = catalog.voices()
 
-    fun usableVoiceIds(): Set<String> = voices()
-        .filter { it.usable }.mapTo(HashSet()) { it.systemName }
-
     fun configureSynthesizer(config: SynthesisSettings) {
         synthesizer.configure(RetryPolicy(config.maxRetryCount + 1), config.silenceBetweenSegmentsMs, config.options.timeoutSec)
         synthesizer.configureCache(config.cacheEnabled, config.cacheMaxMb)
+        synthesizer.configureChapterSfx(
+            enabled = settings.chapterSfxEnabled,
+            preset = ChapterSfxPreset.fromStorage(settings.chapterSfxPreset),
+            volumePercent = settings.chapterSfxVolume,
+            customFile = ChapterSfx.customFile(app),
+        )
     }
 
     override fun close() {

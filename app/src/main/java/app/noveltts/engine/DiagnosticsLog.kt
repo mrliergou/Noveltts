@@ -26,6 +26,31 @@ import org.json.JSONObject
 /** 日志级别，数值越大越严重，便于筛选“警告及以上”。 */
 enum class Level { DEBUG, INFO, WARN, ERROR }
 
+/** 诊断日志详细程度与留存配额：普通用户默认基础，开发者可切详细保留更多历史。 */
+enum class LogVerbosity(
+    val label: String,
+    val maxMemoryEntries: Int,
+    val maxHistoryFiles: Int,
+    val fileBytesCap: Long,
+) {
+    OFF("关闭", maxMemoryEntries = 0, maxHistoryFiles = 0, fileBytesCap = 0L),
+    BASIC("基础", maxMemoryEntries = 300, maxHistoryFiles = 2, fileBytesCap = 256L * 1024L),
+    VERBOSE("详细", maxMemoryEntries = 2_000, maxHistoryFiles = 11, fileBytesCap = 1024L * 1024L);
+
+    fun accepts(level: Level): Boolean = when (this) {
+        OFF -> false
+        BASIC -> level == Level.WARN || level == Level.ERROR
+        VERBOSE -> true
+    }
+
+    companion object {
+        val DEFAULT: LogVerbosity = BASIC
+
+        fun fromStorage(raw: String?): LogVerbosity =
+            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: DEFAULT
+    }
+}
+
 /** 日志来源分类，对应应用里几个关键子系统。 */
 enum class Category { ENGINE, PACK, PIPELINE, SPEECH, UI, STORAGE }
 
@@ -66,6 +91,7 @@ internal class DiagnosticsLogger(
     @Volatile private var storeQueue: LinkedBlockingQueue<Any>? = null
     @Volatile private var storeExecutor: ExecutorService? = null
     @Volatile private var storeAttached: Boolean = false
+    @Volatile private var verbosity: LogVerbosity = LogVerbosity.VERBOSE
 
     private val droppedLines = AtomicInteger(0)
     private var rateWindowStart = 0L
@@ -73,7 +99,18 @@ internal class DiagnosticsLogger(
 
     private val dateStampFormat = SimpleDateFormat("yyyyMMdd", Locale.ROOT)
 
+    fun setVerbosity(value: LogVerbosity) {
+        verbosity = value
+        synchronized(lock) {
+            while (buffer.size > value.maxMemoryEntries) buffer.removeFirst()
+            _entries.value = buffer.toList()
+        }
+    }
+
+    fun verbosity(): LogVerbosity = verbosity
+
     fun log(level: Level, category: Category, message: String, detail: String? = null) {
+        if (!verbosity.accepts(level)) return
         val entry = LogEntry(
             timeMillis = System.currentTimeMillis(),
             level = level,
@@ -116,50 +153,65 @@ internal class DiagnosticsLogger(
         droppedLines.set(0)
         val queue = storeQueue
         if (!storeAttached || queue == null) return
-        queue.clear()
+        val drained = mutableListOf<Any>()
+        queue.drainTo(drained)
+        // Never leave waiting FlushCommand latches hung when clearing the queue.
+        drained.forEach { if (it is FlushCommand) it.done.countDown() }
         queue.offer(ClearCommand)
     }
 
     fun attachStore(dir: File) {
         val target = File(dir, STORE_SUBDIR)
+        var oldExecutor: ExecutorService? = null
         synchronized(storeLock) {
             if (storeAttached && storeDir == target) return
-        }
-        detachStore()
-
-        val capacity = queueCapacity.coerceIn(8, 100_000)
-        val queue = LinkedBlockingQueue<Any>(capacity)
-        val executor = try {
-            Executors.newSingleThreadExecutor { runnable ->
-                Thread(runnable, WRITER_THREAD_NAME).apply { isDaemon = true }
+            storeAttached = false
+            storeQueue?.let { q ->
+                val drained = mutableListOf<Any>()
+                q.drainTo(drained)
+                drained.forEach { if (it is FlushCommand) it.done.countDown() }
             }
-        } catch (_: Exception) {
-            return
-        }
-        synchronized(storeLock) {
+            storeQueue = null
+            storeDir = null
+            oldExecutor = storeExecutor
+            storeExecutor = null
+
+            val capacity = queueCapacity.coerceIn(8, 100_000)
+            val queue = LinkedBlockingQueue<Any>(capacity)
+            val executor = try {
+                Executors.newSingleThreadExecutor { runnable ->
+                    Thread(runnable, WRITER_THREAD_NAME).apply { isDaemon = true }
+                }
+            } catch (_: Exception) {
+                oldExecutor?.let { runCatching { it.shutdownNow() } }
+                return
+            }
             storeDir = target
             storeQueue = queue
             storeExecutor = executor
             storeAttached = true
-        }
-        try {
-            executor.execute { writerLoop(target, queue) }
-        } catch (_: RejectedExecutionException) {
-            synchronized(storeLock) {
+            try {
+                executor.execute { writerLoop(target, queue) }
+            } catch (_: RejectedExecutionException) {
                 storeAttached = false
                 storeDir = null
                 storeQueue = null
                 storeExecutor = null
+                runCatching { executor.shutdownNow() }
             }
-            runCatching { executor.shutdownNow() }
         }
+        oldExecutor?.let { runCatching { it.shutdownNow() } }
     }
 
     fun detachStore() {
         val executor: ExecutorService?
         synchronized(storeLock) {
             storeAttached = false
-            storeQueue?.clear()
+            storeQueue?.let { q ->
+                val drained = mutableListOf<Any>()
+                q.drainTo(drained)
+                drained.forEach { if (it is FlushCommand) it.done.countDown() }
+            }
             storeQueue = null
             storeDir = null
             executor = storeExecutor
@@ -214,9 +266,11 @@ internal class DiagnosticsLogger(
     }
 
     private fun appendToMemory(entry: LogEntry) {
+        val cap = verbosity.maxMemoryEntries
+        if (cap <= 0) return
         synchronized(lock) {
             buffer.addLast(entry)
-            while (buffer.size > DiagnosticsLog.MAX_ENTRIES) buffer.removeFirst()
+            while (buffer.size > cap) buffer.removeFirst()
             _entries.value = buffer.toList()
         }
     }
@@ -339,7 +393,12 @@ internal class DiagnosticsLogger(
                 sink.bytes = today.length()
             }
             val payload = line.toByteArray(Charsets.UTF_8)
-            val maxBytes = maxFileBytes.coerceAtLeast(MIN_WRITABLE_FILE_BYTES)
+            val configuredMax = if (maxFileBytes == DEFAULT_MAX_FILE_BYTES && verbosity.fileBytesCap > 0L) {
+                verbosity.fileBytesCap
+            } else {
+                maxFileBytes
+            }
+            val maxBytes = configuredMax.coerceAtLeast(MIN_WRITABLE_FILE_BYTES)
             if (sink.bytes > 0L && sink.bytes + payload.size + 1 > maxBytes) rotate(dir, sink)
             val stream = sink.stream ?: return
             stream.write(line)
@@ -355,9 +414,10 @@ internal class DiagnosticsLogger(
         val base = sink.file ?: return
         sink.close()
         val name = base.name
-        val oldest = File(dir, historyName(name, MAX_HISTORY_FILES))
+        val historyCap = verbosity.maxHistoryFiles.coerceAtLeast(1)
+        val oldest = File(dir, historyName(name, historyCap))
         if (oldest.exists()) check(oldest.delete()) { "无法淘汰历史日志" }
-        for (index in MAX_HISTORY_FILES - 1 downTo 1) {
+        for (index in historyCap - 1 downTo 1) {
             val from = File(dir, historyName(name, index))
             if (from.exists()) Files.move(from.toPath(), File(dir, historyName(name, index + 1)).toPath(), REPLACE_EXISTING)
         }
@@ -372,9 +432,10 @@ internal class DiagnosticsLogger(
             file.isFile && file.name.startsWith(FILE_PREFIX) && file.name.endsWith(FILE_SUFFIX) &&
                 file.name != current.name
         } ?: return
-        if (candidates.size <= MAX_HISTORY_FILES) return
+        val historyCap = verbosity.maxHistoryFiles.coerceAtLeast(1)
+        if (candidates.size <= historyCap) return
         candidates.sortedByDescending { it.lastModified() }
-            .drop(MAX_HISTORY_FILES)
+            .drop(historyCap)
             .forEach { it.delete() }
     }
 
@@ -445,9 +506,6 @@ object DiagnosticsLog {
 
     val entriesFlow: StateFlow<List<LogEntry>> get() = defaultLogger.entriesFlow
 
-    fun log(level: Level, category: Category, message: String, detail: String? = null) =
-        defaultLogger.log(level, category, message, detail)
-
     fun debug(category: Category, message: String, detail: String? = null) =
         defaultLogger.debug(category, message, detail)
 
@@ -462,13 +520,15 @@ object DiagnosticsLog {
 
     fun entries(): List<LogEntry> = defaultLogger.entries()
 
+    fun setVerbosity(value: LogVerbosity) = defaultLogger.setVerbosity(value)
+
+    fun verbosity(): LogVerbosity = defaultLogger.verbosity()
+
     fun registerSensitiveValue(value: String?) = defaultLogger.registerSensitiveValue(value)
 
     fun clear() = defaultLogger.clear()
 
     fun attachStore(dir: File) = defaultLogger.attachStore(dir)
-
-    fun detachStore() = defaultLogger.detachStore()
 
     fun isStoreAttached(): Boolean = defaultLogger.isStoreAttached()
 

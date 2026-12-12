@@ -32,13 +32,14 @@ class DiagnosticsLogTest {
 
     @Test
     fun ringBufferHintsSanitizationAndSensitiveRedaction() {
-        val total = DiagnosticsLog.MAX_ENTRIES + 20
+        val cap = DiagnosticsLog.verbosity().maxMemoryEntries
+        val total = cap + 20
         repeat(total) { index -> DiagnosticsLog.info(Category.UI, "第 $index 条") }
         val entries = DiagnosticsLog.entries()
-        assertEquals(DiagnosticsLog.MAX_ENTRIES, entries.size)
+        assertEquals(cap, entries.size)
         assertEquals("第 20 条", entries.first().message)
         assertEquals("第 ${total - 1} 条", entries.last().message)
-        assertEquals(DiagnosticsLog.MAX_ENTRIES, DiagnosticsLog.entriesFlow.value.size)
+        assertEquals(cap, DiagnosticsLog.entriesFlow.value.size)
 
         val secretText = "这是很长的朗读正文，绝不应该出现在诊断日志里。"
         val hint = DiagnosticsLog.textHint(secretText)
@@ -87,9 +88,10 @@ class DiagnosticsLogTest {
             repeat(40) { i -> logger.warn(Category.UI, "第 $i 条消息填充内容") }
             repeat(40) { i -> logger.warn(Category.UI, "第二批 $i 条") }
             assertTrue(logger.awaitWrites(6000L))
+            val expectedFiles = logger.verbosity().maxHistoryFiles + 1
             val names = storeDir.listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }!!.map { it.name }.toSet()
-            assertEquals(4, names.size)
-            assertFalse(names.any { it.endsWith("-4.jsonl") })
+            assertEquals(expectedFiles, names.size)
+            assertFalse(names.any { it.endsWith("-${logger.verbosity().maxHistoryFiles + 1}.jsonl") })
 
             logger.clear()
             assertTrue(logger.awaitWrites())

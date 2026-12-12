@@ -188,6 +188,44 @@ class SettingsStore(context: Context) {
             preferences.edit().putInt(KEY_CACHE_MAX_MB, value.coerceIn(CACHE_MAX_MB_RANGE)).apply()
         }
 
+    var logVerbosity: String
+        get() = synchronized(CONFIGURATION_LOCK) {
+            app.noveltts.engine.LogVerbosity.fromStorage(
+                preferences.getString(KEY_LOG_VERBOSITY, DEFAULT_LOG_VERBOSITY),
+            ).name
+        }
+        set(value) = synchronized(CONFIGURATION_LOCK) {
+            val normalized = app.noveltts.engine.LogVerbosity.fromStorage(value).name
+            preferences.edit().putString(KEY_LOG_VERBOSITY, normalized).apply()
+        }
+
+    var chapterSfxEnabled: Boolean
+        get() = synchronized(CONFIGURATION_LOCK) {
+            preferences.getBoolean(KEY_CHAPTER_SFX_ENABLED, DEFAULT_CHAPTER_SFX_ENABLED)
+        }
+        set(value) = synchronized(CONFIGURATION_LOCK) {
+            preferences.edit().putBoolean(KEY_CHAPTER_SFX_ENABLED, value).apply()
+        }
+
+    var chapterSfxPreset: String
+        get() = synchronized(CONFIGURATION_LOCK) {
+            app.noveltts.audio.ChapterSfxPreset.fromStorage(
+                preferences.getString(KEY_CHAPTER_SFX_PRESET, DEFAULT_CHAPTER_SFX_PRESET),
+            ).name
+        }
+        set(value) = synchronized(CONFIGURATION_LOCK) {
+            val normalized = app.noveltts.audio.ChapterSfxPreset.fromStorage(value).name
+            preferences.edit().putString(KEY_CHAPTER_SFX_PRESET, normalized).apply()
+        }
+
+    var chapterSfxVolume: Int
+        get() = synchronized(CONFIGURATION_LOCK) {
+            preferences.getInt(KEY_CHAPTER_SFX_VOLUME, DEFAULT_CHAPTER_SFX_VOLUME).coerceIn(CHAPTER_SFX_VOLUME_RANGE)
+        }
+        set(value) = synchronized(CONFIGURATION_LOCK) {
+            preferences.edit().putInt(KEY_CHAPTER_SFX_VOLUME, value.coerceIn(CHAPTER_SFX_VOLUME_RANGE)).apply()
+        }
+
     // ---- 阶段 7：背景音乐 ----------------------------------------------------
 
     var bgmEnabled: Boolean
@@ -198,7 +236,7 @@ class SettingsStore(context: Context) {
             preferences.edit().putBoolean(KEY_BGM_ENABLED, value).apply()
         }
 
-    /** 背景音乐音量（0-100），默认 30。 */
+    /** 背景音乐全局音量（0-100），默认 20。 */
     var bgmVolume: Int
         get() = synchronized(CONFIGURATION_LOCK) {
             preferences.getInt(KEY_BGM_VOLUME, DEFAULT_BGM_VOLUME).coerceIn(BGM_VOLUME_RANGE)
@@ -207,31 +245,22 @@ class SettingsStore(context: Context) {
             preferences.edit().putInt(KEY_BGM_VOLUME, value.coerceIn(BGM_VOLUME_RANGE)).apply()
         }
 
-    var bgmLoop: Boolean
+    /** 背景音乐播放模式（SEQUENTIAL / SHUFFLE / SINGLE_LOOP）。 */
+    var bgmPlayMode: String
         get() = synchronized(CONFIGURATION_LOCK) {
-            preferences.getBoolean(KEY_BGM_LOOP, DEFAULT_BGM_LOOP)
+            app.noveltts.data.config.BgmPlayMode.fromStorage(
+                preferences.getString(KEY_BGM_PLAY_MODE, DEFAULT_BGM_PLAY_MODE),
+            ).name
         }
         set(value) = synchronized(CONFIGURATION_LOCK) {
-            preferences.edit().putBoolean(KEY_BGM_LOOP, value).apply()
+            val normalized = app.noveltts.data.config.BgmPlayMode.fromStorage(value).name
+            preferences.edit().putString(KEY_BGM_PLAY_MODE, normalized).apply()
         }
 
-    /** 朗读时自动压低背景音乐。 */
-    var bgmDuck: Boolean
-        get() = synchronized(CONFIGURATION_LOCK) {
-            preferences.getBoolean(KEY_BGM_DUCK, DEFAULT_BGM_DUCK)
-        }
-        set(value) = synchronized(CONFIGURATION_LOCK) {
-            preferences.edit().putBoolean(KEY_BGM_DUCK, value).apply()
-        }
-
-    /** SAF 授予的音频文件 URI；空串表示未选择。 */
-    var bgmUri: String
-        get() = synchronized(CONFIGURATION_LOCK) {
-            preferences.getString(KEY_BGM_URI, "").orEmpty()
-        }
-        set(value) = synchronized(CONFIGURATION_LOCK) {
-            preferences.edit().putString(KEY_BGM_URI, value).apply()
-        }
+    /** 仅用于首次迁移旧版单曲设置到 `bgm-playlist.json`。 */
+    internal fun legacyBgmUri(): String = synchronized(CONFIGURATION_LOCK) {
+        preferences.getString(KEY_BGM_URI, "").orEmpty()
+    }
 
     // ---- 阶段 7：外部调用（Legado HTTP 转发骨架） -----------------------------
 
@@ -344,11 +373,7 @@ class SettingsStore(context: Context) {
     fun commitValues(values: Map<String, Any?>, replace: Boolean = false) = withConfigurationLock {
         val editor = preferences.edit()
         if (replace) editor.clear()
-        val previousCredentials = if (KEY_FORWARD_TOKEN in values) secrets.encryptedSnapshot() else null
-        if (KEY_FORWARD_TOKEN in values) {
-            secrets.put(KEY_FORWARD_TOKEN, values[KEY_FORWARD_TOKEN] as? String)
-            editor.remove(KEY_FORWARD_TOKEN)
-        }
+        // Validate and stage all preference values BEFORE mutating encrypted credentials so an invalid value never leaks forwardToken.
         values.filterKeys { it != KEY_FORWARD_TOKEN }.forEach { (key, value) -> when (value) {
             null -> editor.remove(key)
             is Boolean -> editor.putBoolean(key, value)
@@ -359,11 +384,18 @@ class SettingsStore(context: Context) {
             is Set<*> -> editor.putStringSet(key, value.filterIsInstance<String>().toSet())
             else -> throw IllegalArgumentException("不支持的设置项类型：$key")
         } }
+        val previousCredentials = if (KEY_FORWARD_TOKEN in values) secrets.encryptedSnapshot() else null
+        if (KEY_FORWARD_TOKEN in values) {
+            secrets.put(KEY_FORWARD_TOKEN, values[KEY_FORWARD_TOKEN] as? String)
+            editor.remove(KEY_FORWARD_TOKEN)
+        }
         if (!editor.commit()) {
             previousCredentials?.let(secrets::restoreEncryptedSnapshot)
             error("设置写入失败")
         }
-        if (replace) app.noveltts.data.voicepack.VoicePackEvents.invalidate()
+        if (replace || KEY_PACK_SPEED_MULTIPLIER in values || KEY_ONLINE_SERVICE_SPEED_MULTIPLIER in values) {
+            app.noveltts.data.voicepack.VoicePackEvents.invalidate()
+        }
         if ("keepAwake" in values && app.noveltts.service.PlaybackSession.activeCount() > 0)
             runCatching { appContext.startForegroundService(android.content.Intent(appContext, app.noveltts.service.PlaybackForegroundService::class.java)) }
     }
@@ -406,9 +438,12 @@ class SettingsStore(context: Context) {
         const val DEFAULT_CACHE_ENABLED = true
         const val DEFAULT_CACHE_MAX_MB = 100
         const val DEFAULT_BGM_ENABLED = false
-        const val DEFAULT_BGM_VOLUME = 30
-        const val DEFAULT_BGM_LOOP = true
-        const val DEFAULT_BGM_DUCK = true
+        const val DEFAULT_BGM_VOLUME = 20
+        const val DEFAULT_BGM_PLAY_MODE = "SEQUENTIAL"
+        const val DEFAULT_CHAPTER_SFX_ENABLED = false
+        const val DEFAULT_CHAPTER_SFX_PRESET = "PAGE_TURN"
+        const val DEFAULT_CHAPTER_SFX_VOLUME = 60
+        const val DEFAULT_LOG_VERBOSITY = "BASIC"
         const val DEFAULT_FORWARD_ENABLED = false
         const val DEFAULT_FORWARD_PORT = 8080
         const val FORWARD_BIND_LOOPBACK = "127.0.0.1"
@@ -421,6 +456,7 @@ class SettingsStore(context: Context) {
         val SILENCE_RANGE = 0..2000
         val CACHE_MAX_MB_RANGE = 10..1024
         val BGM_VOLUME_RANGE = 0..100
+        val CHAPTER_SFX_VOLUME_RANGE = 0..100
         val FORWARD_PORT_RANGE = 1024..65535
 
         class BuiltInRoleKeys(val voice: String, val rate: String, val pitch: String, val volume: String)
@@ -471,9 +507,12 @@ class SettingsStore(context: Context) {
         private const val KEY_CACHE_MAX_MB = "cacheMaxMb"
         private const val KEY_BGM_ENABLED = "bgmEnabled"
         private const val KEY_BGM_VOLUME = "bgmVolume"
-        private const val KEY_BGM_LOOP = "bgmLoop"
-        private const val KEY_BGM_DUCK = "bgmDuck"
+        private const val KEY_BGM_PLAY_MODE = "bgmPlayMode"
         private const val KEY_BGM_URI = "bgmUri"
+        private const val KEY_CHAPTER_SFX_ENABLED = "chapterSfxEnabled"
+        private const val KEY_CHAPTER_SFX_PRESET = "chapterSfxPreset"
+        private const val KEY_CHAPTER_SFX_VOLUME = "chapterSfxVolume"
+        private const val KEY_LOG_VERBOSITY = "logVerbosity"
         private const val KEY_FORWARD_ENABLED = "forwardEnabled"
         private const val KEY_FORWARD_PORT = "forwardPort"
         private const val KEY_FORWARD_BIND = "forwardBind"

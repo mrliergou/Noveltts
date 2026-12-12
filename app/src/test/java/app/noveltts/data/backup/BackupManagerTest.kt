@@ -183,9 +183,23 @@ class BackupManagerTest {
         assertEquals(SettingsStore.DEFAULT_THEME_MODE, BackupSettings.normalize(mapOf("themeMode" to "future"))["themeMode"])
         assertEquals(UnattributedPolicy.DEFAULT.name, BackupSettings.normalize(mapOf("unattributedDialogue" to "future"))["unattributedDialogue"])
 
-        val saved = mapOf("themeMode" to "DARK", "themeColor" to "ROSE", "keepAwake" to true)
+        val saved = mapOf("themeMode" to "DARK", "themeColor" to "ROSE", "keepAwake" to true,
+            "bgmPlayMode" to "SHUFFLE", "packSpeedMultiplier" to 1.25f, "onlineServiceSpeedMultiplier" to 0.85f)
         val exportedSaved = BackupManager.exportJson(RuleSet(), RuleSet(), saved)
         assertEquals(saved, BackupSettings.normalize(BackupManager.parse(exportedSaved).settings))
+        // Legacy bgmLoop/bgmDuck in old backups must be safely ignored without failing parse.
+        val withLegacyBgm = JSONObject(exportedSaved).apply {
+            getJSONObject("settings").put("bgmLoop", true).put("bgmDuck", true)
+        }
+        val parsedLegacy = BackupManager.parse(withLegacyBgm.toString()).settings
+        assertFalse("bgmLoop" in parsedLegacy)
+        assertFalse("bgmDuck" in parsedLegacy)
+        assertEquals("SEQUENTIAL", BackupSettings.normalize(mapOf("bgmPlayMode" to "unknown"))["bgmPlayMode"])
+        // Explicit JSON null on optional backup sections must be rejected as IllegalArgumentException (never raw JSONException)
+        for (section in listOf("bookLibrary", "onlineServices", "genderHints")) {
+            val withNull = JSONObject(exportedSaved).put(section, JSONObject.NULL)
+            assertTrue(runCatching { BackupManager.parse(withNull.toString()) }.exceptionOrNull() is IllegalArgumentException)
+        }
         val unknownColor = BackupManager.parse(BackupManager.exportJson(RuleSet(), RuleSet(), mapOf("themeColor" to "future"))).settings
         assertEquals(mapOf("themeColor" to "TEAL"), BackupSettings.normalize(unknownColor))
     }

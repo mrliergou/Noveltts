@@ -20,11 +20,14 @@ data class VoiceOverride(val alias: String? = null, val favorite: Boolean = fals
         require(pitch == null || pitch.isFinite() && pitch in 0.25f..2f) { "音调范围为 0.25–2" }
         require(volume == null || volume.isFinite() && volume in 0f..1f) { "音量范围为 0–1" }
     }
+    fun isDefault(): Boolean =
+        alias == null && !favorite && enabled && rate == null && pitch == null && volume == null && style == null && gender == null
+
     fun apply(voice: VoiceDescriptor) = voice.copy(
         gender = gender ?: voice.gender,
         displayName = alias?.trim()?.takeIf { it.isNotEmpty() } ?: voice.displayName,
         favorite = favorite, userEnabled = enabled, usable = voice.usable && enabled,
-        unusableReason = if (!enabled) "音色已停用，引用仍保留；启用后恢复" else voice.unusableReason,
+        unusableReason = if (!enabled) "音色已隐藏，引用仍保留；恢复后生效" else voice.unusableReason,
         defaultSpeed = rate ?: voice.defaultSpeed, defaultPitch = pitch ?: voice.defaultPitch,
         defaultVolume = volume ?: voice.defaultVolume,
         style = when { style == null -> voice.style; style.isEmpty() -> null; style in voice.styles -> style; else -> voice.style })
@@ -40,7 +43,18 @@ class VoiceOverrides(private val directory: File) {
     fun save(id: String, draft: VoiceOverride, expected: VoiceOverride?): Map<String, VoiceOverride> = synchronized(CONFIGURATION_LOCK) {
         val current = load()
         check(current[id] == expected) { "音色配置已变化，请关闭后重新编辑；草稿已保留" }
-        val next = current + (id to draft)
+        val next = if (draft.isDefault()) current - id else current + (id to draft)
+        write(next)
+        next
+    }
+
+    fun saveBatch(enabledById: Map<String, Boolean>): Map<String, VoiceOverride> = synchronized(CONFIGURATION_LOCK) {
+        if (enabledById.isEmpty()) return@synchronized load()
+        val next = LinkedHashMap(load())
+        enabledById.forEach { (id, enabled) ->
+            val updated = (next[id] ?: VoiceOverride()).copy(enabled = enabled)
+            if (updated.isDefault()) next.remove(id) else next[id] = updated
+        }
         write(next)
         next
     }

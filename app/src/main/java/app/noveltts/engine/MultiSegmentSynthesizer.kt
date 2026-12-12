@@ -61,23 +61,19 @@ data class PlannedSegment(
  * 串行合成多角色片段，统一输出 24 kHz / 16-bit / 单声道 PCM。
  * 片段之间插入 80 ms 静音，取消会立即中断当前引擎并丢弃后续片段。
  *
- * 两种工作模式：
- * - [spoolDir] 为 null（默认）：逐块把引擎输出的音频直接转发给 listener，与旧行为一致。
- * - [spoolDir] 非 null：每段落到有上限的临时 PCM 文件；官方 MiMo 边写边读，其他后端整段回放。
- *   未交付的失败按 [retryPolicy] 重试或换声；增量交付后不重放。spool 文件在 finally 中删除。
+ * 每段落到有上限的临时 PCM 文件（[spoolDir]）：支持流式增量交付的在线后端（Edge、官方 MiMo 及通用在线语音包）
+ * 边写边读，其他后端整段回放。未交付的失败按 [retryPolicy] 重试或换声；增量交付后不重放。spool 文件在 finally 中删除。
  *
  * 音频缓存（[cacheDir] 非 null 且 [cacheEnabled]）：每段合成前先查缓存，命中就直接回放
  * 缓存 PCM、不调用引擎；合成成功且本次未被取消才写回缓存。缓存只是旁路，不改变既有的
  * 超时、重试与取消逻辑。
  *
- * 预取（synthesize 的 lookahead）：只对 spool 模式的多段任务生效，当前段回放期间提前备好
- * 下一段，消除「播完才开始合成」造成的段间等待；默认关闭，行为与原来逐段串行一致。
- *
- * 公开 API 保持不变（构造参数带默认值），现有调用方无需修改。
+ * 预取（synthesize 的 lookahead）：当前段回放期间提前备好下一段，消除「播完才开始合成」造成的段间等待；
+ * 默认关闭，行为与原来逐段串行一致。
  */
 class MultiSegmentSynthesizer(
     private val engines: EngineManager? = null,
-    private val spoolDir: File? = null,
+    private val spoolDir: File,
     retryPolicy: RetryPolicy = RetryPolicy(),
     silenceBetweenSegmentsMs: Int = DEFAULT_SILENCE_MS,
     cacheDir: File? = null,
@@ -101,6 +97,18 @@ class MultiSegmentSynthesizer(
     /** 单段合成的等待上限；超时就当失败（可重试），避免计划线程被卡死的引擎永久挂住。 */
     @Volatile
     private var spoolTimeoutMs: Long = DEFAULT_REQUEST_TIMEOUT_SEC * 1000L
+
+    @Volatile
+    private var chapterSfxEnabled: Boolean = false
+
+    @Volatile
+    private var chapterSfxPreset: app.noveltts.audio.ChapterSfxPreset = app.noveltts.audio.ChapterSfxPreset.DEFAULT
+
+    @Volatile
+    private var chapterSfxVolume: Int = 60
+
+    @Volatile
+    private var chapterSfxCustomFile: File? = null
 
     private val executor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "noveltts-plan").apply { isDaemon = true }
@@ -132,16 +140,33 @@ class MultiSegmentSynthesizer(
      * 运行期调整音频缓存开关与上限：设置页改完对下一次朗读立即生效，不需要重建合成器。
      * 上限变小或重新启用时顺手驱逐一次，避免旧文件继续占空间。
      */
-    fun configureCache(enabled: Boolean, maxMb: Int) {
+    fun configureCache(enabled: Boolean, maxMb: Int, evictNow: Boolean = true) {
         val current = cache ?: return
         val bytes = maxMb.coerceAtLeast(0).toLong() * MB
         val changed = current.enabled != enabled || current.maxBytes != bytes
         current.enabled = enabled
         current.maxBytes = bytes
-        if (changed && enabled) current.evictIfNeeded()
+        if (evictNow && changed && enabled) current.evictIfNeeded()
     }
 
-    init { spoolDir?.let(SpoolFiles::prepare) }
+    fun evictCacheIfNeeded() {
+        val current = cache ?: return
+        if (current.enabled) current.evictIfNeeded()
+    }
+
+    fun configureChapterSfx(
+        enabled: Boolean,
+        preset: app.noveltts.audio.ChapterSfxPreset,
+        volumePercent: Int,
+        customFile: File? = null,
+    ) {
+        this.chapterSfxEnabled = enabled
+        this.chapterSfxPreset = preset
+        this.chapterSfxVolume = volumePercent.coerceIn(0, 100)
+        this.chapterSfxCustomFile = customFile
+    }
+
+    init { SpoolFiles.prepare(spoolDir) }
 
     private val closed = AtomicBoolean(false)
     private val jobs = java.util.concurrent.ConcurrentHashMap.newKeySet<Job>()
@@ -183,7 +208,7 @@ class MultiSegmentSynthesizer(
             playback, retryPolicy, silenceMs, spoolTimeoutMs, capturedOptions, cache?.enabled == true,
             segments.flatMap { listOfNotNull(it.voice, it.standbyVoice) }.distinctBy { it.systemName }.associate { voice -> voice.systemName to
                 if (engines != null && capturedOptions != null) engines.cacheRevision(voice, capturedOptions) else voice.contentRevision }, requestId,
-            lookahead && spoolDir != null && batches.size > 1)
+            lookahead && batches.size > 1)
         DiagnosticsLog.debug(Category.SPEECH, "请求 $requestId 批次规划",
             "${segments.size} 原片段 → ${batches.size} 合成批次 · lookahead=${job.lookahead}")
         jobs.add(job)
@@ -192,7 +217,6 @@ class MultiSegmentSynthesizer(
                 if (!job.cancelled.compareAndSet(false, true)) return
                 DiagnosticsLog.info(Category.SPEECH, "请求 ${job.requestId} 已取消", "耗时 ${job.elapsedMs()} ms")
                 job.attempts.forEach { it.cancel() }
-                job.current.getAndSet(null)?.cancel()
                 jobs.remove(job)
             }
         }
@@ -203,13 +227,31 @@ class MultiSegmentSynthesizer(
             jobs.remove(job)
             return handle
         }
-        if (spoolDir != null) {
+        enqueue(job) {
             spoolDir.mkdirs()
-            enqueue(job) { spoolAt(job, 0) }
-        } else {
-            enqueue(job) { streamAt(job, 0) }
+            emitChapterSfxIfNeeded(job)
+            spoolAt(job, 0)
         }
         return handle
+    }
+
+    private fun emitChapterSfxIfNeeded(job: Job) {
+        if (!chapterSfxEnabled || job.cancelled.get()) return
+        val first = job.segments.firstOrNull()?.segment ?: return
+        if (!app.noveltts.domain.ChapterTitleDetector.isChapterTitle(first.text, first.isDialogue)) return
+        if (!app.noveltts.audio.ChapterSfx.tryAcquireCooldown()) return
+        val pcm = app.noveltts.audio.ChapterSfx.loadPcm(chapterSfxPreset, chapterSfxVolume, chapterSfxCustomFile)
+        if (pcm.isEmpty() || job.cancelled.get()) return
+        if (job.started.compareAndSet(false, true)) {
+            job.listener.onStart(SAMPLE_RATE_HZ, AudioFormat.ENCODING_PCM_16BIT, 1)
+        }
+        var offset = 0
+        while (offset < pcm.size && !job.cancelled.get()) {
+            val count = minOf(8192, pcm.size - offset)
+            job.listener.onAudio(pcm, offset, count)
+            offset += count
+        }
+        DiagnosticsLog.debug(Category.SPEECH, "请求 ${job.requestId} 已插入切章音效", "preset=${chapterSfxPreset.name} · bytes=${pcm.size}")
     }
 
     /**
@@ -237,97 +279,12 @@ class MultiSegmentSynthesizer(
         jobs.forEach { job ->
             job.cancelled.set(true)
             job.attempts.forEach { it.cancel() }
-            job.current.getAndSet(null)?.cancel()
         }
         executor.shutdownNow()
         deadlines.shutdownNow()
         if (prefetchExecutor.isInitialized()) prefetchExecutor.value.shutdownNow()
         jobs.clear()
         engines?.shutdown()
-    }
-
-    // ---- 流式模式（spoolDir == null，旧行为） ---------------------------------
-
-    private fun streamAt(job: Job, index: Int) {
-        if (job.cancelled.get() || closed.get() || job.failed.get()) return
-        if (index >= job.segments.size) {
-            if (job.cancelled.get() || job.failed.get()) return
-            job.listener.onComplete()
-            DiagnosticsLog.info(Category.SPEECH, "请求 ${job.requestId} 合成完成", "耗时 ${job.elapsedMs()} ms")
-            job.completed.set(true)
-            jobs.remove(job)
-            return
-        }
-
-        val planned = job.segments[index]
-        job.progress?.onSegmentStart(index, job.segments.size, planned.segment.text)
-        DiagnosticsLog.info(Category.SPEECH, "请求 ${job.requestId} · ${planned.segment.id} 合成 · ${planned.voice.displayName}", DiagnosticsLog.textHint(planned.segment.text))
-        val callback = SegmentCallback(job, index)
-        val inner = try {
-            engineCall(planned.voice, buildRequest(job, planned, planned.voice), callback)
-        } catch (error: Exception) {
-            failJob(job, index, SynthesisError.SYNTHESIS_FAILED, error.message ?: "引擎调用失败")
-            return
-        }
-        job.current.set(inner)
-        if (job.cancelled.get() || job.failed.get()) inner.cancel()
-    }
-
-    private inner class SegmentCallback(
-        private val job: Job,
-        private val index: Int,
-    ) : SynthesisListener {
-        private val finished = AtomicBoolean(false)
-        private var receivedBytes = 0L
-
-        override fun onStart(sampleRateHz: Int, audioFormat: Int, channelCount: Int) {
-            if (job.cancelled.get() || finished.get()) return
-            if (sampleRateHz != SAMPLE_RATE_HZ || audioFormat != AudioFormat.ENCODING_PCM_16BIT || channelCount != 1) {
-                fail(
-                    SynthesisError.UNSUPPORTED_AUDIO,
-                    "引擎返回了不支持的音频格式：${sampleRateHz}Hz/${audioFormat}/${channelCount}",
-                )
-                return
-            }
-            if (job.started.compareAndSet(false, true)) {
-                job.listener.onStart(sampleRateHz, audioFormat, channelCount)
-            }
-            job.playback?.onVoiceSelected(index, job.segments[index].voice, job.segments[index].segment.fallbackReason)
-            job.playback?.onPlaybackStart(index)
-        }
-
-        override fun onAudio(pcm: ByteArray, offset: Int, length: Int) {
-            if (job.cancelled.get() || job.failed.get()) return
-            try { app.noveltts.engine.api.AudioBudget.check(receivedBytes, length.toLong(), app.noveltts.engine.api.AudioBudget.NORMALIZED_PCM, "单段 PCM") }
-            catch (error: app.noveltts.engine.api.ResourceLimitException) { failJob(job, index, SynthesisError.RESOURCE_LIMIT, error.message); return }
-            receivedBytes += length
-            job.listener.onAudio(pcm, offset, length)
-        }
-
-        override fun onComplete() {
-            if (!finished.compareAndSet(false, true) || job.cancelled.get() || job.failed.get()) return
-            job.playback?.onPlaybackComplete(index)
-            if (index < job.segments.lastIndex && !job.cancelled.get()) {
-                val silence = ByteArray(SAMPLE_RATE_HZ * 2 * job.silenceMs / 1000)
-                if (silence.isNotEmpty()) job.listener.onAudio(silence, 0, silence.size)
-            }
-            enqueue(job) { streamAt(job, index + 1) }
-        }
-
-        override fun onError(code: Int, message: String?) {
-            if (code == SynthesisError.NO_AUDIO && receivedBytes == 0L) {
-                DiagnosticsLog.warn(Category.SPEECH, "空音频片段已跳过", message)
-                if (!job.started.get()) onStart(SAMPLE_RATE_HZ, AudioFormat.ENCODING_PCM_16BIT, 1)
-                onComplete()
-                return
-            }
-            if (!finished.compareAndSet(false, true)) return
-            fail(code, message)
-        }
-
-        private fun fail(code: Int, message: String?) {
-            failJob(job, index, code, message)
-        }
     }
 
     // ---- spool + 重试模式 ----------------------------------------------------
@@ -488,6 +445,7 @@ class MultiSegmentSynthesizer(
                 is Prepared.Growing -> {
                     if (!streamGrowing(job, index, prepared)) return false
                     job.playback?.onPlaybackComplete(index)
+                    if (!prepared.voice.requiresAccount) storeInCache(job, prepared.request, prepared.attempt.file)
                 }
             }
         } finally {
@@ -519,7 +477,7 @@ class MultiSegmentSynthesizer(
                 if (stopped(job)) return Prepared.Stopped
                 val request = buildRequest(job, planned, voice).copy(prefetch = job.lookahead && index > 0)
                 val attemptStarted = System.nanoTime()
-                val growing = app.noveltts.engine.online.MimoSpeech.supportsStreaming(voice.connection)
+                val growing = supportsIncrementalDelivery(voice)
                 val running = startSpool(job, request, voice)
                 val outcome = try {
                     if (growing && running.awaitReady()) {
@@ -583,6 +541,10 @@ class MultiSegmentSynthesizer(
         return Prepared.Failed(lastCode, lastMessage)
     }
 
+    private fun supportsIncrementalDelivery(voice: VoiceDescriptor): Boolean =
+        voice.engineCode == app.noveltts.engine.edge.EdgeTtsEngine.CODE ||
+            app.noveltts.engine.online.OnlineEngineAdapter.supportsStreaming(voice.connection)
+
     private fun pauseBeforeRetry(job: Job, millis: Long): Boolean {
         val deadline = System.nanoTime() + millis * 1_000_000L
         while (!stopped(job)) {
@@ -641,15 +603,25 @@ class MultiSegmentSynthesizer(
 
     private fun streamGrowing(job: Job, index: Int, prepared: Prepared.Growing): Boolean {
         var offset = 0L
+        var accountRevision = -1L
         FileInputStream(prepared.attempt.file).use { input ->
             val buffer = ByteArray(SPOOL_CHUNK_BYTES)
             while (!stopped(job)) {
-                val available = prepared.attempt.available(offset)
+                if (prepared.voice.requiresAccount && accountRevision != app.noveltts.data.voicepack.VoicePackEvents.revision) {
+                    accountRevision = app.noveltts.data.voicepack.VoicePackEvents.revision
+                    if (engines?.accountCurrent(prepared.voice) == false) {
+                        failJob(job, index, 401, "账号已变更")
+                        return false
+                    }
+                }
+                // Read outcome BEFORE available(offset) so final bytes written before onComplete() are never skipped.
                 val outcome = prepared.attempt.result()
-                if (engines?.accountCurrent(prepared.voice) == false || outcome?.code in listOf(401, 403, SynthesisError.CANCELLED)) {
-                    failJob(job, index, outcome?.code ?: 401, outcome?.message ?: "账号已变更")
+                val outcomeCode = outcome?.code
+                if (outcomeCode == 401 || outcomeCode == 403 || outcomeCode == SynthesisError.CANCELLED) {
+                    failJob(job, index, outcomeCode, outcome.message ?: "账号已变更")
                     return false
                 }
+                val available = prepared.attempt.available(offset, waitIfEmpty = outcome == null)
                 if (available > 0) {
                     val read = input.read(buffer, 0, minOf(buffer.size.toLong(), available).toInt())
                     if (read <= 0) throw java.io.IOException("增量音频文件不完整")
@@ -796,10 +768,35 @@ class MultiSegmentSynthesizer(
             return !stopped(job) && bytes > 0 && outcome?.ok != false
         }
 
-        fun available(offset: Long): Long {
-            // Only wait when caught up; disk writes never wait for playback consumption.
-            if (bytes <= offset && outcome == null) done.await(10, java.util.concurrent.TimeUnit.MILLISECONDS)
+        private val growthLock = java.util.concurrent.locks.ReentrantLock()
+        private val growthSignal = growthLock.newCondition()
+
+        fun available(offset: Long, waitIfEmpty: Boolean = true): Long {
+            // Wake immediately on onAudio() or finish() instead of sleeping 10 ms per catch-up.
+            if (waitIfEmpty && bytes <= offset && outcome == null && !stopped(job)) {
+                growthLock.lock()
+                try {
+                    if (bytes <= offset && outcome == null && !stopped(job)) {
+                        try {
+                            growthSignal.await(50L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                        } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                        }
+                    }
+                } finally {
+                    growthLock.unlock()
+                }
+            }
             return (bytes - offset).coerceAtLeast(0)
+        }
+
+        private fun signalGrowth() {
+            growthLock.lock()
+            try {
+                growthSignal.signalAll()
+            } finally {
+                growthLock.unlock()
+            }
         }
 
         private fun timeout() {
@@ -829,57 +826,71 @@ class MultiSegmentSynthesizer(
             return outcome ?: SpoolOutcome(false, file, SynthesisError.SYNTHESIS_FAILED, "合成未完成", bytes)
         }
 
-        @Synchronized
         override fun onStart(sampleRateHz: Int, audioFormat: Int, channelCount: Int) {
-            if (finished.get() || job.cancelled.get() || closed.get() || stream != null) return
-            if (sampleRateHz != SAMPLE_RATE_HZ || audioFormat != AudioFormat.ENCODING_PCM_16BIT || channelCount != 1) {
-                finish(
-                    SpoolOutcome(
-                        false,
-                        file,
-                        SynthesisError.UNSUPPORTED_AUDIO,
-                        "引擎返回了不支持的音频格式：${sampleRateHz}Hz/${audioFormat}/${channelCount}",
-                        0L,
-                    ),
-                )
-                return
+            var cancelProducer = false
+            synchronized(this) {
+                if (finished.get() || job.cancelled.get() || closed.get() || stream != null) return
+                if (sampleRateHz != SAMPLE_RATE_HZ || audioFormat != AudioFormat.ENCODING_PCM_16BIT || channelCount != 1) {
+                    finish(
+                        SpoolOutcome(
+                            false,
+                            file,
+                            SynthesisError.UNSUPPORTED_AUDIO,
+                            "引擎返回了不支持的音频格式：${sampleRateHz}Hz/${audioFormat}/${channelCount}",
+                            0L,
+                        ),
+                    )
+                    cancelProducer = true
+                    return@synchronized
+                }
+                val opened = runCatching { FileOutputStream(file) }.getOrNull()
+                if (opened == null) {
+                    finish(SpoolOutcome(false, file, SynthesisError.SYNTHESIS_FAILED, "无法创建音频暂存文件", 0L))
+                    cancelProducer = true
+                    return@synchronized
+                }
+                stream = opened
             }
-            val opened = runCatching { FileOutputStream(file) }.getOrNull()
-            if (opened == null) {
-                finish(SpoolOutcome(false, file, SynthesisError.SYNTHESIS_FAILED, "无法创建音频暂存文件", 0L))
-                return
-            }
-            stream = opened
+            if (cancelProducer) handle.getAndSet(null)?.cancel()
         }
 
-        @Synchronized
         override fun onAudio(pcm: ByteArray, offset: Int, length: Int) {
-            if (finished.get() || length <= 0) return
-            try {
-                app.noveltts.engine.api.AudioBudget.check(bytes, length.toLong(), app.noveltts.engine.api.AudioBudget.SPOOL, "单段音频")
-            } catch (error: app.noveltts.engine.api.ResourceLimitException) {
-                finish(SpoolOutcome(false, file, SynthesisError.RESOURCE_LIMIT, error.message, bytes))
-                handle.getAndSet(null)?.cancel()
-                return
+            var cancelProducer = false
+            var grew = false
+            synchronized(this) {
+                if (finished.get() || length <= 0) return
+                try {
+                    app.noveltts.engine.api.AudioBudget.check(bytes, length.toLong(), app.noveltts.engine.api.AudioBudget.SPOOL, "单段音频")
+                } catch (error: app.noveltts.engine.api.ResourceLimitException) {
+                    finish(SpoolOutcome(false, file, SynthesisError.RESOURCE_LIMIT, error.message, bytes))
+                    cancelProducer = true
+                    return@synchronized
+                }
+                val output = stream ?: return
+                runCatching { output.write(pcm, offset, length) }
+                    .onSuccess { bytes += length; ready.countDown(); grew = true }
+                    .onFailure {
+                        finish(SpoolOutcome(false, file, SynthesisError.SYNTHESIS_FAILED, it.message ?: "写入音频暂存文件失败", bytes))
+                        cancelProducer = true
+                    }
             }
-            val output = stream ?: return
-            runCatching { output.write(pcm, offset, length) }
-                .onSuccess { bytes += length; ready.countDown() }
-                .onFailure { finish(SpoolOutcome(false, file, SynthesisError.SYNTHESIS_FAILED, it.message ?: "写入音频暂存文件失败", bytes)) }
+            if (grew) signalGrowth()
+            if (cancelProducer) handle.getAndSet(null)?.cancel()
         }
 
-        @Synchronized
         override fun onComplete() {
             if (request.remainingTimeoutMillis() == 0L) { timeout(); return }
-            if (job.cancelled.get() || closed.get()) {
-                finish(SpoolOutcome(false, file, SynthesisError.CANCELLED, "已取消", bytes))
-                return
+            synchronized(this) {
+                if (job.cancelled.get() || closed.get()) {
+                    finish(SpoolOutcome(false, file, SynthesisError.CANCELLED, "已取消", bytes))
+                    return
+                }
+                if (bytes <= 0L) {
+                    finish(SpoolOutcome(false, file, SynthesisError.NO_AUDIO, "引擎没有返回音频", 0L))
+                    return
+                }
+                finish(SpoolOutcome(true, file, 0, null, bytes))
             }
-            if (bytes <= 0L) {
-                finish(SpoolOutcome(false, file, SynthesisError.NO_AUDIO, "引擎没有返回音频", 0L))
-                return
-            }
-            finish(SpoolOutcome(true, file, 0, null, bytes))
         }
 
         @Synchronized
@@ -895,6 +906,7 @@ class MultiSegmentSynthesizer(
             timer?.cancel(false)
             ready.countDown()
             done.countDown()
+            signalGrowth()
         }
 
         private fun closeQuietly() {
@@ -930,7 +942,6 @@ class MultiSegmentSynthesizer(
         DiagnosticsLog.error(Category.SPEECH, "请求 ${job.requestId} · ${job.segments.getOrNull(index)?.segment?.id} 合成失败 [${code}]", message?.take(200))
         // 预取线程可能正等着下一段的引擎结果：先 abort 再 cancel，顺序同超时路径。
         job.attempts.forEach { it.cancel() }
-        job.current.getAndSet(null)?.cancel()
         job.listener.onError(code, message)
     }
 
@@ -941,7 +952,7 @@ class MultiSegmentSynthesizer(
         val volume: Float,
         val listener: SynthesisListener,
         val progress: SegmentProgressListener?,
-        val spoolDir: File?,
+        val spoolDir: File,
         val playback: SegmentPlaybackListener?,
         val retryPolicy: RetryPolicy,
         val silenceMs: Int,
@@ -960,7 +971,6 @@ class MultiSegmentSynthesizer(
         val started = AtomicBoolean(false)
         val failed = AtomicBoolean(false)
         val completed = AtomicBoolean(false)
-        val current = AtomicReference<SynthesisHandle?>(null)
         val attempts = java.util.concurrent.ConcurrentHashMap.newKeySet<SpoolAttempt>()
     }
 

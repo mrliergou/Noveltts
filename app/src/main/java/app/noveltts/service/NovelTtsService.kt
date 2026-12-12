@@ -29,7 +29,8 @@ import kotlinx.coroutines.launch
  * 其他已安装 TTS。离线模型未配置许可证时保留在应用内，但不暴露给系统。
  */
 class NovelTtsService : TextToSpeechService() {
-    private val dependencies by lazy { app.noveltts.runtime.EntryDependencies.create(this) }
+    private val dependenciesDelegate = lazy { app.noveltts.runtime.EntryDependencies.create(this) }
+    private val dependencies by dependenciesDelegate
     private val settings get() = dependencies.settings
     private val rules get() = dependencies.rules
     private val books get() = dependencies.books
@@ -71,6 +72,7 @@ class NovelTtsService : TextToSpeechService() {
             registerReceiver(stopPlaybackReceiver, IntentFilter(PlaybackSession.ACTION_STOP_SYNTHESIS), VoicePackEvents.INTERNAL_PERMISSION, null)
         }
         catalogScope.launch {
+            DiagnosticsLog.setVerbosity(app.noveltts.engine.LogVerbosity.fromStorage(settings.logVerbosity))
             DiagnosticsLog.attachStore(filesDir)
             DiagnosticsLog.restoreRecent()
             runCatching { refreshVoices() }.onFailure {
@@ -83,10 +85,11 @@ class NovelTtsService : TextToSpeechService() {
         catalogScope.cancel()
         runCatching { unregisterReceiver(refreshReceiver) }
         runCatching { unregisterReceiver(stopPlaybackReceiver) }
-        stopGeneration.incrementAndGet()
+        val nextGen = stopGeneration.incrementAndGet()
+        app.noveltts.audio.BgmCoordinator.onSystemTtsStop(nextGen)
         active?.stop()
         active = null
-        runCatching { dependencies.close() }
+        if (dependenciesDelegate.isInitialized()) runCatching { dependencies.close() }
         super.onDestroy()
     }
 
@@ -147,24 +150,46 @@ class NovelTtsService : TextToSpeechService() {
         if (generation != stopGeneration.get()) session.stop()
         var lease: AutoCloseable? = null
         var completedBook: app.noveltts.domain.BookRoleProfile? = null
+        var completedRolesDigest = ""
+        var completedCarryover: app.noveltts.domain.DialogueCarryover? = null
+        var completedPolicy = app.noveltts.domain.UnattributedPolicy.DEFAULT
         var delivered = false
         var failed = false
         var firstDelivered = false
         try {
             try {
-                lease = prepareRequest(request, session, generation, requestId) { completedBook = it }
+                lease = prepareRequest(request, session, generation, requestId) { book, rolesDigest, carryover, policy ->
+                    completedBook = book
+                    completedRolesDigest = rolesDigest
+                    completedCarryover = carryover
+                    completedPolicy = policy
+                }
             } catch (error: Exception) {
                 DiagnosticsLog.error(Category.SPEECH, "系统合成请求失败", error.message)
                 if (generation == stopGeneration.get()) session.fail()
             }
+            var activeSampleRate = 24000
+            var activeChannels = 1
             session.drain(object : SynthesisSink {
                 override val maxBufferSize get() = callback.maxBufferSize
-                override fun start(sampleRate: Int, format: Int, channels: Int) = callback.start(sampleRate, format, channels)
+                override fun start(sampleRate: Int, format: Int, channels: Int) = callback.start(sampleRate, format, channels).also {
+                    activeSampleRate = sampleRate
+                    activeChannels = channels
+                }
                 override fun audio(bytes: ByteArray, offset: Int, length: Int) =
                     callback.audioAvailable(bytes, offset, length).also { result ->
-                        if (result == TextToSpeech.SUCCESS && !firstDelivered) {
-                            firstDelivered = true
-                            timing.mark("system-first-delivery")
+                        if (result == TextToSpeech.SUCCESS) {
+                            app.noveltts.audio.BgmCoordinator.onSystemTtsAudio(
+                                this@NovelTtsService,
+                                generation = generation,
+                                pcmBytes = length,
+                                sampleRateHz = activeSampleRate,
+                                channels = activeChannels,
+                            )
+                            if (!firstDelivered) {
+                                firstDelivered = true
+                                timing.mark("system-first-delivery")
+                            }
                         }
                     }
                 override fun error(code: Int) { failed = true; callback.error(code) }
@@ -172,9 +197,24 @@ class NovelTtsService : TextToSpeechService() {
                 override fun hasFinished() = callback.hasFinished()
             })
             if (delivered && !failed && generation == stopGeneration.get()) {
-                val usable = descriptors().filter { it.usable }.associate { it.systemName to it.gender }
-                val hints = runCatching { rules.loadGenderHints() }.getOrDefault(app.noveltts.domain.GenderHintSet())
-                books.recordCompletedCandidates(completedBook, request.charSequenceText?.toString().orEmpty(), usable.keys, usable, hints)
+                val updatedBook = if (completedBook?.discoverCharacters == true) {
+                    val usable = descriptors().filter { it.usable }.associate { it.systemName to it.gender }
+                    val hints = runCatching { rules.loadGenderHints() }.getOrDefault(app.noveltts.domain.GenderHintSet())
+                    val globalNames = runCatching { app.noveltts.domain.RoleAliases.activeGlobalNames(rules.loadRoles()) }.getOrDefault(emptySet())
+                    books.recordCompletedCandidates(completedBook, request.charSequenceText?.toString().orEmpty(), usable.keys, usable, hints, globalNames)?.activeBook
+                } else null
+                val effectiveBook = updatedBook?.takeIf { it.id == completedBook?.id } ?: completedBook
+                if (completedPolicy == app.noveltts.domain.UnattributedPolicy.INHERIT) {
+                    app.noveltts.domain.DialogueSessionMemory.commit(
+                        scope = "system",
+                        bookId = effectiveBook?.id.orEmpty(),
+                        bookRevision = effectiveBook?.revision.orEmpty(),
+                        rolesDigest = completedRolesDigest,
+                        carryover = completedCarryover,
+                    )
+                } else {
+                    app.noveltts.domain.DialogueSessionMemory.clear("system")
+                }
             }
         } catch (error: Exception) {
             session.fail()
@@ -187,7 +227,7 @@ class NovelTtsService : TextToSpeechService() {
     }
 
     private fun prepareRequest(request: SynthesisRequest, session: SynthesisCallbackPump, generation: Long, requestId: String,
-        onPrepared: (app.noveltts.domain.BookRoleProfile?) -> Unit): AutoCloseable? {
+        onPrepared: (app.noveltts.domain.BookRoleProfile?, String, app.noveltts.domain.DialogueCarryover?, app.noveltts.domain.UnattributedPolicy) -> Unit): AutoCloseable? {
         val text = request.charSequenceText?.toString().orEmpty()
         if (text.isBlank()) { session.onComplete(); return null }
         val rate = (request.speechRate / 100f).coerceIn(0.25f, 4f)
@@ -206,18 +246,46 @@ class NovelTtsService : TextToSpeechService() {
                 ?: descriptors.firstOrNull { it.usable && it.localeTag.startsWith("zh") }
                 ?: descriptors.firstOrNull { it.usable }
             val dialogue = descriptors.firstOrNull { it.systemName == config.dialogueVoice && it.usable } ?: narrator
-            SynthesisPlanBuilder.Snapshot(text,
+            val loadedRoles = rules.loadRoles()
+            val activeBook = books.prepare(descriptors.filter { it.usable }.mapTo(HashSet()) { it.systemName },
+                descriptors.associate { it.systemName to it.gender }, rules.loadGenderHints()).activeBook
+            val rolesDigest = app.noveltts.domain.DialogueSessionMemory.rolesDigest(loadedRoles)
+            val carryover = if (config.unattributedPolicy == app.noveltts.domain.UnattributedPolicy.INHERIT) {
+                app.noveltts.domain.DialogueSessionMemory.peek(
+                    scope = "system",
+                    bookId = activeBook?.id.orEmpty(),
+                    bookRevision = activeBook?.revision.orEmpty(),
+                    rolesDigest = rolesDigest,
+                )
+            } else null
+            Triple(SynthesisPlanBuilder.Snapshot(text,
                 config.builtInRoles.withVoices(narrator?.systemName, dialogue?.systemName),
-                rules.loadRoles(), rules.loadReplacements(), config.punctuationFilter, descriptors,
-                config.maxSegmentChars, config.unattributedPolicy,
-                books.prepare(descriptors.filter { it.usable }.mapTo(HashSet()) { it.systemName },
-                    descriptors.associate { it.systemName to it.gender }, rules.loadGenderHints()).activeBook) to config
+                loadedRoles, rules.loadReplacements(), config.punctuationFilter, descriptors,
+                config.maxSegmentChars, config.unattributedPolicy, activeBook, carryover), config, rolesDigest)
         }
-        val (snapshot, config) = prepared
+        val (snapshot, config, rolesDigest) = prepared
         val plan = snapshot.build()
         if (generation != stopGeneration.get()) { session.stop(); return null }
         if (plan.segments.isEmpty()) { session.onComplete(); return null }
-        onPrepared(snapshot.book)
+        val replacementTraces = plan.pipeline.replacements
+        if (replacementTraces.isNotEmpty()) {
+            val ruleNames = replacementTraces.map { it.ruleName.ifBlank { it.ruleId } }.distinct()
+            val summary = ruleNames.take(8).joinToString("、") + if (ruleNames.size > 8) " 等 ${ruleNames.size} 条" else ""
+            DiagnosticsLog.info(Category.SPEECH, "请求 $requestId 替换规则命中 ${replacementTraces.size} 次", "规则：$summary")
+        }
+        val attributionCounts = plan.segments
+            .mapNotNull { it.segment.attribution?.toString() }
+            .groupingBy { it }
+            .eachCount()
+        if (attributionCounts.isNotEmpty()) {
+            DiagnosticsLog.debug(
+                Category.PIPELINE,
+                "请求 $requestId 角色归属明细",
+                attributionCounts.entries.joinToString(" · ") { "${it.key}=${it.value}" },
+            )
+        }
+        app.noveltts.audio.BgmCoordinator.onSystemTtsRequestStart(this, generation)
+        onPrepared(snapshot.book, rolesDigest, plan.pipeline.nextCarryover, config.unattributedPolicy)
         dependencies.configureSynthesizer(config)
         val lease = PlaybackSession.open(this, plan.segments.any { it.voice.isOnline || it.standbyVoice?.isOnline == true }) {
             session.fail(TextToSpeech.ERROR_SERVICE)
@@ -235,7 +303,9 @@ class NovelTtsService : TextToSpeechService() {
     }
 
     override fun onStop() {
-        stopGeneration.incrementAndGet()
+        val nextGen = stopGeneration.incrementAndGet()
+        app.noveltts.audio.BgmCoordinator.onSystemTtsStop(nextGen)
+        app.noveltts.domain.DialogueSessionMemory.clear("system")
         active?.stop()
     }
 
