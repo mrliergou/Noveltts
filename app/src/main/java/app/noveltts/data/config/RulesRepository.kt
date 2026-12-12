@@ -15,6 +15,7 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
+import java.util.zip.CRC32
 
 /** 规则文件损坏、版本过新或无法写入。调用方不得把它当作「空配置」继续保存。 */
 class RulesStoreException(message: String, cause: Throwable? = null) : IOException(message, cause)
@@ -24,9 +25,8 @@ internal val CONFIGURATION_LOCK = Any()
 /**
  * 角色与替换规则的 JSON 仓库（schema v2：`{schema, groups, items}`）。
  *
- * - v1 文件在首次读取时迁移并立即写回 v2，原 v1 内容留在 `.bak`；
- * - 损坏的文件复制为 `.corrupt` 后抛出 [RulesStoreException]，原文件不动；
- * - 写入走「唯一临时文件 → 重新解析校验 → 备份旧文件 → 原子替换」。
+ * - 不兼容的旧 schema 拒绝覆盖，损坏的文件复制为 `.corrupt` 后抛出 [RulesStoreException]，原文件不动；
+ * - 写入走「唯一临时文件 → 备份旧文件 → 原子替换」，并同步刷新进程内内容指纹缓存。
  */
 class RulesRepository(private val directory: File) {
     constructor(context: Context) : this(File(context.applicationContext.filesDir, "config"))
@@ -36,11 +36,13 @@ class RulesRepository(private val directory: File) {
     }
 
     fun loadRoles(): RuleSet<RoleRule> = synchronized(LOCK) {
-        val root = readRoot(ROLES_FILE) ?: return RuleSet()
-        checkSchema(root, ROLES_FILE)
-        val groups = RuleJsonCodec.readGroups(root)
-        val rules = items(root, ROLES_FILE).mapIndexedNotNull { index, item -> RuleJsonCodec.decodeRole(item, index, DecodePolicy.STORAGE) }
-        normalizeRoles(RuleSet(groups, rules))
+        loadCached(ROLES_FILE, rolesCache, RuleSet()) { text ->
+            val root = parseRoot(ROLES_FILE, text)
+            checkSchema(root, ROLES_FILE)
+            val groups = RuleJsonCodec.readGroups(root)
+            val rules = items(root, ROLES_FILE).mapIndexedNotNull { index, item -> RuleJsonCodec.decodeRole(item, index, DecodePolicy.STORAGE) }
+            normalizeRoles(RuleSet(groups, rules))
+        }
     }
 
     fun saveRoles(ruleSet: RuleSet<RoleRule>) = synchronized(LOCK) {
@@ -71,13 +73,15 @@ class RulesRepository(private val directory: File) {
     }
 
     fun loadReplacements(): RuleSet<ReplacementRule> = synchronized(LOCK) {
-        val root = readRoot(REPLACEMENTS_FILE) ?: return RuleSet()
-        checkSchema(root, REPLACEMENTS_FILE)
-        val groups = RuleJsonCodec.readGroups(root)
-        val rules = items(root, REPLACEMENTS_FILE).mapIndexedNotNull { index, item ->
-            RuleJsonCodec.decodeReplacement(item, index, DecodePolicy.STORAGE)
+        loadCached(REPLACEMENTS_FILE, replacementsCache, RuleSet()) { text ->
+            val root = parseRoot(REPLACEMENTS_FILE, text)
+            checkSchema(root, REPLACEMENTS_FILE)
+            val groups = RuleJsonCodec.readGroups(root)
+            val rules = items(root, REPLACEMENTS_FILE).mapIndexedNotNull { index, item ->
+                RuleJsonCodec.decodeReplacement(item, index, DecodePolicy.STORAGE)
+            }
+            normalizeReplacements(RuleSet(groups, rules))
         }
-        normalizeReplacements(RuleSet(groups, rules))
     }
 
     fun saveReplacements(ruleSet: RuleSet<ReplacementRule>) = synchronized(LOCK) {
@@ -108,19 +112,20 @@ class RulesRepository(private val directory: File) {
         else groups + newGroup.copy(order = nextRuleGroupOrder(groups))
 
     fun loadGenderHints(): GenderHintSet = synchronized(LOCK) {
-        val target = File(directory, GENDER_HINTS_FILE)
-        if (!target.isFile) return GenderHintSet()
-        try {
-            val root = JSONObject(target.readText())
-            normalizeGenderHints(RuleJsonCodec.decodeGenderHints(root))
-        } catch (error: Exception) {
-            preserveCorrupt(target, error)
+        loadCached(GENDER_HINTS_FILE, genderHintsCache, GenderHintSet()) { text ->
+            val target = File(directory, GENDER_HINTS_FILE)
+            try {
+                val root = JSONObject(text)
+                normalizeGenderHints(RuleJsonCodec.decodeGenderHints(root))
+            } catch (error: Exception) {
+                preserveCorrupt(target, error)
+            }
         }
     }
 
     fun saveGenderHints(hintSet: GenderHintSet): GenderHintSet = synchronized(LOCK) {
         val normalized = normalizeGenderHints(hintSet)
-        writeAtomically(GENDER_HINTS_FILE, RuleJsonCodec.encodeGenderHints(normalized))
+        writeAtomically(GENDER_HINTS_FILE, RuleJsonCodec.encodeGenderHints(normalized), genderHintsCache, normalized)
         normalized
     }
 
@@ -218,6 +223,9 @@ class RulesRepository(private val directory: File) {
             rollbackFile(rolesFile, rolesBackup, rolesExisted)
             rollbackFile(replacementsFile, replacementsBackup, replacementsExisted)
             if (genderHints != null) rollbackFile(hintsFile, hintsBackup, hintsExisted)
+            invalidateCache(ROLES_FILE)
+            invalidateCache(REPLACEMENTS_FILE)
+            invalidateCache(GENDER_HINTS_FILE)
             throw if (error is RulesStoreException) error
             else RulesStoreException("还原失败，已回滚原有规则：${error.message}", error)
         }
@@ -282,10 +290,10 @@ class RulesRepository(private val directory: File) {
     // ---- 编码 ---------------------------------------------------------------
 
     private fun writeRoles(set: RuleSet<RoleRule>) =
-        writeAtomically(ROLES_FILE, encodeRoot(set.groups, set.items.map(RuleJsonCodec::encodeRole)))
+        writeAtomically(ROLES_FILE, encodeRoot(set.groups, set.items.map(RuleJsonCodec::encodeRole)), rolesCache, set)
 
     private fun writeReplacements(set: RuleSet<ReplacementRule>) =
-        writeAtomically(REPLACEMENTS_FILE, encodeRoot(set.groups, set.items.map(RuleJsonCodec::encodeReplacement)))
+        writeAtomically(REPLACEMENTS_FILE, encodeRoot(set.groups, set.items.map(RuleJsonCodec::encodeReplacement)), replacementsCache, set)
 
     private fun encodeRoot(groups: List<RuleGroup>, items: List<JSONObject>) = JSONObject().apply {
         put("schema", SCHEMA)
@@ -295,11 +303,10 @@ class RulesRepository(private val directory: File) {
 
     // ---- 文件 IO ------------------------------------------------------------
 
-    private fun readRoot(name: String): JSONObject? {
+    private fun parseRoot(name: String, text: String): JSONObject {
         val target = File(directory, name)
-        if (!target.isFile) return null
         val root = try {
-            JSONObject(target.readText())
+            JSONObject(text)
         } catch (error: Exception) {
             preserveCorrupt(target, error)
         }
@@ -307,6 +314,47 @@ class RulesRepository(private val directory: File) {
             preserveCorrupt(target, IllegalStateException("缺少 items 数组"))
         }
         return root
+    }
+
+    private fun <T> loadCached(
+        name: String,
+        cache: MutableMap<String, CachedFile<T>>,
+        empty: T,
+        decode: (String) -> T,
+    ): T {
+        val target = File(directory, name)
+        val key = target.canonicalPath
+        if (!target.isFile) {
+            cache.remove(key)
+            return empty
+        }
+        val bytes = try {
+            target.readBytes()
+        } catch (error: Exception) {
+            cache.remove(key)
+            preserveCorrupt(target, error)
+        }
+        val stamp = FileStamp.of(target.lastModified(), bytes)
+        val cached = cache[key]
+        if (cached != null && cached.stamp == stamp) return cached.value
+        val parsed = try {
+            decode(bytes.toString(Charsets.UTF_8))
+        } catch (error: Exception) {
+            cache.remove(key)
+            throw error
+        }
+        if (cache.size >= MAX_CACHE_ENTRIES) cache.clear()
+        cache[key] = CachedFile(stamp, parsed)
+        return parsed
+    }
+
+    private fun invalidateCache(name: String) {
+        val key = File(directory, name).canonicalPath
+        when (name) {
+            ROLES_FILE -> rolesCache.remove(key)
+            REPLACEMENTS_FILE -> replacementsCache.remove(key)
+            GENDER_HINTS_FILE -> genderHintsCache.remove(key)
+        }
     }
 
     private fun preserveCorrupt(target: File, cause: Exception): Nothing {
@@ -337,17 +385,40 @@ class RulesRepository(private val directory: File) {
         }
     }
 
-    private fun writeAtomically(name: String, root: JSONObject) {
+    private fun <T> writeAtomically(
+        name: String,
+        root: JSONObject,
+        cache: MutableMap<String, CachedFile<T>>? = null,
+        value: T? = null,
+    ) {
+        invalidateCache(name)
+        val target = File(directory, name)
+        val text = root.toString(2)
         try {
             AtomicFiles.writeText(
-                target = File(directory, name),
-                text = root.toString(2),
+                target = target,
+                text = text,
                 backupFile = File(directory, "$name.bak"),
             )
+            if (cache != null && value != null && target.isFile) {
+                val bytes = text.toByteArray(Charsets.UTF_8)
+                cache[target.canonicalPath] = CachedFile(FileStamp.of(target.lastModified(), bytes), value)
+            }
         } catch (error: Exception) {
             throw RulesStoreException("无法保存 $name：${error.message}", error)
         }
     }
+
+    private data class FileStamp(val length: Int, val lastModified: Long, val crc32: Long) {
+        companion object {
+            fun of(lastModified: Long, bytes: ByteArray): FileStamp {
+                val crc = CRC32().apply { update(bytes) }.value
+                return FileStamp(bytes.size, lastModified, crc)
+            }
+        }
+    }
+
+    private data class CachedFile<T>(val stamp: FileStamp, val value: T)
 
     private companion object {
         /** 应用进程与系统 TTS 服务可能同时触发迁移/写入，按进程全局串行化。 */
@@ -356,5 +427,9 @@ class RulesRepository(private val directory: File) {
         const val ROLES_FILE = "roles.json"
         const val REPLACEMENTS_FILE = "replacements.json"
         const val GENDER_HINTS_FILE = "gender-hints.json"
+        private const val MAX_CACHE_ENTRIES = 16
+        private val rolesCache = HashMap<String, CachedFile<RuleSet<RoleRule>>>()
+        private val replacementsCache = HashMap<String, CachedFile<RuleSet<ReplacementRule>>>()
+        private val genderHintsCache = HashMap<String, CachedFile<GenderHintSet>>()
     }
 }

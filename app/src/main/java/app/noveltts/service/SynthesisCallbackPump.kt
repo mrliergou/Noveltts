@@ -17,10 +17,15 @@ internal interface SynthesisSink {
 }
 
 /** Bounded handoff from the plan thread; the timeout counts waiting, never platform backpressure. */
-internal class SynthesisCallbackPump(private val idleTimeoutMillis: Long = 600_000) : SynthesisListener {
+internal class SynthesisCallbackPump(
+    private val idleTimeoutMillis: Long = 600_000,
+    private val prebufferBytes: Int = DEFAULT_PREBUFFER_BYTES,
+    private val prebufferMaxWaitMs: Long = DEFAULT_PREBUFFER_MAX_WAIT_MS,
+) : SynthesisListener {
     private sealed interface Event {
         data class Start(val rate: Int, val format: Int, val channels: Int) : Event
         data class Audio(val bytes: ByteArray) : Event
+        data object Wake : Event
     }
     private data class End(val error: Int? = null, val stopped: Boolean = false, val drainAudio: Boolean = false) {
         val abortsAudio: Boolean get() = stopped || (error != null && !drainAudio)
@@ -48,12 +53,17 @@ internal class SynthesisCallbackPump(private val idleTimeoutMillis: Long = 600_0
         }
     }
 
-    override fun onComplete() { end.compareAndSet(null, End()) }
+    override fun onComplete() {
+        if (end.compareAndSet(null, End())) queue.offer(Event.Wake)
+    }
     override fun onError(code: Int, message: String?) {
         // Account changes use 401; do not drain audio whose authorization was invalidated.
         if (code == 401 || code == 403) { fail(); return }
         // A later batch may fail while the preceding batch still has audio in this queue.
-        if (end.compareAndSet(null, End(error = -3, drainAudio = true))) cancelHandle()
+        if (end.compareAndSet(null, End(error = -3, drainAudio = true))) {
+            queue.offer(Event.Wake)
+            cancelHandle()
+        }
     }
 
     fun fail(code: Int = -3) {
@@ -63,6 +73,7 @@ internal class SynthesisCallbackPump(private val idleTimeoutMillis: Long = 600_0
             if (end.compareAndSet(current, End(error = code))) break
         }
         queue.clear()
+        queue.offer(Event.Wake)
         cancelHandle()
     }
 
@@ -70,6 +81,7 @@ internal class SynthesisCallbackPump(private val idleTimeoutMillis: Long = 600_0
     fun stop() {
         end.set(End(stopped = true))
         queue.clear()
+        queue.offer(Event.Wake)
         cancelHandle()
     }
 
@@ -84,43 +96,90 @@ internal class SynthesisCallbackPump(private val idleTimeoutMillis: Long = 600_0
     fun drain(sink: SynthesisSink) {
         var started = false
         var waitingSince = System.nanoTime()
+        var flushedPrebuffer = prebufferBytes <= 0
+        var firstAudioAtNanos = 0L
+        val prebuffer = if (prebufferBytes > 0) java.io.ByteArrayOutputStream(prebufferBytes) else null
+
+        fun writePcm(bytes: ByteArray): Boolean {
+            val max = sink.maxBufferSize
+            require(max > 0) { "系统合成回调缓冲区大小无效" }
+            var offset = 0
+            while (offset < bytes.size) {
+                if (end.get()?.abortsAudio == true) return false
+                val count = minOf(max, bytes.size - offset)
+                if (sink.audio(bytes, offset, count) != 0) { stop(); return false }
+                offset += count
+            }
+            return true
+        }
+
+        fun flushPrebufferIfNeeded(): Boolean {
+            if (flushedPrebuffer) return true
+            flushedPrebuffer = true
+            val buffered = prebuffer?.takeIf { it.size() > 0 }?.toByteArray() ?: return true
+            val waitedMs = if (firstAudioAtNanos > 0L) TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - firstAudioAtNanos) else 0L
+            app.noveltts.engine.DiagnosticsLog.debug(
+                app.noveltts.engine.Category.ENGINE,
+                "系统 TTS 首包防抖预缓冲刷出",
+                "bytes=${buffered.size} · wait=${waitedMs}ms",
+            )
+            prebuffer.reset()
+            return writePcm(buffered)
+        }
+
         try {
             while (true) {
                 val terminal = end.get()
                 if (terminal?.stopped == true) return
                 if (terminal?.error != null && (!terminal.drainAudio || queue.isEmpty())) {
+                    if (terminal.drainAudio && !flushPrebufferIfNeeded()) return
                     if (!sink.hasFinished()) {
                         try { sink.error(terminal.error) } finally { sink.done() }
                     }
                     return
                 }
+                if (terminal != null && terminal.error == null && queue.isEmpty()) {
+                    if (!started && sink.start(24_000, 2, 1) != 0) { stop(); return }
+                    if (!flushPrebufferIfNeeded()) return
+                    if (!sink.hasFinished()) sink.done()
+                    return
+                }
                 val event = queue.poll(25, TimeUnit.MILLISECONDS)
                 if (end.get()?.abortsAudio == true) continue
-                if (event == null) {
+                if (event == null || event === Event.Wake) {
+                    if (!flushedPrebuffer && firstAudioAtNanos > 0L &&
+                        TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - firstAudioAtNanos) >= prebufferMaxWaitMs
+                    ) {
+                        if (!flushPrebufferIfNeeded()) return
+                    }
                     if (end.get()?.error != null) continue
                     if (end.get() != null && queue.isEmpty()) {
                         if (!started && sink.start(24_000, 2, 1) != 0) { stop(); return }
+                        if (!flushPrebufferIfNeeded()) return
                         if (!sink.hasFinished()) sink.done()
                         return
                     }
-                    if (TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - waitingSince) >= idleTimeoutMillis) fail(-7)
+                    if (event == null && TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - waitingSince) >= idleTimeoutMillis) fail(-7)
                     continue
                 }
                 when (event) {
+                    Event.Wake -> Unit
                     is Event.Start -> if (!started) {
                         if (sink.start(event.rate, event.format, event.channels) != 0) { stop(); return }
                         started = true
                     }
                     is Event.Audio -> {
                         check(started) { "音频帧早于格式声明到达" }
-                        val max = sink.maxBufferSize
-                        require(max > 0) { "系统合成回调缓冲区大小无效" }
-                        var offset = 0
-                        while (offset < event.bytes.size) {
-                            if (end.get()?.abortsAudio == true) break
-                            val count = minOf(max, event.bytes.size - offset)
-                            if (sink.audio(event.bytes, offset, count) != 0) { stop(); return }
-                            offset += count
+                        if (!flushedPrebuffer && prebuffer != null) {
+                            if (firstAudioAtNanos == 0L) firstAudioAtNanos = System.nanoTime()
+                            prebuffer.write(event.bytes)
+                            val reachedBytes = prebuffer.size() >= prebufferBytes
+                            val reachedTime = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - firstAudioAtNanos) >= prebufferMaxWaitMs
+                            if (reachedBytes || reachedTime || end.get() != null) {
+                                if (!flushPrebufferIfNeeded()) return
+                            }
+                        } else {
+                            if (!writePcm(event.bytes)) return
                         }
                     }
                 }
@@ -133,5 +192,11 @@ internal class SynthesisCallbackPump(private val idleTimeoutMillis: Long = 600_0
             if (end.get()?.let { it.stopped || it.error != null } == true) cancelHandle()
             handle.set(null)
         }
+    }
+
+    companion object {
+        /** 首包防抖预缓冲：24 kHz 16-bit mono 下 9600 B = 200 ms，最长等 450 ms，兜住慢首包抖动。 */
+        const val DEFAULT_PREBUFFER_BYTES = 9_600
+        const val DEFAULT_PREBUFFER_MAX_WAIT_MS = 450L
     }
 }

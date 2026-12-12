@@ -74,4 +74,26 @@ class RuleWireTest {
             RuleRuntime.remote = null
         }
     }
+
+    @Test
+    fun cachedReplacementSnapshotReusesCompiledPlanAndSignalsMiss() {
+        val rules = listOf(ReplacementRule(id = "r1", name = "rx", find = "foo(\\d+)", replaceWith = "bar$1", isRegex = true))
+        val key = "snapshot-test-key"
+        val first = RuleRuntime.local(RuleWork(text = "foo42", replacements = rules, cachedReplacementsKey = key))
+        assertEquals("bar42", first.pipeline!!.segments.single().text)
+
+        val cached = RuleRuntime.local(RuleWork(text = "foo99", cachedReplacementsKey = key, useCachedReplacements = true))
+        assertEquals("bar99", cached.pipeline!!.segments.single().text)
+
+        val miss = RuleRuntime.local(RuleWork(text = "foo1", cachedReplacementsKey = "missing-key", useCachedReplacements = true))
+        assertEquals(RuleRuntime.REPLACEMENTS_CACHE_MISS, miss.error)
+
+        // DialogueCarryover round-trips safely across RuleWire whitelist into :rules worker
+        val carryover = DialogueCarryover(lastRoleId = "r1", narrationActorRoleId = "r2", narrationGap = 1)
+        val withCarry = RuleWork(text = "“到了。”", carryover = carryover)
+        val out = ByteArrayOutputStream()
+        RuleWire.write(out, withCarry)
+        val decoded = RuleWire.read(ByteArrayInputStream(out.toByteArray())) as RuleWork
+        assertEquals(carryover, decoded.carryover)
+    }
 }

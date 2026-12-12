@@ -249,5 +249,17 @@ class RulesRepositoryTest {
         val latestGroup = oldGroup.copy(name = "Concurrent", order = 900)
         val savedGroup = RuleMutations.saveGroup(RuleSet<RoleRule>(groups = listOf(RuleGroup.DEFAULT, latestGroup)), oldGroup.copy(enabled = false), oldGroup)
         assertEquals(latestGroup.copy(enabled = false), savedGroup.groups.single { it.id == "g" })
+
+        // File-stamp cache hits on unchanged file and invalidates immediately on same-length external edits
+        val cacheDir = temp.newFolder()
+        val cacheRepo = RulesRepository(cacheDir)
+        cacheRepo.saveReplacements(RuleSet(items = listOf(ReplacementRule(id = "r1", name = "n1", find = "aaa", replaceWith = "bbb"))))
+        val firstLoad = cacheRepo.loadReplacements()
+        val secondLoad = cacheRepo.loadReplacements()
+        assertTrue(firstLoad === secondLoad)
+        val repFile = File(cacheDir, "replacements.json")
+        repFile.writeText(repFile.readText().replace("bbb", "ccc"))
+        val afterExternalEdit = cacheRepo.loadReplacements()
+        assertEquals("ccc", afterExternalEdit.items.single().replaceWith)
     }
 }

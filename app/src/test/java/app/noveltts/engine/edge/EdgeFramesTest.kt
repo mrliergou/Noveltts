@@ -58,4 +58,41 @@ class EdgeFramesTest {
         val parsed = EdgeFrames.parse(frame("Path:turn.start\r\n", ByteArray(0)))!!
         assertTrue(parsed.payload.isEmpty())
     }
+
+    @Test
+    fun `mp3 frame framer splits edge 24khz mono frames across arbitrary chunk boundaries and skips id3`() {
+        // MPEG-2 Layer III, 24 kHz, 48 kbps, mono -> 72 * 48000 / 24000 = 144 bytes, 24000 us
+        fun mpeg2Frame(marker: Byte): ByteArray = ByteArray(144).apply {
+            this[0] = 0xFF.toByte()
+            this[1] = 0xF3.toByte()
+            this[2] = 0x64.toByte()
+            this[3] = 0xC4.toByte()
+            this[4] = marker
+        }
+        val id3 = ByteArray(14).apply {
+            this[0] = 'I'.code.toByte(); this[1] = 'D'.code.toByte(); this[2] = '3'.code.toByte()
+            this[3] = 3; this[9] = 4 // 10-byte header + 4-byte payload
+        }
+        val stream = id3 + byteArrayOf(0x00, 0x12) + mpeg2Frame(1) + mpeg2Frame(2) + mpeg2Frame(3)
+        val framer = Mp3FrameFramer()
+        val frames = mutableListOf<Pair<Mp3FrameFramer.FrameInfo, Byte>>()
+        // Feed 17-byte misaligned slices to simulate fragmented WebSocket payloads
+        var offset = 0
+        while (offset < stream.size) {
+            val len = minOf(17, stream.size - offset)
+            framer.feed(stream, offset, len) { info, data, fOff, fLen ->
+                assertEquals(144, fLen)
+                frames += info to data[fOff + 4]
+            }
+            offset += len
+        }
+        assertEquals(3, frames.size)
+        assertEquals(listOf<Byte>(1, 2, 3), frames.map { it.second })
+        frames.forEach { (info, _) ->
+            assertEquals(24_000, info.sampleRate)
+            assertEquals(1, info.channels)
+            assertEquals(144, info.frameSize)
+            assertEquals(24_000L, info.durationUs)
+        }
+    }
 }

@@ -12,6 +12,9 @@ internal data class RuleWork(
     val preferredRoleIds: List<String> = emptyList(),
     val genderHints: GenderHintSet = GenderHintSet(),
     val genderTargets: Map<String, List<String>> = emptyMap(),
+    val cachedReplacementsKey: String? = null,
+    val useCachedReplacements: Boolean = false,
+    val carryover: DialogueCarryover? = null,
 ) : Serializable
 internal data class RuleReply(val pipeline: TextPipelineResult? = null, val validation: String? = null,
     val error: String? = null, val validations: List<String?> = emptyList(),
@@ -19,7 +22,10 @@ internal data class RuleReply(val pipeline: TextPipelineResult? = null, val vali
 
 /** Android installs a remote executor at Application startup. JVM tests use the pure implementation. */
 object RuleRuntime {
+    internal const val REPLACEMENTS_CACHE_MISS = "__REPLACEMENTS_CACHE_MISS__"
     internal var remote: ((RuleWork, Boolean) -> RuleReply)? = null
+    @Volatile
+    private var cachedReplacements: CompiledReplacements? = null
     private val previewMode = ThreadLocal.withInitial { false }
     fun <T> preview(block: () -> T): T {
         val previous = previewMode.get()
@@ -37,7 +43,24 @@ object RuleRuntime {
         "replacements" -> RuleReply(validations = work.replacements.map(RuleValidation::localReplacementError))
         "genderRule" -> RuleReply(validation = RuleValidation.localGenderRuleError(work.genderHints.rules.single()))
         "genderBatch" -> RuleReply(genderMatches = GenderHintMatcher.resolveBatchLocal(work.genderTargets, work.genderHints))
-        else -> RuleReply(pipeline = TextPipeline.buildLocal(work.text, work.builtIn, work.roles, work.replacements,
-            work.punctuation, work.roleGroups, work.replacementGroups, work.maxSegmentChars, work.policy, work.preferredRoleIds))
+        else -> {
+            val compiled = resolveCompiledReplacements(work)
+                ?: return RuleReply(error = REPLACEMENTS_CACHE_MISS)
+            RuleReply(pipeline = TextPipeline.buildLocal(work.text, work.builtIn, work.roles, work.replacements,
+                work.punctuation, work.roleGroups, work.replacementGroups, work.maxSegmentChars, work.policy,
+                work.preferredRoleIds, compiled, work.carryover))
+        }
+    }
+
+    private fun resolveCompiledReplacements(work: RuleWork): CompiledReplacements? {
+        val key = work.cachedReplacementsKey
+        val existing = cachedReplacements
+        if (work.useCachedReplacements) {
+            return existing?.takeIf { key != null && it.key == key }
+        }
+        if (key != null && existing != null && existing.key == key) return existing
+        val built = CompiledReplacements(key, TextPipeline.activeReplacements(work.replacements, work.replacementGroups))
+        if (key != null) cachedReplacements = built
+        return built
     }
 }

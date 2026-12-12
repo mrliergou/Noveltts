@@ -1,6 +1,5 @@
 package app.noveltts.engine.edge
 
-import android.content.Context
 import android.media.AudioFormat
 import android.util.Log
 import okhttp3.OkHttpClient
@@ -13,6 +12,8 @@ import app.noveltts.data.voicepack.VoiceDescriptor
 import app.noveltts.engine.Category
 import app.noveltts.engine.DiagnosticsLog
 import app.noveltts.engine.EngineAdapter
+import app.noveltts.engine.api.AudioBudget
+import app.noveltts.engine.api.ResourceLimitException
 import app.noveltts.engine.api.Ssml
 import app.noveltts.engine.api.SynthesisError
 import app.noveltts.engine.api.SynthesisHandle
@@ -20,30 +21,28 @@ import app.noveltts.engine.api.SynthesisListener
 import app.noveltts.engine.api.SynthesisRequest
 import app.noveltts.engine.api.remainingTimeoutMillis
 import app.noveltts.engine.api.synthesisTimeoutMillis
-import java.io.ByteArrayOutputStream
-import java.io.File
 import java.io.IOException
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
+import java.util.ArrayDeque
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 
-/** Microsoft Edge Read Aloud 非官方在线引擎。 */
+/** Microsoft Edge Read Aloud 非官方在线引擎（支持 WebSocket 连接复用与 MP3 流式增量解码）。 */
 class EdgeTtsEngine(
-    context: Context,
     private val settings: SettingsStore,
 ) : EngineAdapter {
     override val engineCode: String = CODE
-    private val cacheDir = File(context.applicationContext.cacheDir, "edge-tts").apply { mkdirs() }
     private val executor: ExecutorService = Executors.newCachedThreadPool { runnable ->
         Thread(runnable, "noveltts-edge").apply { isDaemon = true }
     }
@@ -53,6 +52,8 @@ class EdgeTtsEngine(
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
     private val closed = AtomicBoolean(false)
+    private val poolLock = Any()
+    private val idleSockets = ArrayDeque<PooledSocket>()
 
     override fun isAvailable(): Boolean = true
 
@@ -60,19 +61,19 @@ class EdgeTtsEngine(
         descriptor: VoiceDescriptor,
         request: SynthesisRequest,
         listener: SynthesisListener,
-    ): SynthesisHandle = speak(descriptor, request, listener)
-
-    fun speak(
-        descriptor: VoiceDescriptor,
-        request: SynthesisRequest,
-        listener: SynthesisListener,
     ): SynthesisHandle {
         val cancelled = AtomicBoolean(false)
-        val socket = AtomicReference<WebSocket?>(null)
+        val activeSocket = AtomicReference<PooledSocket?>(null)
+        val activeEvents = AtomicReference<LinkedBlockingQueue<StreamEvent>?>(null)
+        val pendingHandshake = AtomicReference<WebSocket?>(null)
+        val pendingOpenLatch = AtomicReference<CountDownLatch?>(null)
         val handle = object : SynthesisHandle {
             override fun cancel() {
                 cancelled.set(true)
-                runCatching { socket.getAndSet(null)?.cancel() }
+                pendingHandshake.getAndSet(null)?.cancel()
+                pendingOpenLatch.getAndSet(null)?.countDown()
+                activeSocket.getAndSet(null)?.closeNow()
+                activeEvents.get()?.offer(StreamEvent.Cancelled)
             }
         }
         if (request.text.isBlank()) {
@@ -80,52 +81,27 @@ class EdgeTtsEngine(
             return handle
         }
         val timedRequest = if (request.deadlineNanos != null) request else request.copy(
-            deadlineNanos = System.nanoTime() + synthesisTimeoutMillis(request.text.length,
-                (request.options?.timeoutSec ?: settings.requestTimeoutSec) * 1000L) * 1_000_000L)
+            deadlineNanos = System.nanoTime() + synthesisTimeoutMillis(
+                request.text.length,
+                (request.options?.timeoutSec ?: settings.requestTimeoutSec) * 1000L,
+            ) * 1_000_000L,
+        )
         executor.execute {
             try {
-                val mp3 = synthesizeToMp3(descriptor, timedRequest, cancelled, socket)
-                if (cancelled.get() || closed.get()) return@execute
-                if (mp3.isEmpty()) {
-                    listener.onError(SynthesisError.NO_AUDIO, "在线服务正常结束但没有音频")
-                    return@execute
-                }
-                val temp = File(cacheDir, "edge-${UUID.randomUUID()}.mp3")
-                val protection = app.noveltts.data.cache.ActiveAudioFiles.protect(temp)
-                try {
-                    temp.writeBytes(mp3)
-                    request.timing.mark("decode-start")
-                    val pcm = Mp3PcmDecoder.decodeToPcm16(temp, request.volume, timedRequest.deadlineNanos) { cancelled.get() || closed.get() }
-                    request.timing.mark("decode-finished")
-                    if (cancelled.get() || closed.get()) return@execute
-                    if (pcm.isEmpty()) {
-                        listener.onError(SynthesisError.NO_AUDIO, "在线音频解码后没有 PCM")
-                        return@execute
-                    }
-                    listener.onStart(24_000, AudioFormat.ENCODING_PCM_16BIT, 1)
-                    var offset = 0
-                    while (offset < pcm.size) {
-                        if (cancelled.get() || closed.get()) return@execute
-                        val length = minOf(CHUNK_BYTES, pcm.size - offset)
-                        listener.onAudio(pcm, offset, length)
-                        offset += length
-                    }
-                    if (!cancelled.get()) listener.onComplete()
-                } finally {
-                    temp.delete()
-                    protection.close()
-                }
+                streamSynthesis(descriptor, timedRequest, listener, cancelled, activeSocket, activeEvents, pendingHandshake, pendingOpenLatch)
             } catch (error: OutOfMemoryError) {
-                runCatching { socket.getAndSet(null)?.cancel() }
+                activeSocket.getAndSet(null)?.closeNow()
                 if (!cancelled.get()) listener.onError(SynthesisError.RESOURCE_LIMIT, "在线音频内存不足")
-            } catch (error: app.noveltts.engine.api.ResourceLimitException) {
-                socket.getAndSet(null)?.cancel()
+            } catch (error: ResourceLimitException) {
+                activeSocket.getAndSet(null)?.closeNow()
                 if (!cancelled.get()) listener.onError(SynthesisError.RESOURCE_LIMIT, error.message)
             } catch (error: EdgeHttpException) {
                 if (!cancelled.get()) {
                     DiagnosticsLog.warn(Category.ENGINE, "Edge 合成失败（HTTP ${error.code}）", error.userMessage().take(200))
                     listener.onError(error.code, error.userMessage())
                 }
+            } catch (error: NoAudioException) {
+                if (!cancelled.get()) listener.onError(SynthesisError.NO_AUDIO, error.message)
             } catch (error: Exception) {
                 if (!cancelled.get()) {
                     DiagnosticsLog.error(Category.ENGINE, "Edge 合成异常", error.message?.take(200))
@@ -139,23 +115,169 @@ class EdgeTtsEngine(
 
     override fun shutdown() {
         if (!closed.compareAndSet(false, true)) return
+        val toClose = synchronized(poolLock) {
+            val copy = idleSockets.toList()
+            idleSockets.clear()
+            copy
+        }
+        toClose.forEach { it.closeGracefully("shutdown") }
         executor.shutdownNow()
         client.dispatcher.executorService.shutdown()
         client.connectionPool.evictAll()
     }
 
-    private fun synthesizeToMp3(
+    private fun streamSynthesis(
         descriptor: VoiceDescriptor,
         request: SynthesisRequest,
+        listener: SynthesisListener,
         cancelled: AtomicBoolean,
-        socket: AtomicReference<WebSocket?>,
-    ): ByteArray {
+        activeSocket: AtomicReference<PooledSocket?>,
+        activeEvents: AtomicReference<LinkedBlockingQueue<StreamEvent>?>,
+        pendingHandshake: AtomicReference<WebSocket?>,
+        pendingOpenLatch: AtomicReference<CountDownLatch?>,
+    ) {
+        val endpointKey = normalizeEndpoint(request.options?.edgeEndpoint)
+        val ssml = buildSsml(descriptor, request)
+        var tryReused = true
+
+        while (true) {
+            if (cancelled.get() || closed.get()) return
+            if (request.remainingTimeoutMillis() == 0L) throw IOException("在线语音服务响应超时")
+
+            val pooled = if (tryReused) acquireIdleSocket(endpointKey) else null
+            val reused = pooled != null
+            tryReused = false
+            val socket = pooled ?: openSocketWithClockRetry(endpointKey, request, cancelled, pendingHandshake, pendingOpenLatch)
+            if (reused) {
+                request.timing.mark("connected-reused")
+                request.timing.mark("connected")
+            }
+
+            activeSocket.set(socket)
+            if (cancelled.get() || closed.get()) {
+                activeSocket.compareAndSet(socket, null)
+                socket.closeNow()
+                return
+            }
+
+            val turnId = UUID.randomUUID().toString().replace("-", "")
+            val events = LinkedBlockingQueue<StreamEvent>()
+            activeEvents.set(events)
+            val turn = ActiveTurn(turnId, request, events)
+            if (!socket.attachTurn(turn)) {
+                activeSocket.compareAndSet(socket, null)
+                activeEvents.compareAndSet(events, null)
+                socket.closeNow()
+                if (reused) continue
+                throw IOException("在线语音连接已关闭")
+            }
+
+            var started = false
+            var decodeMarked = false
+            var healthyForReuse = false
+            var returnedToPool = false
+            val decoder = Mp3PcmDecoder.Stream(
+                gain = request.volume,
+                deadlineNanos = request.deadlineNanos,
+                cancelled = { cancelled.get() || closed.get() },
+            ) { pcm ->
+                if (pcm.isEmpty() || cancelled.get() || closed.get()) return@Stream
+                if (!started) {
+                    started = true
+                    listener.onStart(24_000, AudioFormat.ENCODING_PCM_16BIT, 1)
+                }
+                var offset = 0
+                while (offset < pcm.size) {
+                    if (cancelled.get() || closed.get()) return@Stream
+                    val length = minOf(CHUNK_BYTES, pcm.size - offset)
+                    listener.onAudio(pcm, offset, length)
+                    offset += length
+                }
+            }
+
+            try {
+                if (!socket.send(ssmlMessage(ssml, turnId))) {
+                    throw IOException("在线语音连接写入失败")
+                }
+                val turnSentNanos = System.nanoTime()
+                while (true) {
+                    if (cancelled.get() || closed.get()) return
+                    val remaining = request.remainingTimeoutMillis() ?: error("缺少请求截止时间")
+                    if (remaining <= 0L) throw IOException("在线语音服务响应超时")
+                    if (reused && !decodeMarked &&
+                        TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - turnSentNanos) >= REUSED_FIRST_AUDIO_TIMEOUT_MS
+                    ) {
+                        DiagnosticsLog.warn(Category.ENGINE, "Edge 复用连接首包超时，自动重建连接")
+                        throw IOException("Edge 复用连接首包响应超时")
+                    }
+                    val event = events.poll(minOf(remaining, 250L), TimeUnit.MILLISECONDS) ?: continue
+                    when (event) {
+                        StreamEvent.Cancelled -> return
+                        is StreamEvent.Audio -> {
+                            if (!decodeMarked) {
+                                decodeMarked = true
+                                request.timing.mark("decode-start")
+                            }
+                            decoder.feed(event.payload)
+                        }
+                        StreamEvent.TurnEnd -> {
+                            request.timing.mark("compressed-received")
+                            decoder.finish()
+                            request.timing.mark("decode-finished")
+                            if (cancelled.get() || closed.get()) return
+                            if (!started || decoder.emittedBytes <= 0L) {
+                                throw NoAudioException("在线服务正常结束但没有音频")
+                            }
+                            healthyForReuse = true
+                            break
+                        }
+                        is StreamEvent.Failure -> throw event.error
+                    }
+                }
+                if (healthyForReuse && !cancelled.get() && !closed.get()) {
+                    // Detach from activeSocket BEFORE returning to pool so late cancel() cannot kill another request's socket.
+                    activeSocket.compareAndSet(socket, null)
+                    returnIdleSocket(socket)
+                    returnedToPool = true
+                    listener.onComplete()
+                    return
+                }
+            } catch (error: Exception) {
+                socket.detachTurn(turn)
+                activeSocket.compareAndSet(socket, null)
+                socket.closeNow()
+                if (reused && !started && !cancelled.get() && !closed.get() &&
+                    error !is NoAudioException && error !is ResourceLimitException
+                ) {
+                    // Reused connection closed or rejected before emitting any PCM: fall back transparently to a fresh socket.
+                    continue
+                }
+                throw error
+            } finally {
+                decoder.close()
+                socket.detachTurn(turn)
+                activeEvents.compareAndSet(events, null)
+                if (!returnedToPool) {
+                    activeSocket.compareAndSet(socket, null)
+                    socket.closeNow()
+                }
+            }
+        }
+    }
+
+    private fun openSocketWithClockRetry(
+        endpointKey: String,
+        request: SynthesisRequest,
+        cancelled: AtomicBoolean,
+        pendingHandshake: AtomicReference<WebSocket?>,
+        pendingOpenLatch: AtomicReference<CountDownLatch?>,
+    ): PooledSocket {
         var lastError: EdgeHttpException? = null
         repeat(2) { attempt ->
-            if (cancelled.get()) throw IOException("已取消")
+            if (cancelled.get() || closed.get()) throw IOException("已取消")
             if (request.remainingTimeoutMillis() == 0L) throw IOException("在线语音服务响应超时")
             try {
-                return collectAudio(descriptor, request, cancelled, socket)
+                return openSocket(endpointKey, request, cancelled, pendingHandshake, pendingOpenLatch)
             } catch (error: EdgeHttpException) {
                 lastError = error
                 if (error.code != 403 || attempt == 1) throw error
@@ -167,97 +289,115 @@ class EdgeTtsEngine(
         throw lastError ?: IOException("在线语音合成失败")
     }
 
-    private fun collectAudio(
-        descriptor: VoiceDescriptor,
+    private fun openSocket(
+        endpointKey: String,
         request: SynthesisRequest,
         cancelled: AtomicBoolean,
-        socketRef: AtomicReference<WebSocket?>,
-    ): ByteArray {
-        val done = CountDownLatch(1)
-        val audio = ByteArrayOutputStream()
-        val failure = AtomicReference<Throwable?>(null)
-        val audioFrames = AtomicInteger(0)
-        val ssml = buildSsml(descriptor, request)
-        val config = speechConfigMessage()
-        val requestMessage = ssmlMessage(ssml)
-        val requestId = UUID.randomUUID().toString().replace("-", "")
+        pendingHandshake: AtomicReference<WebSocket?>,
+        pendingOpenLatch: AtomicReference<CountDownLatch?>,
+    ): PooledSocket {
+        val opened = CountDownLatch(1)
+        val openFailure = AtomicReference<Throwable?>(null)
+        val connectionId = UUID.randomUUID().toString().replace("-", "")
+        val holder = AtomicReference<PooledSocket?>(null)
 
-        val listener = object : WebSocketListener() {
+        val wsListener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 request.timing.mark("connected")
-                socketRef.set(webSocket)
-                if (cancelled.get() || closed.get()) { webSocket.cancel(); done.countDown(); return }
-                webSocket.send(config)
-                webSocket.send(requestMessage)
+                if (cancelled.get() || closed.get()) {
+                    webSocket.cancel()
+                    opened.countDown()
+                    return
+                }
+                val socket = PooledSocket(endpointKey, webSocket, System.nanoTime())
+                holder.set(socket)
+                if (!webSocket.send(speechConfigMessage())) {
+                    openFailure.compareAndSet(null, IOException("Edge 初始化配置发送失败"))
+                    socket.closeNow()
+                }
+                opened.countDown()
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                if (text.contains("Path:turn.end")) {
-                    done.countDown()
-                    webSocket.close(1000, "turn end")
-                } else if (text.contains("Path:turn.start") || text.contains("Path:response")) {
-                    // protocol keep-alives
-                } else if (text.contains("Path:audio.metadata")) {
-                    // Metadata is intentionally ignored; PCM is decoded from the audio frames.
-                } else if (text.contains("\"error\"")) {
-                    failure.compareAndSet(null, IOException(text.take(500)))
-                    webSocket.close(1000, "error")
-                    done.countDown()
+                val turn = holder.get()?.currentTurn() ?: return
+                if (!turn.matchesText(text)) return
+                when {
+                    text.contains("Path:turn.end") -> turn.events.offer(StreamEvent.TurnEnd)
+                    text.contains("Path:turn.start") || text.contains("Path:response") || text.contains("Path:audio.metadata") -> Unit
+                    text.contains("\"error\"") -> turn.events.offer(StreamEvent.Failure(IOException(text.take(500))))
                 }
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: okio.ByteString) {
-                if (bytes.size.toLong() > app.noveltts.engine.api.AudioBudget.COMPRESSED + 65_537L) {
-                    failure.compareAndSet(null, app.noveltts.engine.api.ResourceLimitException("在线音频帧超过资源上限"))
-                    webSocket.cancel(); done.countDown(); return
+                val turn = holder.get()?.currentTurn() ?: return
+                if (bytes.size.toLong() > AudioBudget.COMPRESSED + 65_537L) {
+                    turn.events.offer(StreamEvent.Failure(ResourceLimitException("在线音频帧超过资源上限")))
+                    holder.get()?.closeNow()
+                    return
                 }
                 val parsed = EdgeFrames.parse(bytes.toByteArray()) ?: return
                 if (!parsed.header.contains("Path:audio")) return
                 if (parsed.header.contains("Content-Type") && !parsed.header.contains("audio/mpeg")) return
+                if (!turn.matchesHeader(parsed.header)) return
                 if (parsed.payload.isEmpty()) return
-                request.timing.mark("first-compressed-frame")
-                if (failure.get() != null || cancelled.get()) return
+                turn.request.timing.mark("first-compressed-frame")
                 try {
-                    app.noveltts.engine.api.AudioBudget.check(audio.size().toLong(), parsed.payload.size.toLong(), app.noveltts.engine.api.AudioBudget.COMPRESSED, "压缩音频")
-                    audio.write(parsed.payload)
-                } catch (error: app.noveltts.engine.api.ResourceLimitException) {
-                    failure.compareAndSet(null, error)
-                    webSocket.cancel()
-                    done.countDown()
+                    val currentBytes = turn.compressedBytes.get()
+                    AudioBudget.check(currentBytes, parsed.payload.size.toLong(), AudioBudget.COMPRESSED, "压缩音频")
+                    turn.compressedBytes.addAndGet(parsed.payload.size.toLong())
+                } catch (error: ResourceLimitException) {
+                    turn.events.offer(StreamEvent.Failure(error))
+                    holder.get()?.closeNow()
                     return
                 }
-                audioFrames.incrementAndGet()
+                turn.events.offer(StreamEvent.Audio(parsed.payload))
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                if (response != null && !response.isSuccessful) {
-                    failure.compareAndSet(
-                        null,
-                        EdgeHttpException(response.code, response.header("Date"), t.message),
-                    )
+                val error: Throwable = if (response != null && !response.isSuccessful) {
+                    EdgeHttpException(response.code, response.header("Date"), t.message)
                 } else {
-                    failure.compareAndSet(null, t)
+                    t
                 }
-                done.countDown()
+                val socket = holder.get()
+                if (socket == null) {
+                    openFailure.compareAndSet(null, error)
+                    opened.countDown()
+                } else {
+                    socket.markClosed()
+                    removeIdleSocket(socket)
+                    socket.currentTurn()?.events?.offer(StreamEvent.Failure(error))
+                }
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                if (done.count > 0) failure.compareAndSet(null, IOException("在线服务在合成完成前关闭连接"))
-                webSocket.close(code, null)
-                done.countDown()
+                val socket = holder.get()
+                socket?.markClosed()
+                if (socket != null) removeIdleSocket(socket)
+                // Always pass RFC 6455 normal closure 1000; forwarding server code 1005 throws IllegalArgumentException.
+                webSocket.close(1000, null)
+                socket?.currentTurn()?.events?.offer(StreamEvent.Failure(IOException("在线服务在合成完成前关闭连接")))
+                if (socket == null) {
+                    openFailure.compareAndSet(null, IOException("在线服务在握手期间关闭连接"))
+                    opened.countDown()
+                }
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (done.count > 0) {
-                    failure.compareAndSet(null, IOException("在线服务提前关闭连接：$reason"))
+                val socket = holder.get()
+                socket?.markClosed()
+                if (socket != null) removeIdleSocket(socket)
+                socket?.currentTurn()?.events?.offer(StreamEvent.Failure(IOException("在线服务提前关闭连接：$reason")))
+                if (socket == null) {
+                    openFailure.compareAndSet(null, IOException("在线服务提前关闭连接：$reason"))
+                    opened.countDown()
                 }
-                done.countDown()
             }
         }
 
         val ws = client.newWebSocket(
             Request.Builder()
-                .url(buildUrl(requestId, request.options?.edgeEndpoint))
+                .url(buildUrl(connectionId, endpointKey))
                 .header("Pragma", "no-cache")
                 .header("Cache-Control", "no-cache")
                 .header("Origin", ORIGIN)
@@ -265,29 +405,100 @@ class EdgeTtsEngine(
                 .header("Accept-Language", "en-US,en;q=0.9")
                 .header("Cookie", "MUID=${EdgeGec.muid()}")
                 .build(),
-            listener,
+            wsListener,
         )
-        socketRef.set(ws)
-        if (cancelled.get() || closed.get()) { ws.cancel(); done.countDown() }
+        pendingHandshake.set(ws)
+        pendingOpenLatch.set(opened)
         try {
+            if (cancelled.get() || closed.get()) {
+                ws.cancel()
+                throw IOException("已取消")
+            }
             val timeoutMillis = request.remainingTimeoutMillis() ?: error("缺少请求截止时间")
-            if (!done.await(timeoutMillis, TimeUnit.MILLISECONDS)) {
+            if (!opened.await(timeoutMillis, TimeUnit.MILLISECONDS)) {
                 ws.cancel()
                 throw IOException("在线语音服务响应超时")
             }
+            if (cancelled.get() || closed.get()) {
+                holder.get()?.closeNow() ?: ws.cancel()
+                throw IOException("已取消")
+            }
+            openFailure.get()?.let {
+                holder.get()?.closeNow()
+                throw it
+            }
+            return holder.get() ?: throw IOException("在线语音连接未建立")
         } finally {
-            socketRef.compareAndSet(ws, null)
+            pendingHandshake.compareAndSet(ws, null)
+            pendingOpenLatch.compareAndSet(opened, null)
         }
-        if (cancelled.get()) throw IOException("已取消")
-        failure.get()?.let { throw it }
-        request.timing.mark("compressed-received")
-        val bytes = audio.toByteArray()
-        return bytes
     }
 
-    private fun buildUrl(connectionId: String, endpoint: String? = null): String {
+    private fun acquireIdleSocket(endpointKey: String): PooledSocket? {
+        val now = System.nanoTime()
+        val stale = mutableListOf<PooledSocket>()
+        val selected = synchronized(poolLock) {
+            var picked: PooledSocket? = null
+            val iterator = idleSockets.descendingIterator()
+            while (iterator.hasNext()) {
+                val candidate = iterator.next()
+                val expired = candidate.isClosed() ||
+                    candidate.idleMs(now) > IDLE_TTL_MS ||
+                    candidate.ageMs(now) > MAX_LIFETIME_MS
+                if (expired) {
+                    iterator.remove()
+                    stale += candidate
+                } else if (picked == null && candidate.endpointKey == endpointKey) {
+                    iterator.remove()
+                    picked = candidate
+                }
+            }
+            picked
+        }
+        stale.forEach { it.closeGracefully("idle-expired") }
+        return selected
+    }
+
+    private fun returnIdleSocket(socket: PooledSocket) {
+        if (closed.get() || socket.isClosed()) {
+            socket.closeNow()
+            return
+        }
+        val now = System.nanoTime()
+        if (socket.ageMs(now) > MAX_LIFETIME_MS - 5_000L) {
+            socket.closeGracefully("max-age")
+            return
+        }
+        socket.touchIdle(now)
+        val evicted = mutableListOf<PooledSocket>()
+        synchronized(poolLock) {
+            if (closed.get() || socket.isClosed()) {
+                evicted += socket
+            } else {
+                idleSockets.addLast(socket)
+                while (idleSockets.size > MAX_IDLE_SOCKETS) {
+                    idleSockets.removeFirst()?.let { evicted += it }
+                }
+            }
+        }
+        evicted.forEach { it.closeGracefully("pool-evict") }
+    }
+
+    private fun removeIdleSocket(socket: PooledSocket) {
+        synchronized(poolLock) {
+            idleSockets.remove(socket)
+        }
+    }
+
+    private fun normalizeEndpoint(endpoint: String? = null): String {
         val configured = (endpoint ?: settings.edgeEndpoint).trim().ifBlank { SettingsStore.DEFAULT_EDGE_ENDPOINT }
-        require(java.net.URI(configured).let { it.scheme == "wss" && !it.host.isNullOrBlank() && it.userInfo == null }) { "Edge 端点必须使用有效的 WSS 地址" }
+        require(java.net.URI(configured).let { it.scheme == "wss" && !it.host.isNullOrBlank() && it.userInfo == null }) {
+            "Edge 端点必须使用有效的 WSS 地址"
+        }
+        return configured
+    }
+
+    private fun buildUrl(connectionId: String, configured: String): String {
         val separator = if ('?' in configured) '&' else '?'
         val auth = if (
             configured.contains("Ocp-Apim-Subscription-Key", ignoreCase = true) ||
@@ -311,8 +522,8 @@ class EdgeTtsEngine(
             "\"sentenceBoundaryEnabled\":\"false\",\"wordBoundaryEnabled\":\"false\"}," +
             "\"outputFormat\":\"audio-24khz-48kbitrate-mono-mp3\"}}}}"
 
-    private fun ssmlMessage(ssml: String): String =
-        "X-RequestId:${UUID.randomUUID().toString().replace("-", "")}\r\n" +
+    private fun ssmlMessage(ssml: String, requestId: String): String =
+        "X-RequestId:$requestId\r\n" +
             "Content-Type:application/ssml+xml\r\n" +
             "X-Timestamp:${edgeDate()}Z\r\n" +
             "Path:ssml\r\n\r\n$ssml"
@@ -330,6 +541,66 @@ class EdgeTtsEngine(
 
     private fun edgeDate(): String = DATE_FORMAT.format(Instant.now())
 
+    private sealed interface StreamEvent {
+        class Audio(val payload: ByteArray) : StreamEvent
+        data object TurnEnd : StreamEvent
+        data object Cancelled : StreamEvent
+        class Failure(val error: Throwable) : StreamEvent
+    }
+
+    private class ActiveTurn(
+        val requestId: String,
+        val request: SynthesisRequest,
+        val events: LinkedBlockingQueue<StreamEvent>,
+    ) {
+        val compressedBytes = AtomicLong(0L)
+
+        fun matchesText(text: String): Boolean =
+            !text.contains("X-RequestId:") || text.contains("X-RequestId:$requestId")
+
+        fun matchesHeader(header: String): Boolean =
+            !header.contains("X-RequestId:") || header.contains("X-RequestId:$requestId")
+    }
+
+    private class PooledSocket(
+        val endpointKey: String,
+        private val webSocket: WebSocket,
+        private val createdAtNanos: Long,
+    ) {
+        @Volatile private var lastUsedAtNanos: Long = createdAtNanos
+        private val closed = AtomicBoolean(false)
+        private val turn = AtomicReference<ActiveTurn?>(null)
+
+        fun isClosed(): Boolean = closed.get()
+        fun markClosed() { closed.set(true) }
+        fun ageMs(now: Long): Long = (now - createdAtNanos) / 1_000_000L
+        fun idleMs(now: Long): Long = (now - lastUsedAtNanos) / 1_000_000L
+        fun touchIdle(now: Long) {
+            turn.set(null)
+            lastUsedAtNanos = now
+        }
+        fun currentTurn(): ActiveTurn? = turn.get()
+        fun attachTurn(active: ActiveTurn): Boolean = !closed.get() && turn.compareAndSet(null, active)
+        fun detachTurn(active: ActiveTurn) { turn.compareAndSet(active, null) }
+        fun send(text: String): Boolean = !closed.get() && webSocket.send(text)
+
+        fun closeGracefully(reason: String) {
+            if (closed.compareAndSet(false, true)) {
+                turn.set(null)
+                runCatching { webSocket.close(1000, reason) }
+            }
+        }
+
+        fun closeNow() {
+            if (closed.compareAndSet(false, true)) {
+                turn.set(null)
+                runCatching { webSocket.cancel() }
+            }
+        }
+    }
+
+    private class NoAudioException(message: String) : IOException(message)
+
     private class EdgeHttpException(
         val code: Int,
         val serverDate: String?,
@@ -345,10 +616,15 @@ class EdgeTtsEngine(
     companion object {
         const val CODE = "edgetts"
         private const val TAG = "EdgeTtsEngine"
+        /** 复用 WebSocket 发完 SSML 后若 5 秒内未收到任何音频帧，判定半开连接并自动新建连接重试。 */
+        private const val REUSED_FIRST_AUDIO_TIMEOUT_MS = 5_000L
 
         /** Edge 朗读接口只接受来自该浏览器扩展的 Origin，缺了会 403。 */
         private const val ORIGIN = "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold"
         private const val CHUNK_BYTES = 8 * 1024
+        private const val MAX_IDLE_SOCKETS = 2
+        private const val IDLE_TTL_MS = 25_000L
+        private const val MAX_LIFETIME_MS = 240_000L
         private val DATE_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern(
             "EEE MMM dd yyyy HH:mm:ss 'GMT+0000 (Coordinated Universal Time)'",
             Locale.US,
