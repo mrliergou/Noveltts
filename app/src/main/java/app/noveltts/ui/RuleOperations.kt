@@ -63,6 +63,7 @@ internal class RuleOperations(
         val message = "已删除角色「${role.name}」" + if (linked > 0) "，保留 $linked 条定向替换规则，重新绑定后生效" else ""
         _uiState.update { it.copy(roleGroups = saved.groups, roles = saved.items, statusMessage = message) }
         refreshPreview()
+        refreshGenderHints(_uiState.value.genderHints)
         message
     }
 
@@ -177,14 +178,33 @@ internal class RuleOperations(
         }
     }
 
+    private val roleDraftGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+    private val replacementDraftGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+
     fun rememberRoleDraft(rule: RoleRule, newGroupName: String, fields: Map<String, String>, expected: RoleRule?) {
-        runCatching { rulesRepository.withConfigurationLock { preferences.edit().putString("roleDraft", RuleDrafts.encodeRole(rule, _uiState.value.roleGroups, newGroupName, fields, expected)).apply() } }
-            .onFailure { error -> _uiState.update { it.copy(statusMessage = "草稿保存失败：${error.message}") } }
+        val generation = roleDraftGeneration.get()
+        val groups = _uiState.value.roleGroups
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                rulesRepository.withConfigurationLock {
+                    if (roleDraftGeneration.get() != generation) return@withConfigurationLock
+                    preferences.edit().putString("roleDraft", RuleDrafts.encodeRole(rule, groups, newGroupName, fields, expected)).apply()
+                }
+            }.onFailure { error -> _uiState.update { it.copy(statusMessage = "草稿保存失败：${error.message}") } }
+        }
     }
 
     fun rememberReplacementDraft(rule: ReplacementRule, newGroupName: String, fields: Map<String, String>, expected: ReplacementRule?) {
-        runCatching { rulesRepository.withConfigurationLock { preferences.edit().putString("replacementDraft", RuleDrafts.encodeReplacement(rule, _uiState.value.replacementGroups, newGroupName, fields, expected)).apply() } }
-            .onFailure { error -> _uiState.update { it.copy(statusMessage = "草稿保存失败：${error.message}") } }
+        val generation = replacementDraftGeneration.get()
+        val groups = _uiState.value.replacementGroups
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                rulesRepository.withConfigurationLock {
+                    if (replacementDraftGeneration.get() != generation) return@withConfigurationLock
+                    preferences.edit().putString("replacementDraft", RuleDrafts.encodeReplacement(rule, groups, newGroupName, fields, expected)).apply()
+                }
+            }.onFailure { error -> _uiState.update { it.copy(statusMessage = "草稿保存失败：${error.message}") } }
+        }
     }
 
     fun roleDraft(): RuleEditorDraft<RoleRule>? = rulesRepository.withConfigurationLock { runCatching {
@@ -198,8 +218,16 @@ internal class RuleOperations(
     }.onFailure { _uiState.update { it.copy(statusMessage = "替换草稿无法读取，原数据已保留") } }.getOrNull() }
 
     fun clearRuleDraft(kind: RulesKind) {
-        val key = if (kind == RulesKind.ROLE) "roleDraft" else "replacementDraft"
-        rulesRepository.withConfigurationLock { preferences.edit().remove(key).apply() }
+        val key = if (kind == RulesKind.ROLE) {
+            roleDraftGeneration.incrementAndGet()
+            "roleDraft"
+        } else {
+            replacementDraftGeneration.incrementAndGet()
+            "replacementDraft"
+        }
+        scope.launch(Dispatchers.IO) {
+            rulesRepository.withConfigurationLock { preferences.edit().remove(key).apply() }
+        }
     }
 
     private fun mutateRoles(message: String, change: (RuleSet<RoleRule>) -> RuleSet<RoleRule>): Boolean = try {
@@ -236,21 +264,26 @@ internal class RuleOperations(
         }
     }
 
-    fun deleteGroup(kind: RulesKind, group: RuleGroup) = enqueueRuleChange {
-        check(group.id != RuleGroup.DEFAULT_ID) { "默认分组不能删除" }
-        val message = "分组已删除，规则已移到默认分组"
-        when (kind) {
-            RulesKind.ROLE -> mutateRoles(message) { current ->
-                current.copy(
-                    groups = current.groups.filterNot { it.id == group.id },
-                    items = current.items.map { if (it.groupId == group.id) it.copy(groupId = RuleGroup.DEFAULT_ID) else it },
-                )
-            }
-            RulesKind.REPLACEMENT -> mutateReplacements(message) { current ->
-                current.copy(
-                    groups = current.groups.filterNot { it.id == group.id },
-                    items = current.items.map { if (it.groupId == group.id) it.copy(groupId = RuleGroup.DEFAULT_ID) else it },
-                )
+    fun deleteGroup(kind: RulesKind, group: RuleGroup) {
+        if (group.id == RuleGroup.DEFAULT_ID) {
+            _uiState.update { it.copy(statusMessage = "默认分组不能删除") }
+            return
+        }
+        enqueueRuleChange {
+            val message = "分组已删除，规则已移到默认分组"
+            when (kind) {
+                RulesKind.ROLE -> mutateRoles(message) { current ->
+                    current.copy(
+                        groups = current.groups.filterNot { it.id == group.id },
+                        items = current.items.map { if (it.groupId == group.id) it.copy(groupId = RuleGroup.DEFAULT_ID) else it },
+                    )
+                }
+                RulesKind.REPLACEMENT -> mutateReplacements(message) { current ->
+                    current.copy(
+                        groups = current.groups.filterNot { it.id == group.id },
+                        items = current.items.map { if (it.groupId == group.id) it.copy(groupId = RuleGroup.DEFAULT_ID) else it },
+                    )
+                }
             }
         }
     }
@@ -280,9 +313,9 @@ internal class RuleOperations(
         }
     }
 
-    fun rulesExportJson(): String = RulesImport.exportRoles(RuleSet(_uiState.value.roleGroups, _uiState.value.roles))
+    private fun rulesExportJson(): String = RulesImport.exportRoles(RuleSet(_uiState.value.roleGroups, _uiState.value.roles))
 
-    fun replacementsExportJson(): String =
+    private fun replacementsExportJson(): String =
         RulesImport.exportReplacements(RuleSet(_uiState.value.replacementGroups, _uiState.value.replacements))
 
     fun exportFileName(kind: RulesKind): String = RulesImport.exportFileName(kind)
@@ -312,8 +345,10 @@ internal class RuleOperations(
         withContext(Dispatchers.IO) {
             runCatching {
                 val text = files.readReplacementImportText(uri)
-                val current = rulesRepository.loadReplacements()
-                RulesImport.previewReplacements(text, current.groups, current.items, sourceName = files.importFileName(uri))
+                rulesRepository.withConfigurationLock {
+                    val current = rulesRepository.loadReplacements()
+                    RulesImport.previewReplacements(text, current.groups, current.items, sourceName = files.importFileName(uri))
+                }
             }
         }
 
@@ -360,10 +395,6 @@ internal class RuleOperations(
             "第 ${index + 1} 段「${segment.text.take(30)}」→ ${segment.roleName ?: if (segment.isDialogue) "默认对话" else "旁白"} · ${voiceName(segment.voiceId)}" +
                 " · ${speakerExplanation(segment)}" + (if (segment.attribution?.uncertain == true) "（不确定）" else "") +
                 (segment.fallbackReason?.let { "\n$it" } ?: "")
-        }
-        if (matched.isEmpty()) {
-            return "没有命中角色规则，对话会使用「对话音色」。" +
-                result.issues.joinToString("") { "\n${it.message}" }
         }
         return matched.joinToString("\n") + result.issues.joinToString("") { "\n${it.message}" }
     }

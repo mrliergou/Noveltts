@@ -242,9 +242,9 @@ internal class DataOperations(
             if (mapped.backup.includesProfiles && (incomingProfiles.isNotEmpty() || strategy == RuleImportStrategy.REPLACE_ALL))
                 settings.commitValues(mapOf(ReadingProfiles.KEY to encodedProfiles, "activeProfileId" to ""))
         }
+        VoicePackEvents.notifyChanged(application)
         refreshAll()
         refreshRecoveryCandidates()
-        VoicePackEvents.notifyChanged(application)
         val message = "已还原：角色 ${roles.items.size} 条、替换 ${replacements.items.size} 条、阅读方案 ${profiles.size} 个；" +
             (if (mapped.backup.bookLibrary == null) "本机书籍保留" else "书籍已按所选策略合并")
         _uiState.update { it.copy(statusMessage = message) }

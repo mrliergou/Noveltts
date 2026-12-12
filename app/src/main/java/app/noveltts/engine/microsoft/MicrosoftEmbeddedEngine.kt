@@ -46,19 +46,16 @@ class MicrosoftEmbeddedEngine(
         descriptor: VoiceDescriptor,
         request: SynthesisRequest,
         listener: SynthesisListener,
-    ): SynthesisHandle = speak(descriptor, request, listener)
-
-    fun speak(
-        descriptor: VoiceDescriptor,
-        request: SynthesisRequest,
-        listener: SynthesisListener,
     ): SynthesisHandle {
         val cancelled = AtomicBoolean(false)
-        val synthesizerRef = AtomicReference<SpeechSynthesizer?>(null)
+        val nativeLock = Any()
+        var activeSynthesizer: SpeechSynthesizer? = null
         val handle = object : SynthesisHandle {
             override fun cancel() {
                 cancelled.set(true)
-                runCatching { synthesizerRef.getAndSet(null)?.StopSpeakingAsync() }
+                synchronized(nativeLock) {
+                    runCatching { activeSynthesizer?.StopSpeakingAsync() }
+                }
             }
         }
 
@@ -102,7 +99,7 @@ class MicrosoftEmbeddedEngine(
                             return try { pcmBuffer.write(data) }
                             catch (error: ResourceLimitException) {
                                 limitFailure.compareAndSet(null, error)
-                                runCatching { synthesizerRef.get()?.StopSpeakingAsync() }
+                                synchronized(nativeLock) { runCatching { activeSynthesizer?.StopSpeakingAsync() } }
                                 0
                             }
                         }
@@ -110,8 +107,10 @@ class MicrosoftEmbeddedEngine(
                     })
                 outputConfig = AudioConfig.fromStreamOutput(outputStream)
                 synthesizer = SpeechSynthesizer(config, outputConfig)
-                synthesizerRef.set(synthesizer)
-                if (cancelled.get()) return@execute
+                synchronized(nativeLock) {
+                    if (cancelled.get()) return@execute
+                    activeSynthesizer = synthesizer
+                }
 
                 val result = synthesizer.SpeakSsml(buildSsml(descriptor, request))
                 try {
@@ -150,10 +149,10 @@ class MicrosoftEmbeddedEngine(
                     result.close()
                 }
             } catch (error: OutOfMemoryError) {
-                runCatching { synthesizerRef.get()?.StopSpeakingAsync() }
+                synchronized(nativeLock) { runCatching { activeSynthesizer?.StopSpeakingAsync() } }
                 if (!cancelled.get()) listener.onError(SynthesisError.RESOURCE_LIMIT, "离线音频内存不足")
             } catch (error: ResourceLimitException) {
-                runCatching { synthesizerRef.get()?.StopSpeakingAsync() }
+                synchronized(nativeLock) { runCatching { activeSynthesizer?.StopSpeakingAsync() } }
                 if (!cancelled.get()) listener.onError(SynthesisError.RESOURCE_LIMIT, error.message)
             } catch (error: Throwable) {
                 DiagnosticsLog.error(Category.ENGINE, "嵌入式语音初始化或合成失败：${descriptor.systemName}", error.message?.take(200))
@@ -165,8 +164,10 @@ class MicrosoftEmbeddedEngine(
                     )
                 }
             } finally {
-                synthesizerRef.compareAndSet(synthesizer, null)
-                runCatching { synthesizer?.close() }
+                synchronized(nativeLock) {
+                    activeSynthesizer = null
+                    runCatching { synthesizer?.close() }
+                }
                 runCatching { outputConfig?.close() }
                 runCatching { outputStream?.close() }
                 runCatching { config?.close() }

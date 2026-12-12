@@ -21,7 +21,6 @@ import app.noveltts.data.voicepack.removeVisibleVoices
 import app.noveltts.domain.BookCharacter
 import app.noveltts.domain.BookRoleProfile
 import app.noveltts.domain.BookVoiceMode
-import app.noveltts.domain.GenderHintMatch
 import app.noveltts.domain.GenderHintMatcher
 import app.noveltts.domain.VoicePreference
 import app.noveltts.ui.MainUiState
@@ -339,7 +338,11 @@ internal fun BookEditorSheet(
                                 val result = when (kind) {
                                     "new" -> viewModel.createBook(expected.copy(name = name, voicePool = ids))
                                     "rename", "pool" -> viewModel.updateBook(expected, name, ids)
-                                    "character" -> viewModel.saveBookCharacter(expected, draftCharacter)
+                                    "character" -> viewModel.saveBookCharacter(
+                                        expected,
+                                        draftCharacter,
+                                        resolvedCandidateName = initialName.takeIf { !isExistingCharacter && it.isNotBlank() },
+                                    )
                                     else -> viewModel.mergeBookCharacters(expected, requireNotNull(original).id, target)
                                 }
                                 result.onSuccess { onDismiss() }

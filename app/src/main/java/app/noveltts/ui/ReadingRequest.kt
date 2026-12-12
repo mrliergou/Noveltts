@@ -32,10 +32,8 @@ data class ReadingRequest(
     val cacheEnabled: Boolean = SettingsStore.DEFAULT_CACHE_ENABLED,
     val cacheMaxMb: Int = SettingsStore.DEFAULT_CACHE_MAX_MB,
     val bgmEnabled: Boolean = SettingsStore.DEFAULT_BGM_ENABLED,
-    val bgmUri: String = "",
     val bgmVolume: Int = SettingsStore.DEFAULT_BGM_VOLUME,
-    val bgmLoop: Boolean = SettingsStore.DEFAULT_BGM_LOOP,
-    val bgmDuck: Boolean = SettingsStore.DEFAULT_BGM_DUCK,
+    val bgmPlayMode: app.noveltts.data.config.BgmPlayMode = app.noveltts.data.config.BgmPlayMode.DEFAULT,
 ) {
     fun buildPlan() = app.noveltts.domain.SynthesisPlanBuilder.build(
         text = text.also { check(booksLoadError == null) { booksLoadError.orEmpty() } },
@@ -73,8 +71,6 @@ internal fun MainUiState.readingRequest() = ReadingRequest(
     cacheEnabled = cacheEnabled,
     cacheMaxMb = cacheMaxMb,
     bgmEnabled = bgmEnabled,
-    bgmUri = bgmUri,
     bgmVolume = bgmVolume,
-    bgmLoop = bgmLoop,
-    bgmDuck = bgmDuck,
+    bgmPlayMode = bgmPlayMode,
 )

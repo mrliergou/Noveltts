@@ -96,13 +96,13 @@ object OnlinePack {
                 return value
             }
             PackVoice(id = "$provider:$code", name = v.str("name"), locale = locale, engineCode = provider,
-                code = code, param = remote, voiceName = remote, requiresNetwork = true, isOnline = true,
+                code = code, param = remote, isOnline = true,
                 speed = multiplier("rate", 0.25f..4f), pitch = multiplier("pitch", 0.25f..2f),
                 volume = multiplier("volume", 0f..1f), styles = styles, style = style)
         }
         return VoicePack(id = id, name = if ("name" in root) root.str("name") else id,
             version = rev.toString(), format = VoicePackFormat.ONLINE_YAML, voices = voices,
-            engines = listOf(PackEngine(provider, provider, "online", supported = true)), connection = connection)
+            engines = listOf(PackEngine(provider, provider, supported = true)), connection = connection)
     }
 
     internal fun checkedStyles(items: List<*>): List<String> {

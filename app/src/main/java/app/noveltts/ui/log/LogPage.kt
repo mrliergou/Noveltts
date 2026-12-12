@@ -4,7 +4,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,10 +15,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -98,10 +97,10 @@ internal fun Level.icon(): AppIcon = when (this) {
     Level.ERROR -> AppIcon.ERROR
 }
 
-private enum class LevelFilter(val title: String) {
-    ALL("全部"),
-    WARN("警告"),
-    ERROR("错误"),
+private enum class LevelFilter {
+    ALL,
+    WARN,
+    ERROR,
 }
 
 /** 把日志列表序列化成纯文本，供剪贴板与文件导出共用。 */
@@ -199,13 +198,17 @@ fun LogPage(onBack: () -> Unit = {}) {
         val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.getDefault()).format(Date())
         pendingExport = buildLogText(filtered, timeFormat)
         pendingCount = filtered.size
-        exportLauncher.launch("noveltts-diagnostics-$stamp.txt")
+        runCatching { exportLauncher.launch("noveltts-diagnostics-$stamp.txt") }.onFailure { error ->
+            pendingExport = null
+            statusLine = "无法打开文件选择器：${error.message ?: "设备不支持"}"
+        }
     }
 
     Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .safeDrawingPadding()
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -231,6 +234,31 @@ fun LogPage(onBack: () -> Unit = {}) {
                     text = "${filtered.size}/${entries.size} 条",
                     style = MaterialTheme.typography.labelSmall,
                     color = Muted,
+                )
+            }
+
+            var verbosity by remember {
+                mutableStateOf(
+                    app.noveltts.engine.LogVerbosity.fromStorage(
+                        app.noveltts.data.settings.SettingsStore(context).logVerbosity,
+                    ),
+                )
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = "日志记录模式（详细模式最多保留 2000 条内存 / 12 MB 磁盘，适合长时间排障）",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Muted,
+                )
+                FilterChipRow(
+                    options = app.noveltts.engine.LogVerbosity.entries.map { it to it.label },
+                    selected = verbosity,
+                    onSelect = { selected ->
+                        verbosity = selected
+                        app.noveltts.data.settings.SettingsStore(context).logVerbosity = selected.name
+                        DiagnosticsLog.setVerbosity(selected)
+                        statusLine = "已切换为「${selected.label}」日志模式"
+                    },
                 )
             }
 
@@ -373,8 +401,11 @@ fun LogPage(onBack: () -> Unit = {}) {
                         .weight(1f),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    itemsIndexed(filtered) { index, entry ->
-                        val key = "${entry.timeMillis}|$index"
+                    itemsIndexed(
+                        items = filtered,
+                        key = { index, entry -> "${entry.timeMillis}|${entry.level.ordinal}|${entry.category.ordinal}|${entry.message.hashCode()}|$index" },
+                    ) { _, entry ->
+                        val key = "${entry.timeMillis}|${entry.level.ordinal}|${entry.category.ordinal}|${entry.message}|${entry.detail.orEmpty()}"
                         LogRow(
                             entry = entry,
                             timeFormat = timeFormat,

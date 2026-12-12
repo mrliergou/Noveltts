@@ -11,8 +11,6 @@ enum class VoicePackFormat {
 data class PackEngine(
     val code: String,
     val name: String,
-    val type: String = "inner",
-    val note: String = "",
     val supported: Boolean = code == "edgetts" || code == "microsoft",
 )
 
@@ -20,21 +18,16 @@ data class PackVoice(
     val id: String,
     val name: String,
     val locale: String = "zh-CN",
-    val engine: String? = null,
-    val voiceName: String? = null,
-    val requiresNetwork: Boolean = false,
     val engineCode: String? = null,
     val code: String = id,
-    val param: String = voiceName.orEmpty(),
+    val param: String = "",
     val gender: Int = -1,
-    val isOnline: Boolean = requiresNetwork,
+    val isOnline: Boolean = false,
     val sampleRate: Int = 24_000,
     val speed: Float = 1f,
     val pitch: Float = 1f,
     val volume: Float = 1f,
     val description: String = "",
-    val note: String = "",
-    val avatar: String = "",
     val styles: List<String> = emptyList(),
     val style: String? = null,
 )

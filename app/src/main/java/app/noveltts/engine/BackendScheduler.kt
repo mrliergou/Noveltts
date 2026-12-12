@@ -59,7 +59,11 @@ class BackendScheduler(private val limit: Int = 2, private val queueLimit: Int =
                 val result = start(callback)
                 handle.set(result)
                 if (ended.get()) handle.getAndSet(null)?.cancel()
-            } catch (error: Exception) { callback.onError(SynthesisError.SYNTHESIS_FAILED, error.message) }
+            } catch (error: Throwable) {
+                val code = if (error is OutOfMemoryError) SynthesisError.RESOURCE_LIMIT else SynthesisError.SYNTHESIS_FAILED
+                callback.onError(code, error.message)
+                if (error is Error && error !is OutOfMemoryError) throw error
+            }
         }
         private fun finish(callback: () -> Unit) {
             if (!ended.compareAndSet(false, true)) return

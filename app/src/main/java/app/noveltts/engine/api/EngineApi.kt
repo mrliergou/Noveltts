@@ -45,7 +45,6 @@ interface SynthesisHandle {
 
 /** 引擎层错误码，与 [android.speech.tts.TextToSpeech] 的错误码语义保持接近。 */
 object SynthesisError {
-    const val INIT_FAILED = -1
     const val NOT_READY = -2
     const val BAD_REQUEST = -3
     const val SYNTHESIS_FAILED = -4

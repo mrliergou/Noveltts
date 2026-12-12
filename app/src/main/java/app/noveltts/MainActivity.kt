@@ -8,8 +8,11 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import app.noveltts.engine.DiagnosticsLog
 import app.noveltts.ui.AppSection
 import app.noveltts.ui.MainViewModel
@@ -29,7 +32,6 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         volumeControlStream = android.media.AudioManager.STREAM_MUSIC
-        app.noveltts.data.backup.ConfigurationRecovery.recover(this)
         Log.i(TAG, "onCreate action=${intent?.action}")
         openRequest = savedInstanceState?.getString("pendingOpen")
         pendingPackUrl = savedInstanceState?.getString(STATE_PACK_URL)
@@ -45,8 +47,13 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
-            val state by viewModel.uiState.collectAsStateWithLifecycle()
-            NovelTtsTheme(themeMode = state.themeMode, themeColor = state.themeColor) {
+            val themeFlow = remember(viewModel) {
+                viewModel.uiState.map { it.themeMode to it.themeColor }.distinctUntilChanged()
+            }
+            val theme by themeFlow.collectAsStateWithLifecycle(
+                initialValue = viewModel.uiState.value.let { it.themeMode to it.themeColor },
+            )
+            NovelTtsTheme(themeMode = theme.first, themeColor = theme.second) {
                 NovelTtsScreen(
                     viewModel = viewModel,
                     onOpenSystemSpeechSettings = ::openSystemSpeechSettings,

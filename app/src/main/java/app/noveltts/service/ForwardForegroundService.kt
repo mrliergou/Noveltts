@@ -40,11 +40,13 @@ class ForwardForegroundService : Service() {
         scope.launch {
             while (true) {
                 delay(1000)
-                val current = ForwardController.state.value
-                if (current.running) {
-                    ForwardController.publish(current.copy(running = server.isRunning,
-                        error = server.lastError, activeRequests = server.activeRequests, queuedRequests = server.queuedRequests))
-                    if (!server.isRunning) { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf() }
+                commandsLock.withLock {
+                    val current = ForwardController.state.value
+                    if (current.running && !current.applying) {
+                        ForwardController.publish(current.copy(running = server.isRunning,
+                            error = server.lastError, activeRequests = server.activeRequests, queuedRequests = server.queuedRequests))
+                        if (!server.isRunning) { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf() }
+                    }
                 }
             }
         }
@@ -61,32 +63,38 @@ class ForwardForegroundService : Service() {
                 if (intent?.action == ACTION_STOP) it.copy(enabled = false) else it
             }, persist = intent?.action == ACTION_STOP)
         scope.launch {
-            commandsLock.withLock {
-                command.lock.withLock commandLock@ {
-                if (command.cancelled) {
-                    if (!server.isRunning) { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(startId) }
-                    return@commandLock
+            try {
+                commandsLock.withLock {
+                    command.lock.withLock commandLock@ {
+                    if (command.cancelled) {
+                        if (!server.isRunning) { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(startId) }
+                        return@commandLock
+                    }
+                    val previous = server.runningConfig
+                    val result = runCatching {
+                        val config = command.config
+                        config.validationError()?.let { error(it) }
+                        if (config.enabled) check(server.start(config)) { server.lastError ?: "服务未开始监听" }
+                        else server.stop()
+                        if (command.persist) SettingsStore(this@ForwardForegroundService).commitForward(config)
+                        ForwardRuntimeState(config.enabled, server.isRunning, false, host = config.host, port = config.port)
+                    }
+                    if (result.isFailure) {
+                        val message = result.exceptionOrNull()?.message ?: "配置应用失败"
+                        if (previous != null) server.start(previous) else server.stop()
+                        ForwardController.publish(ForwardRuntimeState(command.config.enabled, server.isRunning,
+                            error = message, host = previous?.host.orEmpty(), port = previous?.port ?: 0))
+                    } else ForwardController.publish(result.getOrThrow())
+                    command.result.complete(result)
+                    if (!server.isRunning) {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf(startId)
+                    } else promote()
+                    }
                 }
-                val previous = server.runningConfig
-                val result = runCatching {
-                    val config = command.config
-                    config.validationError()?.let { error(it) }
-                    if (config.enabled) check(server.start(config)) { server.lastError ?: "服务未开始监听" }
-                    else server.stop()
-                    if (command.persist) SettingsStore(this@ForwardForegroundService).commitForward(config)
-                    ForwardRuntimeState(config.enabled, server.isRunning, false, host = config.host, port = config.port)
-                }
-                if (result.isFailure) {
-                    val message = result.exceptionOrNull()?.message ?: "配置应用失败"
-                    if (previous != null) server.start(previous) else server.stop()
-                    ForwardController.publish(ForwardRuntimeState(command.config.enabled, server.isRunning,
-                        error = message, host = previous?.host.orEmpty(), port = previous?.port ?: 0))
-                } else ForwardController.publish(result.getOrThrow())
-                command.result.complete(result)
-                if (!server.isRunning) {
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf(startId)
-                } else promote()
+            } finally {
+                if (!command.result.isCompleted) {
+                    command.result.complete(Result.failure(IllegalStateException("转发服务已停止")))
                 }
             }
         }

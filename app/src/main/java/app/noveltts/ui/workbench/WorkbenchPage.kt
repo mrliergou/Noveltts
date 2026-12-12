@@ -17,7 +17,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -75,13 +74,17 @@ fun WorkbenchPage(state: MainUiState, viewModel: MainViewModel) {
     )
     val rolesEditable = state.rolesLoadError == null
     var sheetRole by rememberSaveable { mutableStateOf<BuiltInRole?>(null) }
-    val voiceNames = remember(state.voices) { state.voices.associate { it.systemName to it.displayName } }
+    val voiceNames = remember(state.voices) {
+        state.voices.associate { it.systemName to app.noveltts.data.voicepack.VoiceLocaleCuration.displayLabel(it) }
+    }
     var onlyUncertain by rememberSaveable { mutableStateOf(false) }
     var showBookPicker by rememberSaveable { mutableStateOf(false) }
     val activeBook = state.bookLibrary.activeBook
-    val uncertainCount = state.preview.count { it.uncertain }
+    val uncertainCount = remember(state.preview) { state.preview.count { it.uncertain } }
     // 不确定的片段清零后筛选自动关闭，避免列表空着又没有恢复入口，也避免下次悄悄只显示一部分。
-    if (onlyUncertain && uncertainCount == 0 && !state.previewBusy) onlyUncertain = false
+    LaunchedEffect(uncertainCount, state.previewBusy) {
+        if (onlyUncertain && uncertainCount == 0 && !state.previewBusy) onlyUncertain = false
+    }
     val showOnlyUncertain = onlyUncertain && uncertainCount > 0
     val voiceLabel: (String?) -> String = { id ->
         if (id.isNullOrBlank()) "未选择" else voiceNames[id] ?: "音色不可用"

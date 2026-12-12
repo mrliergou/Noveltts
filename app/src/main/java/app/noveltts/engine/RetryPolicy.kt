@@ -42,7 +42,6 @@ data class RetryPolicy(
 fun isTransient(code: Int): Boolean = when (code) {
     SynthesisError.NETWORK_FAILED,
     SynthesisError.SYNTHESIS_FAILED,
-    SynthesisError.INIT_FAILED,
     -> true
     in 500..599, 408 -> true
     else -> false

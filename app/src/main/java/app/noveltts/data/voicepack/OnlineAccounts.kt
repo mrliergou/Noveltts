@@ -18,9 +18,11 @@ class OnlineAccounts(context: Context) {
     private fun slot(packId: String, connection: OnlineConnection) = "$packId|${connection.auth}|${connection.origin}"
 
     fun stamp(packId: String, connection: OnlineConnection): String? {
-        if (connection.auth == "device-code") return record(packId, connection)?.takeIf {
-            it.optString("refresh").isNotBlank() || it.getLong("expires") > System.currentTimeMillis()
-        }?.getString("session")
+        if (connection.auth == "device-code") return runCatching {
+            record(packId, connection)?.takeIf {
+                it.optString("refresh").isNotBlank() || it.optLong("expires", 0L) > System.currentTimeMillis()
+            }?.optString("session")?.takeIf { it.isNotBlank() }
+        }.getOrNull()
         return secrets.encryptedValue(slot(packId, connection))?.sha256Hex()
     }
 
@@ -34,7 +36,7 @@ class OnlineAccounts(context: Context) {
         credential(voice.packId, requireNotNull(voice.connection), voice.accountStamp)
 
     private fun record(packId: String, c: OnlineConnection) =
-        read(packId, c)?.let { org.json.JSONObject(it) }
+        read(packId, c)?.let { runCatching { org.json.JSONObject(it) }.getOrNull() }
 
     fun renew(voice: VoiceDescriptor, rejected: String): String? =
         credential(voice.packId, requireNotNull(voice.connection), voice.accountStamp, rejected)

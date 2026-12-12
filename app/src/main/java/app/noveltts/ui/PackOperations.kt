@@ -37,6 +37,10 @@ internal class PackOperations(
     private val packDecision = java.util.concurrent.atomic.AtomicReference<PackDecision?>(null)
     fun close() { packDecision.getAndSet(null)?.ready?.countDown() }
     fun importPack(uri: Uri) {
+        if (_uiState.value.packBusyId != null) {
+            _uiState.update { it.copy(packStatus = "正在处理另一个语音包，请完成后重新导入") }
+            return
+        }
         val resolver = application.contentResolver
         updatePackBusy(PACK_BUSY_IMPORT, "正在导入语音包…")
         scope.launch {
@@ -58,6 +62,7 @@ internal class PackOperations(
     }
 
     fun refreshCatalog() {
+        if (_uiState.value.packBusyId != null) return
         val url = _uiState.value.catalogUrl.trim()
         if (url.isEmpty()) {
             _uiState.update { it.copy(packStatus = "请先填写在线目录地址") }
@@ -157,7 +162,7 @@ internal class PackOperations(
         val preview = rulesRepository.withConfigurationLock {
             PackUpdatePreview.from(
                 candidate, previous,
-                roles = loadRules { rulesRepository.loadRoles() }.getOrNull()?.items,
+                roles = runCatching { rulesRepository.loadRoles() }.getOrNull()?.items,
                 books = runCatching { bookRepository.load() }.getOrNull(),
                 profiles = runCatching { ReadingProfiles.decode(preferences.getString(ReadingProfiles.KEY, null)) }.getOrNull(),
                 defaults = listOf(settings.narratorVoice, settings.dialogueVoice, settings.systemVoice),
@@ -224,14 +229,6 @@ internal class PackOperations(
     private fun updatePackBusy(id: String, status: String) {
         _uiState.update { it.copy(packBusyId = id, packProgress = -1, packStatus = status) }
     }
-
-    private fun <T> loadRules(load: () -> RuleSet<T>): Result<RuleSet<T>> =
-        try {
-            Result.success(load())
-        } catch (error: RulesStoreException) {
-            Log.w(TAG, "rules load failed", error)
-            Result.failure(error)
-        }
 
     private companion object {
         const val TAG = "PackOperations"

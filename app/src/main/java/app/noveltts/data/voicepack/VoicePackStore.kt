@@ -56,7 +56,8 @@ class VoicePackStore(context: Context) {
             val dir = directoryOf(id)
             if (!dir.isDirectory) return@synchronized false
             val revision = readMetadata(dir)?.optString("contentRevision").orEmpty()
-            (revision.ifBlank { readPack(dir).contentRevision }) == expected
+            val actual = revision.ifBlank { runCatching { readPack(dir).contentRevision }.getOrNull().orEmpty() }
+            actual.isNotEmpty() && actual == expected
         }
     }
 

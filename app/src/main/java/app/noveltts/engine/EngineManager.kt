@@ -97,7 +97,7 @@ private fun defaultEngineAdapters(
     context: Context,
     settings: SettingsStore,
 ): List<EngineAdapter> = listOf(
-    EdgeTtsEngine(context, settings),
+    EdgeTtsEngine(settings),
     MicrosoftEmbeddedEngine(settings),
     app.noveltts.engine.online.OnlineEngineAdapter(context, app.noveltts.data.voicepack.OnlinePack.MIMO),
     app.noveltts.engine.online.OnlineEngineAdapter(context, app.noveltts.data.voicepack.OnlinePack.BAIDU),

@@ -19,8 +19,11 @@ internal class CacheOperations(
 
     fun refreshCacheUsage() {
         scope.launch {
-            val usage = withContext(Dispatchers.IO) { CacheManager.stats(cacheDirectory()) }
-            _uiState.update { it.copy(cacheBytes = usage.bytes, cacheFileCount = usage.fileCount, cacheHits = AudioCache.metrics(File(cacheDirectory(), AudioCache.DIR_NAME)).hits, cacheMisses = AudioCache.metrics(File(cacheDirectory(), AudioCache.DIR_NAME)).misses) }
+            val (usage, metrics) = withContext(Dispatchers.IO) {
+                val root = cacheDirectory()
+                CacheManager.stats(root) to AudioCache.metrics(File(root, AudioCache.DIR_NAME))
+            }
+            _uiState.update { it.copy(cacheBytes = usage.bytes, cacheFileCount = usage.fileCount, cacheHits = metrics.hits, cacheMisses = metrics.misses) }
         }
     }
 

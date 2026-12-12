@@ -63,8 +63,6 @@ object OriginalPackParser {
             PackEngine(
                 code = engine.code,
                 name = engine.name,
-                type = engine.type,
-                note = engine.note,
                 supported = engine.supported || aispeech || baidu,
             )
         }
@@ -74,8 +72,6 @@ object OriginalPackParser {
                 id = "${voice.engineCode}:${voice.code}",
                 name = voice.name,
                 locale = voice.locale,
-                voiceName = voice.code,
-                requiresNetwork = voice.isOnline,
                 engineCode = voice.engineCode,
                 code = voice.code,
                 param = voice.param,
@@ -86,8 +82,6 @@ object OriginalPackParser {
                 pitch = voice.pitch,
                 volume = voice.volume,
                 description = voice.description,
-                note = voice.note,
-                avatar = voice.avatar,
             )
         }
 

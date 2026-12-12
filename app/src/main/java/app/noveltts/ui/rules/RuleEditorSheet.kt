@@ -25,7 +25,6 @@ import androidx.compose.material3.MaterialTheme
 import app.noveltts.ui.common.AppModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -65,10 +64,11 @@ import app.noveltts.ui.common.AppIcon
 import app.noveltts.ui.common.AppIconGlyph
 import app.noveltts.ui.common.Badge
 import app.noveltts.ui.common.FilterChipRow
+import app.noveltts.ui.settings.ToggleSettingRow
 import app.noveltts.ui.theme.Accent
 import app.noveltts.ui.theme.Ink
 import app.noveltts.ui.theme.Muted
-import java.util.UUID
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /** 编辑目标：新建（rule 为 null）或编辑既有规则；groupId 是新建时的默认分组。 */
@@ -134,6 +134,7 @@ internal fun RuleEditorSheet(
 ) {
     var dirty by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
+    var flushPendingDraft by remember { mutableStateOf<(() -> Unit)?>(null) }
     DisposableEffect(Unit) { onDispose { onStopPreview() } }
     var confirmClose by remember { mutableStateOf(false) }
     val requestDismiss = { if (!saving) { if (dirty) confirmClose = true else { onStopPreview(); onDiscardDraft(); onDismiss() } } }
@@ -159,6 +160,7 @@ internal fun RuleEditorSheet(
                     onPreviewVoice = onPreviewVoice,
                     onStopPreview = onStopPreview,
                     onDraftChange = onRoleDraftChange,
+                    onRegisterFlush = { flushPendingDraft = it },
                     onDirtyChange = { dirty = it },
                     onSavingChange = { saving = it },
                     genderHints = genderHints,
@@ -171,6 +173,7 @@ internal fun RuleEditorSheet(
                     onSave = onSaveReplacement,
                     onTest = onTestReplacement,
                     onDraftChange = onReplacementDraftChange,
+                    onRegisterFlush = { flushPendingDraft = it },
                     onDirtyChange = { dirty = it },
                     onSavingChange = { saving = it },
                 )
@@ -180,7 +183,7 @@ internal fun RuleEditorSheet(
     if (confirmClose) AlertDialog(
         onDismissRequest = { confirmClose = false }, title = { Text("保留未保存的修改？") },
         text = { Text("草稿已保存，可以下次继续编辑。也可以放弃这次修改。") },
-        confirmButton = { TextButton(onClick = { onStopPreview(); onDismiss() }) { Text("保留草稿并关闭") } },
+        confirmButton = { TextButton(onClick = { flushPendingDraft?.invoke(); onStopPreview(); onDismiss() }) { Text("保留草稿并关闭") } },
         dismissButton = { TextButton(onClick = { onDiscardDraft(); onStopPreview(); onDismiss() }) { Text("放弃修改") } })
 }
 
@@ -195,6 +198,7 @@ private fun RoleEditor(
     onPreviewVoice: (VoiceDescriptor) -> Unit,
     onStopPreview: () -> Unit,
     onDraftChange: (RoleRule, String, Map<String, String>, RoleRule?) -> Unit,
+    onRegisterFlush: (() -> Unit) -> Unit,
     onDirtyChange: (Boolean) -> Unit,
     onSavingChange: (Boolean) -> Unit,
     genderHints: GenderHintSet = GenderHintSet(),
@@ -246,9 +250,13 @@ private fun RoleEditor(
         contextChars = contextChars.toIntOrNull()?.coerceIn(1, 2000) ?: 200,
         speechRate = RuleDrafts.finiteMultiplier(speechRate), speechPitch = RuleDrafts.finiteMultiplier(speechPitch),
         speechVolume = RuleDrafts.finiteMultiplier(speechVolume))
-    LaunchedEffect(draft, newGroupName, fields) {
+    val isDirty = target.restoredDraft || draft != base || newGroupName != target.draftGroupName || fields != initialFields
+    LaunchedEffect(isDirty) { onDirtyChange(isDirty) }
+    LaunchedEffect(draft, newGroupName, fields, isDirty) {
+        onRegisterFlush { if (isDirty) onDraftChange(draft, newGroupName, fields, target.expected) }
+        if (!isDirty) return@LaunchedEffect
+        delay(250)
         onDraftChange(draft, newGroupName, fields, target.expected)
-        onDirtyChange(target.restoredDraft || draft != base || newGroupName != target.draftGroupName || fields != initialFields)
     }
 
     var regexError by remember { mutableStateOf<String?>("正在校验…") }
@@ -408,7 +416,7 @@ private fun RoleEditor(
                 }
             }
             if (matchScope != RoleMatchScope.AUTO) {
-                LabeledSwitch("仅匹配对话", onlyDialogue) { onlyDialogue = it }
+                ToggleSettingRow("仅匹配对话", onlyDialogue, { onlyDialogue = it })
             }
             ChoiceField("匹配范围", matchScope.name, listOf(
                 RoleMatchScope.AUTO.name to "自动（看引号前后是谁在说）",
@@ -424,7 +432,7 @@ private fun RoleEditor(
             else if (matchScope != RoleMatchScope.SEGMENT) OutlinedTextField(value = contextChars,
                 onValueChange = { contextChars = it.filter(Char::isDigit).take(4) },
                 label = { Text("上下文长度（1–2000 字）") }, modifier = Modifier.fillMaxWidth())
-            LabeledSwitch("启用", enabled) { enabled = it }
+            ToggleSettingRow("启用", enabled, { enabled = it })
             TextButton(onClick = { advanced = !advanced }) { Text(if (advanced) "收起高级" else "高级") }
             if (advanced) {
                 OutlinedTextField(value = speechRate, onValueChange = { speechRate = it },
@@ -445,38 +453,22 @@ private fun RoleEditor(
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
-            HorizontalDivider()
-            OutlinedTextField(
-                value = testInput,
-                onValueChange = { testInput = it },
-                label = { Text("全局规则测试（不含本书人物）") },
-                minLines = 2,
-                modifier = Modifier.fillMaxWidth(),
+            RuleDraftTestSection(
+                label = "全局规则测试（不含本书人物）",
+                testInput = testInput,
+                onTestInputChange = { testInput = it },
+                testOutput = testOutput,
+                testing = testing,
+                testAll = testAll,
+                onTestAllChange = { testAll = it },
+                onRunTest = {
+                    scope.launch {
+                        testing = true
+                        testOutput = runCatching { onTest(testInput, draft, testAll) }.getOrElse { it.message.orEmpty() }
+                        testing = false
+                    }
+                },
             )
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                TextButton(onClick = { scope.launch { testing = true
-                    testOutput = runCatching { onTest(testInput, draft, testAll) }.getOrElse { it.message.orEmpty() }
-                    testing = false } }, enabled = testInput.isNotBlank() && !testing) {
-                    AppIconGlyph(AppIcon.PLAY, size = 18.dp)
-                    Spacer(Modifier.width(4.dp))
-                    Text(if (testing) "测试中…" else "测试草稿")
-                }
-            }
-            if (testOutput.isNotBlank()) {
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        text = testOutput,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Ink,
-                        modifier = Modifier.padding(10.dp),
-                    )
-                }
-            }
-            LabeledSwitch("放入全部规则后测试", testAll) { testAll = it }
             saveError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             Spacer(Modifier.heightIn(min = 4.dp))
         }
@@ -519,6 +511,7 @@ private fun ReplacementEditor(
     onSave: suspend (ReplacementRule, RuleGroup?) -> Boolean,
     onTest: suspend (String, ReplacementRule, Boolean) -> String,
     onDraftChange: (ReplacementRule, String, Map<String, String>, ReplacementRule?) -> Unit,
+    onRegisterFlush: (() -> Unit) -> Unit,
     onDirtyChange: (Boolean) -> Unit,
     onSavingChange: (Boolean) -> Unit,
 ) {
@@ -546,9 +539,13 @@ private fun ReplacementEditor(
     val draft = base.copy(name = name.trim(), find = find, replaceWith = replaceWith, isRegex = isRegex,
         enabled = enabled, groupId = groupId, sortIndex = sortIndex.toIntOrNull() ?: 0,
         scope = replacementScope, targetRoleId = targetRoleId)
-    LaunchedEffect(draft, newGroupName, fields) {
+    val isDirty = target.restoredDraft || draft != base || newGroupName != target.draftGroupName || fields != initialFields
+    LaunchedEffect(isDirty) { onDirtyChange(isDirty) }
+    LaunchedEffect(draft, newGroupName, fields, isDirty) {
+        onRegisterFlush { if (isDirty) onDraftChange(draft, newGroupName, fields, target.expected) }
+        if (!isDirty) return@LaunchedEffect
+        delay(250)
         onDraftChange(draft, newGroupName, fields, target.expected)
-        onDirtyChange(target.restoredDraft || draft != base || newGroupName != target.draftGroupName || fields != initialFields)
     }
 
     var regexError by remember { mutableStateOf<String?>("正在校验…") }
@@ -607,7 +604,7 @@ private fun ReplacementEditor(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
-            LabeledSwitch("使用正则", isRegex) { isRegex = it }
+            ToggleSettingRow("使用正则", isRegex, { isRegex = it })
             ChoiceField("作用范围", replacementScope.name, listOf(ReplacementScope.ALL.name to "全文",
                 ReplacementScope.NARRATION.name to "旁白", ReplacementScope.DIALOGUE.name to "对话",
                 ReplacementScope.ROLE.name to "指定角色")) { replacementScope = ReplacementScope.valueOf(it) }
@@ -623,39 +620,23 @@ private fun ReplacementEditor(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
-            LabeledSwitch("启用", enabled) { enabled = it }
-            HorizontalDivider()
-            OutlinedTextField(
-                value = testInput,
-                onValueChange = { testInput = it },
-                label = { Text("测试文本（当前草稿）") },
-                minLines = 2,
-                modifier = Modifier.fillMaxWidth(),
+            ToggleSettingRow("启用", enabled, { enabled = it })
+            RuleDraftTestSection(
+                label = "测试文本（当前草稿）",
+                testInput = testInput,
+                onTestInputChange = { testInput = it },
+                testOutput = testOutput,
+                testing = testing,
+                testAll = testAll,
+                onTestAllChange = { testAll = it },
+                onRunTest = {
+                    scope.launch {
+                        testing = true
+                        testOutput = runCatching { onTest(testInput, draft, testAll) }.getOrElse { it.message.orEmpty() }
+                        testing = false
+                    }
+                },
             )
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                TextButton(onClick = { scope.launch { testing = true
-                    testOutput = runCatching { onTest(testInput, draft, testAll) }.getOrElse { it.message.orEmpty() }
-                    testing = false } }, enabled = testInput.isNotBlank() && !testing) {
-                    AppIconGlyph(AppIcon.PLAY, size = 18.dp)
-                    Spacer(Modifier.width(4.dp))
-                    Text(if (testing) "测试中…" else "测试草稿")
-                }
-            }
-            if (testOutput.isNotBlank()) {
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        text = testOutput,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Ink,
-                        modifier = Modifier.padding(10.dp),
-                    )
-                }
-            }
-            LabeledSwitch("放入全部规则后测试", testAll) { testAll = it }
             saveError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             Spacer(Modifier.heightIn(min = 4.dp))
         }
@@ -748,15 +729,45 @@ private fun EditorFooter(
     }
 }
 @Composable
-private fun LabeledSwitch(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(text = label, style = MaterialTheme.typography.bodyMedium, color = Ink, modifier = Modifier.weight(1f))
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+private fun RuleDraftTestSection(
+    label: String,
+    testInput: String,
+    onTestInputChange: (String) -> Unit,
+    testOutput: String,
+    testing: Boolean,
+    testAll: Boolean,
+    onTestAllChange: (Boolean) -> Unit,
+    onRunTest: () -> Unit,
+) {
+    HorizontalDivider()
+    OutlinedTextField(
+        value = testInput,
+        onValueChange = onTestInputChange,
+        label = { Text(label) },
+        minLines = 2,
+        modifier = Modifier.fillMaxWidth(),
+    )
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+        TextButton(onClick = onRunTest, enabled = testInput.isNotBlank() && !testing) {
+            AppIconGlyph(AppIcon.PLAY, size = 18.dp)
+            Spacer(Modifier.width(4.dp))
+            Text(if (testing) "测试中…" else "测试草稿")
+        }
     }
+    if (testOutput.isNotBlank()) {
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(
+                text = testOutput,
+                style = MaterialTheme.typography.bodySmall,
+                color = Ink,
+                modifier = Modifier.padding(10.dp),
+            )
+        }
+    }
+    ToggleSettingRow("放入全部规则后测试", testAll, onTestAllChange)
 }
 

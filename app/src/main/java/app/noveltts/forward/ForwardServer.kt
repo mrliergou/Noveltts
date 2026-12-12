@@ -44,9 +44,9 @@ class ForwardServer(context: Context) {
     private val app = context.applicationContext
     private val settings = SettingsStore(app)
     private val lock = Any()
-    private var socket: ServerSocket? = null
-    private var acceptThread: Thread? = null
-    private var queue: ForwardRequestQueue? = null
+    @Volatile private var socket: ServerSocket? = null
+    @Volatile private var acceptThread: Thread? = null
+    @Volatile private var queue: ForwardRequestQueue? = null
     private var requestDeadlines: ScheduledThreadPoolExecutor? = null
     private val clients = ConcurrentHashMap<Socket, ForwardRequestContext>()
     private var engineBackend: EngineForwardBackend? = null
@@ -206,19 +206,31 @@ internal class EngineForwardBackend(context: Context, private val settings: Sett
     ): ForwardAudio {
         context.ensureActive()
         val prepareStarted = System.nanoTime()
-        val (snapshot, config) = rules.withConfigurationLock {
+        val (snapshot, config, rolesDigest) = rules.withConfigurationLock {
             val config = settings.synthesisSnapshot()
             val available = voices()
             val requested = voiceId?.takeIf { it.isNotBlank() }
             if (requested != null && available.none { it.systemName == requested && it.usable })
                 throw ForwardHttpException(400, "unknown_voice", "请求音色不存在或不可用")
-            val snapshot = try { SynthesisPlanBuilder.Snapshot(text,
-                config.builtInRoles.withVoices(requested ?: config.narratorVoice, config.dialogueVoice), rules.loadRoles(), rules.loadReplacements(), config.punctuationFilter,
-                available, config.maxSegmentChars, config.unattributedPolicy,
-                books.prepare(available.filter { it.usable }.mapTo(HashSet()) { it.systemName },
-                    available.associate { it.systemName to it.gender }, rules.loadGenderHints()).activeBook) }
+            val (loadedRoles, activeBook, snapshot) = try {
+                val rolesSet = rules.loadRoles()
+                val book = books.prepare(available.filter { it.usable }.mapTo(HashSet()) { it.systemName },
+                    available.associate { it.systemName to it.gender }, rules.loadGenderHints()).activeBook
+                val digest = app.noveltts.domain.DialogueSessionMemory.rolesDigest(rolesSet)
+                val carryover = if (config.unattributedPolicy == app.noveltts.domain.UnattributedPolicy.INHERIT) {
+                    app.noveltts.domain.DialogueSessionMemory.peek(
+                        scope = "http",
+                        bookId = book?.id.orEmpty(),
+                        bookRevision = book?.revision.orEmpty(),
+                        rolesDigest = digest,
+                    )
+                } else null
+                Triple(digest, book, SynthesisPlanBuilder.Snapshot(text,
+                    config.builtInRoles.withVoices(requested ?: config.narratorVoice, config.dialogueVoice), rolesSet, rules.loadReplacements(), config.punctuationFilter,
+                    available, config.maxSegmentChars, config.unattributedPolicy, book, carryover))
+            }
             catch (_: Exception) { throw ForwardHttpException(503, "rules_unavailable", "规则无法读取，请在应用内恢复配置") }
-            snapshot to config
+            Triple(snapshot, config, loadedRoles)
         }
         val plan = try { snapshot.build() }
         catch (error: app.noveltts.domain.PipelineLimitException) { throw ForwardHttpException(400, "rules_limit", error.message ?: "规则处理失败") }
@@ -235,9 +247,24 @@ internal class EngineForwardBackend(context: Context, private val settings: Sett
         context.attach(handle)
         return try { collector.await(context).also {
             context.ensureActive()
-            val usable = voices().filter { it.usable }.associate { it.systemName to it.gender }
-            val hints = runCatching { rules.loadGenderHints() }.getOrDefault(app.noveltts.domain.GenderHintSet())
-            books.recordCompletedCandidates(snapshot.book, snapshot.text, usable.keys, usable, hints)
+            val updatedBook = if (snapshot.book?.discoverCharacters == true) {
+                val usable = voices().filter { it.usable }.associate { it.systemName to it.gender }
+                val hints = runCatching { rules.loadGenderHints() }.getOrDefault(app.noveltts.domain.GenderHintSet())
+                val globalNames = runCatching { app.noveltts.domain.RoleAliases.activeGlobalNames(rules.loadRoles()) }.getOrDefault(emptySet())
+                books.recordCompletedCandidates(snapshot.book, snapshot.text, usable.keys, usable, hints, globalNames)?.activeBook
+            } else null
+            val effectiveBook = updatedBook?.takeIf { it.id == snapshot.book?.id } ?: snapshot.book
+            if (config.unattributedPolicy == app.noveltts.domain.UnattributedPolicy.INHERIT) {
+                app.noveltts.domain.DialogueSessionMemory.commit(
+                    scope = "http",
+                    bookId = effectiveBook?.id.orEmpty(),
+                    bookRevision = effectiveBook?.revision.orEmpty(),
+                    rolesDigest = rolesDigest,
+                    carryover = plan.pipeline.nextCarryover,
+                )
+            } else {
+                app.noveltts.domain.DialogueSessionMemory.clear("http")
+            }
         } }
         catch (error: Exception) { handle.cancel(); throw error }
     }

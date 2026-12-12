@@ -92,6 +92,9 @@ private fun BookCharactersPage(state: MainUiState, viewModel: MainViewModel) {
     val characters = remember(book?.characters, query) {
         book?.characters.orEmpty().filter { person -> person.names.any { it.contains(query.trim(), ignoreCase = true) } }
     }
+    val usableVoiceIds = remember(state.voices) {
+        state.voices.filter { it.usable }.mapTo(HashSet()) { it.systemName }
+    }
 
     fun openEditor(kind: String, source: BookRoleProfile? = null, character: BookCharacter? = null, initialCandidateName: String = "") {
         editorKind = kind
@@ -161,8 +164,10 @@ private fun BookCharactersPage(state: MainUiState, viewModel: MainViewModel) {
         }
         if (book != null && state.booksLoadError == null) {
             item(key = "rule-boundary") {
-                val narratorName = state.voices.firstOrNull { it.systemName == state.builtInRoles.narrator.voiceId }?.displayName ?: "未选（兜底）"
-                val dialogueName = state.voices.firstOrNull { it.systemName == state.builtInRoles.dialogue.voiceId }?.displayName ?: "跟随旁白"
+                val narratorName = state.voices.firstOrNull { it.systemName == state.builtInRoles.narrator.voiceId }
+                    ?.let(app.noveltts.data.voicepack.VoiceLocaleCuration::displayLabel) ?: "未选（兜底）"
+                val dialogueName = state.voices.firstOrNull { it.systemName == state.builtInRoles.dialogue.voiceId }
+                    ?.let(app.noveltts.data.voicepack.VoiceLocaleCuration::displayLabel) ?: "跟随旁白"
                 SectionCard {
                     Text("本书人物优先，全局角色跨书可用", style = MaterialTheme.typography.titleSmall)
                     Text(
@@ -213,11 +218,44 @@ private fun BookCharactersPage(state: MainUiState, viewModel: MainViewModel) {
                     }
                 }
             }
+            if (book.ignoredNames.isNotEmpty()) {
+                item(key = "ignored-pool") {
+                    SectionCard {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("忽略池 · ${book.ignoredNames.size} 个称呼", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                            TextButton({ viewModel.resetIgnoredBookNames(book) }, enabled = editable) { Text("清空") }
+                        }
+                        Text("忽略池中的词不会再次进入待确认或自动收录；点击可移出。", style = MaterialTheme.typography.bodySmall, color = Muted)
+                        androidx.compose.foundation.layout.FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            book.ignoredNames.forEach { ignored ->
+                                FilterChip(
+                                    selected = false,
+                                    enabled = editable,
+                                    onClick = { viewModel.removeIgnoredBookName(book, ignored) },
+                                    label = { Text("$ignored ×") },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
             item(key = "pool") {
                 SectionCard {
-                    val available = book.voicePool.count { id -> state.usableVoices.any { it.systemName == id } }
-                    val poolBoundCount = book.characters.count { it.voiceMode == BookVoiceMode.POOL }
-                    Text("声音池 · ${book.voicePool.size} 个音色", style = MaterialTheme.typography.titleMedium)
+                    val available = remember(book.voicePool, usableVoiceIds) {
+                        book.voicePool.count { it in usableVoiceIds }
+                    }
+                    val hiddenInPool = remember(book.voicePool, state.voices) {
+                        val hiddenIds = state.voices.filter { !it.userEnabled }.mapTo(HashSet()) { it.systemName }
+                        book.voicePool.count { it in hiddenIds }
+                    }
+                    val poolBoundCount = remember(book.characters) {
+                        book.characters.count { it.voiceMode == BookVoiceMode.POOL }
+                    }
+                    val hiddenHint = if (hiddenInPool > 0) " · 含 $hiddenInPool 个已隐藏" else ""
+                    Text("声音池 · ${book.voicePool.size} 个音色$hiddenHint", style = MaterialTheme.typography.titleMedium)
                     Text(if (available == 0) "尚无可分配音色，未绑定人物先用默认对话音色。"
                         else "$available 个可用 · 新人物自动固定分配，已绑定人物保持原音色。",
                         style = MaterialTheme.typography.bodySmall, color = Muted)
@@ -265,16 +303,8 @@ private fun BookCharactersPage(state: MainUiState, viewModel: MainViewModel) {
                                 style = MaterialTheme.typography.bodySmall, color = Muted)
                             Text(bindingLabel(character, state), style = MaterialTheme.typography.bodySmall)
                             val hint = state.bookCharacterHints[character.id]
-                            val effectivePreference = if (character.voicePreference != app.noveltts.domain.VoicePreference.UNSPECIFIED) {
-                                character.voicePreference
-                            } else hint?.preference ?: app.noveltts.domain.VoicePreference.UNSPECIFIED
-                            val preferenceText = when {
-                                character.voicePreference != app.noveltts.domain.VoicePreference.UNSPECIFIED ->
-                                    "配音偏好：${character.voicePreference.label} · 手动"
-                                hint != null -> "配音偏好：${hint.preference.label} · 规则建议"
-                                else -> "配音偏好：未指定"
-                            }
-                            Text(preferenceText, style = MaterialTheme.typography.bodySmall, color = Muted)
+                            val effectivePreference = effectiveVoicePreference(character.voicePreference, hint)
+                            Text(voicePreferenceLabel(character.voicePreference, hint), style = MaterialTheme.typography.bodySmall, color = Muted)
                             val comparedId = if (character.voiceMode == BookVoiceMode.DEFAULT) state.dialogueVoiceId else character.voiceId
                             voicePreferenceStatus(effectivePreference, listOf(comparedId), state.voices, includeNormal = false)?.let {
                                 Text(it, style = MaterialTheme.typography.bodySmall, color = Muted)
@@ -368,7 +398,7 @@ private fun BookCharactersPage(state: MainUiState, viewModel: MainViewModel) {
         val targetBook = if (editorKind == "new") BookRoleProfile(name = "新书籍")
         else state.bookLibrary.books.firstOrNull { it.id == editorBookId }
         if (targetBook == null) {
-            editorKind = ""
+            LaunchedEffect(editorKind, editorBookId) { editorKind = "" }
         } else {
             val originalCharacter = targetBook.characters.firstOrNull { it.id == editorCharacterId }
                 ?: candidateName.takeIf { it.isNotBlank() }?.let { BookCharacter(name = it) }

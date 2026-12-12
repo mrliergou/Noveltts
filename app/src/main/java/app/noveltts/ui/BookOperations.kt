@@ -94,11 +94,15 @@ internal class BookOperations(
         }
     }
 
-    suspend fun saveBookCharacter(expected: BookRoleProfile, character: BookCharacter): Result<Unit> = runBookAction {
+    suspend fun saveBookCharacter(
+        expected: BookRoleProfile,
+        character: BookCharacter,
+        resolvedCandidateName: String? = null,
+    ): Result<Unit> = runBookAction {
         rulesRepository.withConfigurationLock {
             val voices = usableBookVoices()
             bookRepository.saveCharacter(expected, character, voices.keys, voices, requireAvailablePoolSelection = true,
-                genderHints = rulesRepository.loadGenderHints())
+                genderHints = rulesRepository.loadGenderHints(), resolvedCandidateName = resolvedCandidateName)
         }
     }
 
@@ -123,6 +127,10 @@ internal class BookOperations(
 
     fun ignoreBookCandidate(expected: BookRoleProfile, name: String) = launchBookAction {
         bookRepository.ignoreCandidate(expected, name)
+    }
+
+    fun removeIgnoredBookName(expected: BookRoleProfile, name: String) = launchBookAction {
+        bookRepository.removeIgnoredName(expected, name)
     }
 
     fun resetIgnoredBookNames(expected: BookRoleProfile) = launchBookAction {

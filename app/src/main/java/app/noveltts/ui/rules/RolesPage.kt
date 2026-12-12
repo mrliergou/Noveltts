@@ -25,12 +25,12 @@ import app.noveltts.ui.MainViewModel
 import app.noveltts.ui.common.AppIcon
 import app.noveltts.ui.common.AppIconGlyph
 import app.noveltts.ui.common.Badge
-import app.noveltts.ui.common.label
+import app.noveltts.ui.common.effectiveVoicePreference
 import app.noveltts.ui.common.roleVoiceSummary
+import app.noveltts.ui.common.voicePreferenceLabel
 import app.noveltts.ui.common.voicePreferenceStatus
 import app.noveltts.data.voicepack.VoiceDescriptor
 import app.noveltts.domain.GenderHintMatch
-import app.noveltts.domain.VoicePreference
 import app.noveltts.ui.common.ConfirmDialog
 import app.noveltts.ui.common.SectionCard
 import app.noveltts.ui.theme.Accent
@@ -175,14 +175,8 @@ private fun RoleRowContent(rule: RoleRule, voices: List<VoiceDescriptor>, hint: 
         }
     }
     Text("当前声音：" + roleVoiceSummary(rule.voiceIds, rule.voiceSelectionMode, voices), style = MaterialTheme.typography.bodySmall)
-    val effectivePreference = if (rule.voicePreference != VoicePreference.UNSPECIFIED) rule.voicePreference
-    else hint?.preference ?: VoicePreference.UNSPECIFIED
-    val preferenceText = when {
-        rule.voicePreference != VoicePreference.UNSPECIFIED -> "配音偏好：${rule.voicePreference.label} · 手动"
-        hint != null -> "配音偏好：${hint.preference.label} · 规则建议"
-        else -> "配音偏好：未指定"
-    }
-    Text(preferenceText, style = MaterialTheme.typography.bodySmall, color = Muted)
+    val effectivePreference = effectiveVoicePreference(rule.voicePreference, hint)
+    Text(voicePreferenceLabel(rule.voicePreference, hint), style = MaterialTheme.typography.bodySmall, color = Muted)
     val active = if (rule.voiceSelectionMode == VoiceSelectionMode.ROUND_ROBIN) rule.voiceIds else rule.voiceIds.take(1)
     voicePreferenceStatus(effectivePreference, active, voices, includeNormal = false)?.let {
         Text(it, style = MaterialTheme.typography.bodySmall, color = Muted)

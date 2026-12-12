@@ -30,11 +30,25 @@ fun voiceGenderLabel(gender: Int): String = when (gender) {
     else -> "未标注"
 }
 
+fun effectiveVoicePreference(preference: VoicePreference, hint: GenderHintMatch?): VoicePreference =
+    if (preference != VoicePreference.UNSPECIFIED) preference else hint?.preference ?: VoicePreference.UNSPECIFIED
+
+fun voicePreferenceLabel(preference: VoicePreference, hint: GenderHintMatch?): String = when {
+    preference != VoicePreference.UNSPECIFIED -> "配音偏好：${preference.label} · 手动"
+    hint != null -> "配音偏好：${hint.preference.label} · 规则建议"
+    else -> "配音偏好：未指定"
+}
+
 fun voiceBindingText(id: String, voices: List<VoiceDescriptor>): String {
     if (id.isBlank()) return "暂未分配"
     val voice = voices.firstOrNull { it.systemName == id }
         ?: return "$id · 未标注 · 不可用"
-    return "${voice.displayName} · ${voiceGenderLabel(voice.gender)}" + if (voice.usable) "" else " · 不可用"
+    val stateSuffix = when {
+        voice.usable -> ""
+        !voice.userEnabled -> " · 已隐藏"
+        else -> " · 不可用"
+    }
+    return "${voice.displayName} · ${voiceGenderLabel(voice.gender)}$stateSuffix"
 }
 
 fun roleVoiceSummary(ids: List<String>, mode: VoiceSelectionMode, voices: List<VoiceDescriptor>): String {
@@ -42,7 +56,9 @@ fun roleVoiceSummary(ids: List<String>, mode: VoiceSelectionMode, voices: List<V
     if (mode != VoiceSelectionMode.ROUND_ROBIN || actual.size <= 1) return voiceBindingText(actual.firstOrNull().orEmpty(), voices)
     val byId = voices.associateBy { it.systemName }
     val genders = actual.groupingBy { voiceGenderLabel(byId[it]?.gender ?: -1) }.eachCount()
-    return "轮转 ${actual.size} 个声音 · " + genders.entries.joinToString(" / ") { "${it.key} ${it.value}" }
+    val hiddenCount = actual.count { byId[it]?.userEnabled == false }
+    val hiddenSuffix = if (hiddenCount > 0) "（含 $hiddenCount 个已隐藏）" else ""
+    return "轮转 ${actual.size} 个声音 · " + genders.entries.joinToString(" / ") { "${it.key} ${it.value}" } + hiddenSuffix
 }
 
 fun voicePreferenceStatus(
@@ -72,12 +88,8 @@ fun VoicePreferenceControls(
     enabled: Boolean = true,
     hint: GenderHintMatch? = null,
 ) {
-    val effective = if (preference != VoicePreference.UNSPECIFIED) preference else hint?.preference ?: VoicePreference.UNSPECIFIED
-    val title = when {
-        preference != VoicePreference.UNSPECIFIED -> "配音偏好：${preference.label} · 手动"
-        hint != null -> "配音偏好：${hint.preference.label} · 规则建议"
-        else -> "配音偏好：未指定"
-    }
+    val effective = effectiveVoicePreference(preference, hint)
+    val title = voicePreferenceLabel(preference, hint)
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(title, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))

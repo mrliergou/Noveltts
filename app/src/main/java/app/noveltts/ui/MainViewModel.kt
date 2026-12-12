@@ -14,8 +14,14 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import app.noveltts.audio.BgmPlayer
+import app.noveltts.audio.BgmCoordinator
+import app.noveltts.audio.BgmSafHelper
+import app.noveltts.data.config.BgmPlayMode
+import app.noveltts.data.config.BgmPlaylist
+import app.noveltts.data.config.BgmPlaylistRepository
+import app.noveltts.data.config.BgmTrack
 import app.noveltts.data.backup.BackupRestorePreview
 import app.noveltts.data.config.ReadingProfile
 import app.noveltts.domain.BookLibrary
@@ -68,6 +74,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val voiceOverrides get() = dependencies.overrides
     private val rulesRepository get() = dependencies.rules
     private val bookRepository get() = dependencies.books
+    private val bgmRepository by lazy { BgmPlaylistRepository(application) }
+    private val bgmMutex = kotlinx.coroutines.sync.Mutex()
     private val engines get() = dependencies.engines
     private val synthesizer get() = dependencies.synthesizer
 
@@ -80,6 +88,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _uiState = MutableStateFlow(MainUiState(startupLoading = true, appVersion = appVersionName))
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
+
+    init {
+        viewModelScope.launch {
+            BgmCoordinator.state.collect { bgmState ->
+                _uiState.update { it.copy(bgmPlayback = bgmState) }
+            }
+        }
+    }
 
     private val updateChecker by lazy {
         AppUpdateChecker(
@@ -187,13 +203,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     suspend fun updateBook(expected: BookRoleProfile, name: String, pool: List<String>): Result<Unit> = bookOperations.updateBook(expected, name, pool)
 
-    suspend fun saveBookCharacter(expected: BookRoleProfile, character: BookCharacter): Result<Unit> = bookOperations.saveBookCharacter(expected, character)
+    suspend fun saveBookCharacter(expected: BookRoleProfile, character: BookCharacter, resolvedCandidateName: String? = null): Result<Unit> =
+        bookOperations.saveBookCharacter(expected, character, resolvedCandidateName)
 
     suspend fun deleteBook(expected: BookRoleProfile): Result<Unit> = bookOperations.deleteBook(expected)
     fun setBookDiscovery(expected: BookRoleProfile, enabled: Boolean) = bookOperations.setBookDiscovery(expected, enabled)
     fun setBookAutoAdopt(expected: BookRoleProfile, enabled: Boolean) = bookOperations.setBookAutoAdopt(expected, enabled)
     fun reassignBookPoolCharacters(expected: BookRoleProfile) = bookOperations.reassignBookPoolCharacters(expected)
     fun ignoreBookCandidate(expected: BookRoleProfile, name: String) = bookOperations.ignoreBookCandidate(expected, name)
+    fun removeIgnoredBookName(expected: BookRoleProfile, name: String) = bookOperations.removeIgnoredBookName(expected, name)
     fun resetIgnoredBookNames(expected: BookRoleProfile) = bookOperations.resetIgnoredBookNames(expected)
     suspend fun deleteBookCharacter(expected: BookRoleProfile, id: String): Result<Unit> = bookOperations.deleteBookCharacter(expected, id)
     suspend fun mergeBookCharacters(expected: BookRoleProfile, source: String, target: String): Result<Unit> = bookOperations.mergeBookCharacters(expected, source, target)
@@ -228,19 +246,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val safe = (kotlin.math.round(value.coerceIn(SettingsStore.SOURCE_SPEED_RANGE) * 20f) / 20f)
         settings.packSpeedMultiplier = safe
         _uiState.update { it.copy(packSpeedMultiplier = safe) }
-        refreshAll()
+        refreshVoices()
     }
 
     fun updateOnlineServiceSpeedMultiplier(value: Float) {
         val safe = (kotlin.math.round(value.coerceIn(SettingsStore.SOURCE_SPEED_RANGE) * 20f) / 20f)
         settings.onlineServiceSpeedMultiplier = safe
         _uiState.update { it.copy(onlineServiceSpeedMultiplier = safe) }
-        refreshAll()
+        refreshVoices()
     }
 
-    fun updateBuiltInRole(role: BuiltInRole, settings: RolePlaybackSettings) {
+    suspend fun updateBuiltInRole(role: BuiltInRole, settings: RolePlaybackSettings) {
         val saved = settings.normalized()
-        this.settings.commitBuiltInRole(role, saved)
+        withContext(Dispatchers.IO) { this@MainViewModel.settings.commitBuiltInRole(role, saved) }
         _uiState.update { it.copy(builtInRoles = it.builtInRoles.with(role, saved)) }
         refreshPreview()
     }
@@ -249,9 +267,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * 只改倍率、保留已保存的音色：界面上的音色可能是原音色暂不可用时的回落值，
      * 不能因为用户调了语速就把回落值写成新的选择。
      */
-    fun updateBuiltInMultipliers(role: BuiltInRole, rate: Float, pitch: Float, volume: Float) {
-        val saved = settings.builtInRoles()[role].copy(rate = rate, pitch = pitch, volume = volume).normalized()
-        settings.commitBuiltInRole(role, saved)
+    suspend fun updateBuiltInMultipliers(role: BuiltInRole, rate: Float, pitch: Float, volume: Float) {
+        val saved = withContext(Dispatchers.IO) {
+            settings.withConfigurationLock {
+                val next = settings.builtInRoles()[role].copy(rate = rate, pitch = pitch, volume = volume).normalized()
+                settings.commitBuiltInRole(role, next)
+                next
+            }
+        }
         _uiState.update { it.copy(builtInRoles = it.builtInRoles.with(role, saved.copy(voiceId = it.builtInRoles[role].voiceId))) }
         refreshPreview()
     }
@@ -283,19 +306,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setLicense(value: String) {
-        runCatching { settings.setLicense(value) }.onFailure { error ->
-            _uiState.update { it.copy(statusMessage = "许可证未保存：${error.message}") }; return
-        }
-        VoicePackEvents.notifyChanged(getApplication())
-        refreshAll()
-        _uiState.update {
-            it.copy(
-                statusMessage = if (value.isBlank()) {
-                    "已清除 Embedded Speech 许可证。"
-                } else {
-                    "许可证已加密保存，离线音色重新扫描完成。"
-                },
-            )
+        viewModelScope.launch {
+            val saved = withContext(Dispatchers.IO) { runCatching { settings.setLicense(value) } }
+            saved.onFailure { error ->
+                _uiState.update { it.copy(statusMessage = "许可证未保存：${error.message}") }
+                return@launch
+            }
+            VoicePackEvents.notifyChanged(getApplication())
+            refreshVoices()
+            _uiState.update {
+                it.copy(
+                    statusMessage = if (value.isBlank()) {
+                        "已清除 Embedded Speech 许可证。"
+                    } else {
+                        "许可证已加密保存，离线音色重新扫描完成。"
+                    },
+                )
+            }
         }
     }
 
@@ -329,10 +356,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             themeColor = app.noveltts.data.settings.ThemeColor.DEFAULT) }
     }
 
+    private val keepAwakeMutex = kotlinx.coroutines.sync.Mutex()
+
     fun setKeepAwake(enabled: Boolean) {
-        settings.keepAwake = enabled
         _uiState.update { it.copy(keepAwake = enabled) }
-        if (PlaybackSession.activeCount() > 0) getApplication<Application>().startForegroundService(Intent(getApplication(), app.noveltts.service.PlaybackForegroundService::class.java))
+        viewModelScope.launch {
+            keepAwakeMutex.withLock {
+                val target = _uiState.value.keepAwake
+                val result = withContext(Dispatchers.IO) {
+                    runCatching { settings.keepAwake = target }
+                }
+                result.onFailure { error ->
+                    val persisted = withContext(Dispatchers.IO) { runCatching { settings.keepAwake }.getOrDefault(false) }
+                    _uiState.update { it.copy(keepAwake = persisted, statusMessage = "锁屏持续朗读设置未保存：${error.message}") }
+                }
+            }
+        }
     }
 
     fun clearRecentText() {
@@ -444,6 +483,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val effectiveRoles = roles?.getOrNull()?.items ?: _uiState.value.roles
             val bookHints = computeBookHints(effectiveLibrary, activeGenderHints)
             val roleHints = computeRoleHints(effectiveRoles, activeGenderHints)
+            val bgmPlaylist = runCatching { bgmRepository.load(legacyUri = settings.legacyBgmUri()) }.getOrDefault(BgmPlaylist())
+            val bgmMissing = BgmSafHelper.missingPermissionUris(getApplication(), bgmPlaylist)
             _uiState.update {
                 it.copy(
                     recoveryWarning = app.noveltts.data.backup.ConfigurationRecovery.lastError,
@@ -485,9 +526,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     cacheMaxMb = settings.cacheMaxMb,
                     bgmEnabled = settings.bgmEnabled,
                     bgmVolume = settings.bgmVolume,
-                    bgmLoop = settings.bgmLoop,
-                    bgmDuck = settings.bgmDuck,
-                    bgmUri = settings.bgmUri,
+                    bgmPlayMode = BgmPlayMode.fromStorage(settings.bgmPlayMode),
+                    bgmTracks = bgmPlaylist.tracks,
+                    bgmFolders = bgmPlaylist.folders,
+                    bgmMissingPermissionUris = bgmMissing,
+                    chapterSfxEnabled = settings.chapterSfxEnabled,
+                    chapterSfxPreset = app.noveltts.audio.ChapterSfxPreset.fromStorage(settings.chapterSfxPreset),
+                    chapterSfxVolume = settings.chapterSfxVolume,
+                    chapterSfxHasCustom = app.noveltts.audio.ChapterSfx.customFile(getApplication()).isFile,
                     forwardEnabled = settings.forwardEnabled,
                     forwardPort = settings.forwardPort,
                     forwardBind = settings.forwardBind,
@@ -500,6 +546,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             true
         }
         if (!refreshed) return
+        app.noveltts.engine.DiagnosticsLog.setVerbosity(
+            app.noveltts.engine.LogVerbosity.fromStorage(settings.logVerbosity),
+        )
+        syncBgmCoordinator()
         _uiState.update { it.copy(startupLoading = false, startupError = null) }
         initialLoad.complete(Unit)
         refreshPreview()
@@ -722,7 +772,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             setter = { settings.bgmEnabled = it },
             render = { state, v -> state.copy(bgmEnabled = v) },
         )
-        refreshBgm()
+        syncBgmCoordinator()
     }
 
     fun setBgmVolume(value: Int) {
@@ -732,52 +782,250 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             setter = { settings.bgmVolume = it },
             render = { state, v -> state.copy(bgmVolume = v) },
         )
-        refreshBgm()
+        syncBgmCoordinator()
     }
 
-    fun setBgmLoop(enabled: Boolean) {
+    fun setBgmPlayMode(mode: BgmPlayMode) {
+        settings.bgmPlayMode = mode.name
+        _uiState.update { it.copy(bgmPlayMode = mode) }
+        syncBgmCoordinator()
+    }
+
+    fun setChapterSfxEnabled(enabled: Boolean) {
         saveBoolSetting(
             value = enabled,
-            setter = { settings.bgmLoop = it },
-            render = { state, v -> state.copy(bgmLoop = v) },
+            setter = { settings.chapterSfxEnabled = it },
+            render = { state, v -> state.copy(chapterSfxEnabled = v) },
         )
-        refreshBgm()
     }
 
-    fun setBgmDuck(enabled: Boolean) {
-        saveBoolSetting(
-            value = enabled,
-            setter = { settings.bgmDuck = it },
-            render = { state, v -> state.copy(bgmDuck = v) },
-        )
-        refreshBgm()
+    fun setChapterSfxPreset(preset: app.noveltts.audio.ChapterSfxPreset) {
+        settings.chapterSfxPreset = preset.name
+        _uiState.update { it.copy(chapterSfxPreset = preset) }
     }
 
-    /** 记住 SAF 选中的音频文件；拿不到持久授权时仍然保存 URI，只是重启后可能失效。 */
-    fun setBgmUri(uri: Uri) {
-        runCatching {
-            getApplication<Application>().contentResolver
-                .takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }.onFailure {
-            _uiState.update { it.copy(statusMessage = "背景音乐已选择，但无法保留文件权限，重启后可能需要重新选择") }
+    fun setChapterSfxVolume(value: Int) {
+        saveIntSetting(
+            value = value,
+            range = SettingsStore.CHAPTER_SFX_VOLUME_RANGE,
+            setter = { settings.chapterSfxVolume = it },
+            render = { state, v -> state.copy(chapterSfxVolume = v) },
+        )
+    }
+
+    fun importChapterSfxAudio(uri: Uri) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { app.noveltts.audio.ChapterSfx.importCustomAudio(getApplication(), uri) }
+            }
+            result.onSuccess {
+                settings.chapterSfxPreset = app.noveltts.audio.ChapterSfxPreset.CUSTOM.name
+                _uiState.update {
+                    it.copy(
+                        chapterSfxPreset = app.noveltts.audio.ChapterSfxPreset.CUSTOM,
+                        chapterSfxHasCustom = true,
+                        statusMessage = "已导入自定义切章音效（最长保留 3 秒）",
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(statusMessage = "切章音效导入失败：${err.message ?: err.javaClass.simpleName}") }
+            }
         }
-        val text = uri.toString()
-        settings.bgmUri = text
-        _uiState.update { it.copy(bgmUri = text) }
-        refreshBgm()
     }
 
-    fun clearBgmUri() {
-        settings.bgmUri = ""
-        _uiState.update { it.copy(bgmUri = "") }
-        refreshBgm()
+    fun previewChapterSfx() {
+        val state = _uiState.value
+        val custom = app.noveltts.audio.ChapterSfx.customFile(getApplication())
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                app.noveltts.audio.ChapterSfx.previewSync(state.chapterSfxPreset, state.chapterSfxVolume, custom)
+            }
+        }
     }
 
-    /** 背景音乐文件显示名；未选择时返回空串。 */
-    fun bgmFileName(): String {
-        val uri = _uiState.value.bgmUri
-        if (uri.isBlank()) return ""
-        return Uri.parse(uri).lastPathSegment?.substringAfterLast('/') ?: uri.takeLast(24)
+    fun addBgmFiles(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            bgmMutex.withLock {
+                val result = withContext(Dispatchers.IO) { BgmSafHelper.importFiles(getApplication(), uris) }
+                val current = _uiState.value
+                val merged = mergeBgmPlaylist(
+                    existing = BgmPlaylist(current.bgmTracks, current.bgmFolders),
+                    incomingTracks = result.tracks,
+                    incomingFolder = null,
+                )
+                persistBgmPlaylist(merged, autoEnable = current.bgmTracks.isEmpty() && merged.tracks.isNotEmpty(), notice = result.warning)
+            }
+        }
+    }
+
+    fun addBgmFolder(treeUri: Uri) {
+        viewModelScope.launch {
+            bgmMutex.withLock {
+                val result = withContext(Dispatchers.IO) { BgmSafHelper.importFolder(getApplication(), treeUri) }
+                if (result.folder == null && result.tracks.isEmpty()) {
+                    result.warning?.let { msg -> _uiState.update { it.copy(statusMessage = msg) } }
+                    return@withLock
+                }
+                val current = _uiState.value
+                val merged = mergeBgmPlaylist(
+                    existing = BgmPlaylist(current.bgmTracks, current.bgmFolders),
+                    incomingTracks = result.tracks,
+                    incomingFolder = result.folder,
+                )
+                val addedCount = merged.tracks.size - current.bgmTracks.size
+                val notice = result.warning ?: "已从文件夹添加 $addedCount 首背景音乐"
+                persistBgmPlaylist(merged, autoEnable = current.bgmTracks.isEmpty() && merged.tracks.isNotEmpty(), notice = notice)
+            }
+        }
+    }
+
+    fun refreshBgmFolders() {
+        viewModelScope.launch {
+            bgmMutex.withLock {
+                val current = _uiState.value
+                if (current.bgmFolders.isEmpty()) return@withLock
+                val (updated, warning) = withContext(Dispatchers.IO) {
+                    val app = getApplication<Application>()
+                    val existingByUri = current.bgmTracks.associateBy { it.uri }
+                    val standalone = current.bgmTracks.filter { it.treeUri == null }
+                    val scanned = ArrayList<BgmTrack>()
+                    val failedFolders = ArrayList<String>()
+                    for (folder in current.bgmFolders) {
+                        runCatching { BgmSafHelper.scanFolder(app, Uri.parse(folder.uri)) }
+                            .onSuccess { list ->
+                                list.forEach { t ->
+                                    val prev = existingByUri[t.uri]
+                                    scanned.add(
+                                        if (prev != null) t.copy(id = prev.id, volumePercent = prev.volumePercent)
+                                        else t,
+                                    )
+                                }
+                            }
+                            .onFailure {
+                                // 扫描失败时保留该文件夹既有曲目与音量设置，避免临时权限失效清空列表。
+                                failedFolders.add(folder.displayName)
+                                scanned.addAll(current.bgmTracks.filter { it.treeUri == folder.uri })
+                            }
+                    }
+                    val playlist = BgmPlaylist(tracks = standalone + scanned, folders = current.bgmFolders)
+                    val msg = if (failedFolders.isNotEmpty()) {
+                        "以下文件夹缺少读取权限或无法访问：${failedFolders.joinToString("、")}，请重新授权"
+                    } else {
+                        "已刷新文件夹，当前共 ${playlist.tracks.size} 首背景音乐"
+                    }
+                    playlist to msg
+                }
+                persistBgmPlaylist(updated, autoEnable = false, notice = warning)
+            }
+        }
+    }
+
+    fun setBgmTrackVolume(trackId: String, volumePercent: Int) {
+        val clamped = volumePercent.coerceIn(BgmTrack.VOLUME_RANGE)
+        val current = _uiState.value
+        val updatedTracks = current.bgmTracks.map { if (it.id == trackId) it.copy(volumePercent = clamped) else it }
+        _uiState.update { it.copy(bgmTracks = updatedTracks) }
+        BgmCoordinator.syncConfig(getApplication(), current.bgmEnabled, current.bgmVolume, current.bgmPlayMode, updatedTracks)
+        viewModelScope.launch {
+            bgmMutex.withLock {
+                val latest = _uiState.value
+                withContext(Dispatchers.IO) {
+                    runCatching { bgmRepository.save(BgmPlaylist(latest.bgmTracks, latest.bgmFolders)) }
+                }.onFailure { error ->
+                    _uiState.update { it.copy(statusMessage = "背景音乐音量保存失败：${error.message ?: error.javaClass.simpleName}") }
+                }
+            }
+        }
+    }
+
+    fun removeBgmTrack(trackId: String) {
+        viewModelScope.launch {
+            bgmMutex.withLock {
+                val current = _uiState.value
+                val updated = BgmPlaylist(
+                    tracks = current.bgmTracks.filterNot { it.id == trackId },
+                    folders = current.bgmFolders,
+                )
+                persistBgmPlaylist(updated, autoEnable = false, notice = null)
+            }
+        }
+    }
+
+    fun clearBgmPlaylist() {
+        BgmCoordinator.stopPreview()
+        viewModelScope.launch {
+            bgmMutex.withLock {
+                persistBgmPlaylist(BgmPlaylist(), autoEnable = false, notice = "已清空背景音乐列表")
+            }
+        }
+    }
+
+    fun recheckBgmPermissions() {
+        val current = _uiState.value
+        val missing = BgmSafHelper.missingPermissionUris(getApplication(), BgmPlaylist(current.bgmTracks, current.bgmFolders))
+        _uiState.update { it.copy(bgmMissingPermissionUris = missing) }
+    }
+
+    fun toggleBgmPreview(trackId: String? = null) {
+        val bgmState = _uiState.value.bgmPlayback
+        if (bgmState.isPreview && (trackId == null || bgmState.currentTrackId == trackId)) {
+            BgmCoordinator.stopPreview()
+        } else {
+            BgmCoordinator.startPreview(getApplication(), trackId)
+        }
+    }
+
+    fun nextBgmTrack() = BgmCoordinator.nextTrack(getApplication())
+
+    fun previousBgmTrack() = BgmCoordinator.previousTrack(getApplication())
+
+    private fun mergeBgmPlaylist(
+        existing: BgmPlaylist,
+        incomingTracks: List<BgmTrack>,
+        incomingFolder: app.noveltts.data.config.BgmFolder?,
+    ): BgmPlaylist {
+        val byUri = LinkedHashMap<String, BgmTrack>()
+        existing.tracks.forEach { byUri[it.uri] = it }
+        incomingTracks.forEach { incoming ->
+            val prev = byUri[incoming.uri]
+            byUri[incoming.uri] = if (prev != null) {
+                incoming.copy(id = prev.id, volumePercent = prev.volumePercent)
+            } else {
+                incoming
+            }
+        }
+        val folders = if (incomingFolder == null) existing.folders
+        else (existing.folders.filterNot { it.uri == incomingFolder.uri } + incomingFolder)
+        return BgmPlaylist(tracks = byUri.values.toList(), folders = folders)
+    }
+
+    private suspend fun persistBgmPlaylist(playlist: BgmPlaylist, autoEnable: Boolean, notice: String?) {
+        val saved = withContext(Dispatchers.IO) { runCatching { bgmRepository.save(playlist) } }.getOrElse { error ->
+            _uiState.update { it.copy(statusMessage = "背景音乐列表保存失败：${error.message ?: error.javaClass.simpleName}") }
+            return
+        }
+        val missing = BgmSafHelper.missingPermissionUris(getApplication(), saved)
+        if (autoEnable && !settings.bgmEnabled) {
+            settings.bgmEnabled = true
+        }
+        val enabledNow = settings.bgmEnabled
+        _uiState.update { state ->
+            state.copy(
+                bgmEnabled = enabledNow,
+                bgmTracks = saved.tracks,
+                bgmFolders = saved.folders,
+                bgmMissingPermissionUris = missing,
+                statusMessage = notice ?: state.statusMessage,
+            )
+        }
+        BgmCoordinator.clearError()
+        BgmCoordinator.syncConfig(getApplication(), enabledNow, _uiState.value.bgmVolume, _uiState.value.bgmPlayMode, saved.tracks)
+    }
+
+    private fun syncBgmCoordinator() {
+        val state = _uiState.value
+        BgmCoordinator.syncConfig(getApplication(), state.bgmEnabled, state.bgmVolume, state.bgmPlayMode, state.bgmTracks)
     }
 
     suspend fun applyForwardConfig(config: ForwardConfig): Result<String> {
@@ -797,6 +1045,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     suspend fun saveVoiceOverride(id: String, draft: app.noveltts.data.voicepack.VoiceOverride,
         expected: app.noveltts.data.voicepack.VoiceOverride?): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching { voiceOverrides.save(id, draft, expected); VoicePackEvents.notifyChanged(getApplication()); refreshAll() }
+    }
+    suspend fun setVoicesVisible(ids: Collection<String>, visible: Boolean): Result<Int> = withContext(Dispatchers.IO) {
+        val unique = ids.filter { it.isNotBlank() }.distinct()
+        if (unique.isEmpty()) return@withContext Result.success(0)
+        runCatching {
+            voiceOverrides.saveBatch(unique.associateWith { visible })
+            VoicePackEvents.notifyChanged(getApplication())
+            refreshAll()
+            unique.size
+        }
     }
     fun recoverVoiceOverrides() {
         viewModelScope.launch {
@@ -897,12 +1155,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { transform(it, value) }
     }
 
-    /**
-     * 按当前设置刷新背景音乐：朗读中才播放，未启用/未选文件时停止。
-     *
-     * [BgmPlayer.play] 对同一个 uri 只更新参数、不重建播放器，所以设置项连续变化
-     * （例如拖动音量滑块）不会反复解码；换文件或停止后再次朗读才真正重建。
-     */
     fun checkAppUpdate() {
         if (_uiState.value.updateChecking) return
         val version = _uiState.value.appVersion
@@ -920,8 +1172,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
     }
-
-    private fun refreshBgm() = playback.refreshBgm()
 
     private companion object {
         const val TAG = "MainViewModel"

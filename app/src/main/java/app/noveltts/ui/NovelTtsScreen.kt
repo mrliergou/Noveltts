@@ -41,7 +41,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
@@ -59,7 +58,6 @@ import app.noveltts.ui.common.BackgroundNotificationPermission
 import app.noveltts.ui.common.MenuCloseIcon
 import app.noveltts.ui.log.LogEventBar
 import app.noveltts.ui.log.LogPage
-import app.noveltts.ui.packs.PacksPage
 import app.noveltts.ui.rules.ReplacementsPage
 import app.noveltts.ui.settings.SettingsPage
 import app.noveltts.ui.theme.Ink

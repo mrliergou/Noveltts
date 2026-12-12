@@ -302,14 +302,15 @@ private fun GenderHintRuleEditorContent(
         }
     }
 
-    val requestExit = {
+    val currentRequestExit by androidx.compose.runtime.rememberUpdatedState {
         if (!saving) {
             if (dirty) confirmDiscard = true else onBack()
         }
     }
+    val requestExit = { currentRequestExit() }
     val sheetState = rememberModalBottomSheetState(
         skipPartiallyExpanded = true,
-        confirmValueChange = { if (it == SheetValue.Hidden) { requestExit(); false } else true },
+        confirmValueChange = { if (it == SheetValue.Hidden) { currentRequestExit(); false } else true },
     )
 
     AppModalBottomSheet(onDismissRequest = requestExit, sheetState = sheetState) {

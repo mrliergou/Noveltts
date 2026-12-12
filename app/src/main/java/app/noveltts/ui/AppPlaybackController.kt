@@ -10,7 +10,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import app.noveltts.audio.BgmPlayer
+import app.noveltts.audio.BgmCoordinator
 import app.noveltts.domain.BookLibrary
 import app.noveltts.data.config.RulesImport
 import app.noveltts.data.settings.SettingsStore
@@ -51,7 +51,7 @@ internal class AppPlaybackController(
     private val preferences by lazy { app.noveltts.data.settings.AppPreferences.open(application) }
     private val readingPreferences by lazy { app.noveltts.data.settings.AppPreferences.open(application, app.noveltts.data.settings.AppPreferences.READING) }
     private val trackLock = Any()
-    private var playbackHandle: SynthesisHandle? = null
+    @Volatile private var playbackHandle: SynthesisHandle? = null
     private var audioTrack: AudioTrack? = null
     private val playbackGeneration = AtomicLong()
     private var playbackLease: AutoCloseable? = null
@@ -60,7 +60,6 @@ internal class AppPlaybackController(
     private data class ReadingSession(val state: ReadingRequest, val segments: List<PlannedSegment>, val restoredIndex: Int = 0)
     @Volatile private var readingSession: ReadingSession? = null
     @Volatile private var readingHadError = false
-    private var bgmPlayer: BgmPlayer? = null
     private val audioPolicyDelegate = lazy {
         app.noveltts.audio.PlaybackAudioPolicy(application, ::pause, ::resume, ::stop, ::previousSegment, ::nextSegment) {
             _uiState.value.isSpeaking && !_uiState.value.isPreview && readingSession != null
@@ -78,8 +77,7 @@ internal class AppPlaybackController(
     }
     fun close() {
         stopPlayback(updateState = false)
-        bgmPlayer?.release()
-        bgmPlayer = null
+        BgmCoordinator.stopPreview()
         readingWrites.close()
         if (audioPolicyDelegate.isInitialized()) audioPolicy.release()
     }
@@ -192,10 +190,19 @@ internal class AppPlaybackController(
             playbackFallbackReason = segments.first().segment.fallbackReason,
             completedSegments = if (isPreview) 0 else startIndex, totalSegments = total,
             playingSegmentIndex = segmentIndex, statusMessage = status, pipelineIssues = issues) }
-        refreshBgm()
         synthesizer.configure(RetryPolicy(maxAttemptsPerVoice = playbackState.maxRetryCount + 1),
             playbackState.silenceBetweenSegmentsMs, playbackState.requestTimeoutSec)
-        synthesizer.configureCache(playbackState.cacheEnabled, playbackState.cacheMaxMb)
+        synthesizer.configureChapterSfx(
+            enabled = settings.chapterSfxEnabled && !isPreview,
+            preset = app.noveltts.audio.ChapterSfxPreset.fromStorage(settings.chapterSfxPreset),
+            volumePercent = settings.chapterSfxVolume,
+            customFile = app.noveltts.audio.ChapterSfx.customFile(application),
+        )
+        // Update volatile cache flags synchronously before synthesize() captures Job.cacheEnabled; run disk eviction off main thread.
+        synthesizer.configureCache(playbackState.cacheEnabled, playbackState.cacheMaxMb, evictNow = false)
+        if (playbackState.cacheEnabled) {
+            scope.launch(Dispatchers.IO) { synthesizer.evictCacheIfNeeded() }
+        }
         playbackLease = PlaybackSession.open(application, segments.any { it.voice.isOnline || it.standbyVoice?.isOnline == true }) {
             if (generation == playbackGeneration.get()) stop()
         }
@@ -205,6 +212,8 @@ internal class AppPlaybackController(
                 statusMessage = "暂时无法获得音频焦点，请稍后继续朗读") }
             return
         }
+        // 获取音频焦点后再启动背景音乐；单段/音色试听不启动朗读伴播。
+        if (!isPreview) BgmCoordinator.setAppReading(application, true)
         val requestId = java.util.UUID.randomUUID().toString().take(8)
         val handle = synthesizer.synthesize(segments, sliderToRate(playbackState.speed),
             sliderToPitch(playbackState.pitch), sliderToVolume(playbackState.volume),
@@ -238,7 +247,7 @@ internal class AppPlaybackController(
                             else "正在播放第 $range/$total 段 · ${it.playbackVoiceName}") } }
                 }
                 override fun onPlaybackComplete(index: Int) {
-                    drainTrack(generation, writtenFrames.get())
+                    runCatching { drainTrack(generation, writtenFrames.get()) }
                     updatePlaybackState(generation) {
                     if (!isPreview) { readingIndex = (startIndex + index + 1).coerceAtMost(total - 1); saveReadingIndex() }
                     _uiState.update { it.copy(completedSegments = startIndex + index + 1,
@@ -294,8 +303,10 @@ internal class AppPlaybackController(
                         scope.launch {
                             // Observe playback separately: a successful write only means PCM was queued.
                             while (generation == playbackGeneration.get()) {
-                                if (synchronized(trackLock) { audioTrack !== track }) return@launch
-                                val played = runCatching { track.playbackHeadPosition.toLong() and 0xffffffffL }.getOrNull() ?: return@launch
+                                val played = synchronized(trackLock) {
+                                    if (audioTrack !== track) return@launch
+                                    runCatching { track.playbackHeadPosition.toLong() and 0xffffffffL }.getOrNull()
+                                } ?: return@launch
                                 if (played > 0) {
                                     app.noveltts.engine.DiagnosticsLog.debug(app.noveltts.engine.Category.SPEECH,
                                         "请求 $requestId 播放头首次推进", "elapsed=${(System.nanoTime() - playbackStarted) / 1_000_000}ms · observedFrames=$played")
@@ -319,17 +330,28 @@ internal class AppPlaybackController(
         }
 
     private fun drainTrack(generation: Long, writtenFrames: Long) {
-        val track = synchronized(trackLock) { audioTrack } ?: return
-        val remaining = writtenFrames - (runCatching { track.playbackHeadPosition.toLong() and 0xffffffffL }.getOrDefault(writtenFrames))
+        val initialHead = synchronized(trackLock) {
+            val track = audioTrack ?: return
+            runCatching { track.playbackHeadPosition.toLong() and 0xffffffffL }.getOrDefault(writtenFrames)
+        }
+        val remaining = writtenFrames - initialHead
         val deadline = android.os.SystemClock.elapsedRealtime() + remaining.coerceAtLeast(0) * 1000 / 24000 + 2500
         while (generation == playbackGeneration.get()) {
-            val played = runCatching { track.playbackHeadPosition.toLong() and 0xffffffffL }.getOrDefault(writtenFrames)
+            val played = synchronized(trackLock) {
+                val track = audioTrack ?: return
+                runCatching { track.playbackHeadPosition.toLong() and 0xffffffffL }.getOrDefault(writtenFrames)
+            }
             if (played >= writtenFrames) return
             if (android.os.SystemClock.elapsedRealtime() >= deadline) {
                 app.noveltts.engine.DiagnosticsLog.warn(app.noveltts.engine.Category.SPEECH, "音频播放头等待超时，继续下一段")
                 return
             }
-            Thread.sleep(12)
+            try {
+                Thread.sleep(12)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return
+            }
         }
     }
 
@@ -358,7 +380,8 @@ internal class AppPlaybackController(
             scope.launch(Dispatchers.IO) {
                 val usableIds = usableBookVoices()
                 val hints = runCatching { rulesRepository.loadGenderHints() }.getOrDefault(app.noveltts.domain.GenderHintSet())
-                bookRepository.recordCompletedCandidates(completedReading.book, completedReading.text, usableIds.keys, usableIds, hints)
+                val globalNames = runCatching { app.noveltts.domain.RoleAliases.activeGlobalNames(rulesRepository.loadRoles()) }.getOrDefault(emptySet())
+                bookRepository.recordCompletedCandidates(completedReading.book, completedReading.text, usableIds.keys, usableIds, hints, globalNames)
                 rulesRepository.withConfigurationLock {
                     runCatching { bookRepository.load() }.onSuccess { library -> onBooksLoaded(library) }
                 }
@@ -487,8 +510,8 @@ internal class AppPlaybackController(
             .put("speed", state.speed).put("pitch", state.pitch).put("volume", state.volume)
             .put("maxSegmentChars", state.maxSegmentChars).put("punctuationFilter", state.punctuationFilter)
             .put("silence", state.silenceBetweenSegmentsMs).put("retry", state.maxRetryCount).put("timeout", state.requestTimeoutSec)
-            .put("bgmEnabled", state.bgmEnabled).put("bgmUri", state.bgmUri).put("bgmVolume", state.bgmVolume)
-            .put("bgmLoop", state.bgmLoop).put("bgmDuck", state.bgmDuck)
+            .put("bgmEnabled", state.bgmEnabled).put("bgmVolume", state.bgmVolume)
+            .put("bgmPlayMode", state.bgmPlayMode.name)
             .put("cacheEnabled", state.cacheEnabled).put("cacheMaxMb", state.cacheMaxMb)
             .put("edgeEndpoint", state.edgeEndpoint)
             .put("segments", app.noveltts.data.config.ReadingSnapshot.encode(segments))
@@ -537,8 +560,8 @@ internal class AppPlaybackController(
             speed = root.optInt("speed", 50), pitch = root.optInt("pitch", 25), volume = root.optInt("volume", 50),
             maxSegmentChars = root.optInt("maxSegmentChars", 500), punctuationFilter = root.optBoolean("punctuationFilter", true),
             silenceBetweenSegmentsMs = root.optInt("silence", 80), maxRetryCount = root.optInt("retry", 1), requestTimeoutSec = root.optInt("timeout", 60),
-            bgmEnabled = root.optBoolean("bgmEnabled"), bgmUri = root.optString("bgmUri"), bgmVolume = root.optInt("bgmVolume", 30),
-            bgmLoop = root.optBoolean("bgmLoop", true), bgmDuck = root.optBoolean("bgmDuck", true),
+            bgmEnabled = root.optBoolean("bgmEnabled"), bgmVolume = root.optInt("bgmVolume", 30),
+            bgmPlayMode = app.noveltts.data.config.BgmPlayMode.fromStorage(root.optString("bgmPlayMode")),
             cacheEnabled = root.optBoolean("cacheEnabled", true), cacheMaxMb = root.optInt("cacheMaxMb", 100),
             edgeEndpoint = root.optString("edgeEndpoint", SettingsStore.DEFAULT_EDGE_ENDPOINT))
         val frozen = root.optJSONArray("segments")?.let {
@@ -604,26 +627,8 @@ internal class AppPlaybackController(
         }
     }
 
-    private fun bgm(): BgmPlayer =
-        bgmPlayer ?: BgmPlayer(application).also { bgmPlayer = it }
-
-    fun refreshBgm() {
-        val state = request()
-        if (!_uiState.value.isSpeaking || !state.bgmEnabled || state.bgmUri.isBlank()) {
-            bgmPlayer?.stop()
-            return
-        }
-        bgm().play(
-            uri = state.bgmUri,
-            volumePercent = state.bgmVolume,
-            loop = state.bgmLoop,
-            ducked = state.bgmDuck,
-        )
-    }
-
     private fun stopBgm() {
-        bgmPlayer?.duck(false)
-        bgmPlayer?.stop()
+        BgmCoordinator.setAppReading(application, false)
     }
 
     private fun releaseTrack() {

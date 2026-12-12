@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import app.noveltts.data.online.*
 import app.noveltts.data.voicepack.OnlineAccounts
 import app.noveltts.data.voicepack.VoicePackEvents
+import app.noveltts.domain.sha256Hex
 import app.noveltts.engine.online.ServiceDiscovery
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -78,12 +79,13 @@ class OnlineServicesViewModel(application: Application) : AndroidViewModel(appli
                     val connection = service.connection()
                     val key = accounts.read(service.id, connection)
                         ?: throw IllegalStateException("尚未保存 API Key，请先连接并保存")
-                    MimoBalanceClient.fetch(connection, key, timeoutSec = service.timeoutSec.coerceAtMost(30))
+                    val balance = MimoBalanceClient.fetch(connection, key, timeoutSec = service.timeoutSec.coerceAtMost(30))
+                    balance to key.sha256Hex().take(16)
                 }
             }
             result.fold(
-                onSuccess = { balance ->
-                    OnlineBudgetGuard.updateBalance(service.id, balance)
+                onSuccess = { (balance, stamp) ->
+                    OnlineBudgetGuard.updateBalance(service.id, balance, stamp)
                     state.update {
                         it.copy(
                             checkingBalanceId = null,
@@ -105,12 +107,22 @@ class OnlineServicesViewModel(application: Application) : AndroidViewModel(appli
     }
 
     fun resetDailyUsage(service: OnlineService) {
-        viewModelScope.launch(Dispatchers.IO) {
-            usageStore.resetToday(service.id)
-            val usage = usageStore.allToday()
-            withContext(Dispatchers.Main) {
-                state.update { it.copy(dailyUsage = usage, message = "已清零「${service.name}」今日用量计数") }
+        if (state.value.busy) return
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    usageStore.resetToday(service.id)
+                    usageStore.allToday()
+                }
             }
+            result.fold(
+                onSuccess = { usage ->
+                    state.update { it.copy(dailyUsage = usage, error = null, message = "已清零「${service.name}」今日用量计数") }
+                },
+                onFailure = { error ->
+                    state.update { it.copy(error = "清零今日用量失败：${error.message ?: "存储写入异常"}") }
+                },
+            )
         }
     }
 
@@ -184,6 +196,7 @@ class OnlineServicesViewModel(application: Application) : AndroidViewModel(appli
                 // Once the disk transaction starts, finish it and publish its result before allowing another edit.
                 val services = withContext(NonCancellable + Dispatchers.IO) {
                     store.save(saved, snapshot.expectedRevision) { commit -> accounts.withCredential(saved.id, saved.connection(), key, commit) }
+                    if (providedKey.isNotEmpty()) OnlineBudgetGuard.invalidate(saved.id)
                     VoicePackEvents.notifyChanged(getApplication())
                     store.load()
                 }

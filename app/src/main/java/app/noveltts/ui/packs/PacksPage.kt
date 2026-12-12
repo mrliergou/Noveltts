@@ -85,6 +85,7 @@ fun PacksPage(state: MainUiState, viewModel: MainViewModel, onImport: () -> Unit
     val unavailable = remember(state.voices) {
         state.voices.filter { !it.usable }.groupingBy { it.unusableReason ?: "未知原因" }.eachCount()
     }
+    val voicesByPack = remember(state.voices) { state.voices.groupBy { it.packId } }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -169,14 +170,17 @@ fun PacksPage(state: MainUiState, viewModel: MainViewModel, onImport: () -> Unit
             }
         } else {
             items(state.packs, key = { "pack:${it.id}" }) { pack ->
+                val packVoices = voicesByPack[pack.id].orEmpty()
+                val availableCount = remember(packVoices) { packVoices.count { it.usable } }
+                val costs = remember(packVoices) { packVoices.map { VoiceCosts.describe(it) }.distinct() }
                 PackCard(
                     pack = pack,
                     busy = state.packBusyId != null,
-                    browsableCount = state.voices.count { it.packId == pack.id },
-                    availableCount = state.voices.count { it.packId == pack.id && it.usable },
-                    costs = state.voices.filter { it.packId == pack.id }.map { VoiceCosts.describe(it) }.distinct(),
+                    availableCount = availableCount,
+                    costs = costs,
                     onOnline = { onlinePackId = pack.id },
                     onBrowse = { browsingPackId = pack.id },
+                    onRecheck = { viewModel.refreshVoices() },
                     onRemove = { pendingRemoval = pack },
                 )
             }
@@ -230,11 +234,11 @@ fun PacksPage(state: MainUiState, viewModel: MainViewModel, onImport: () -> Unit
 private fun PackCard(
     pack: VoicePack,
     busy: Boolean,
-    browsableCount: Int,
     availableCount: Int,
     costs: List<VoiceCostInfo>,
     onOnline: () -> Unit,
     onBrowse: () -> Unit,
+    onRecheck: () -> Unit,
     onRemove: () -> Unit,
 ) {
     var showMore by remember(pack.id) { mutableStateOf(false) }
@@ -293,6 +297,7 @@ private fun PackCard(
                                     showMore = false
                                     app.noveltts.data.voicepack.OnlineVoiceAccess.clear(pack.id)
                                     app.noveltts.data.voicepack.VoicePackEvents.notifyChanged(context)
+                                    onRecheck()
                                     onBrowse()
                                 },
                             )

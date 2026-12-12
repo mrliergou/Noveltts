@@ -13,8 +13,6 @@ import org.yaml.snakeyaml.constructor.SafeConstructor
 data class ParsedEngine(
     val code: String,
     val name: String,
-    val type: String,
-    val note: String,
 ) {
     val supported: Boolean get() = code == "edgetts" || code == "microsoft"
 }
@@ -31,8 +29,6 @@ data class ParsedVoice(
     val pitch: Float,
     val volume: Float,
     val description: String,
-    val note: String,
-    val avatar: String,
     val isOnline: Boolean,
 )
 
@@ -85,8 +81,6 @@ object PackYaml {
             ParsedEngine(
                 code = code,
                 name = meta?.string("name")?.ifBlank { code } ?: code,
-                type = meta?.string("type")?.ifBlank { "inner" } ?: "inner",
-                note = meta?.string("note").orEmpty(),
             )
         }
 
@@ -113,8 +107,6 @@ object PackYaml {
                             pitch = item.floatOrNull("pitch") ?: 1f,
                             volume = item.floatOrNull("volume") ?: 1f,
                             description = item.string("desc"),
-                            note = item.string("note"),
-                            avatar = item.string("avatar"),
                             isOnline = online,
                         ),
                     )

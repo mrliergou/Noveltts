@@ -76,7 +76,7 @@ class SecretStore(context: Context, preferencesName: String = PREFS) {
             .getOrNull()?.takeIf { it.isNotBlank() }?.also { value ->
                 DiagnosticsLog.registerSensitiveValue(value)
                 synchronized(decrypted) {
-                    if (decrypted.size >= 4) decrypted.clear()
+                    if (decrypted.size >= 16) decrypted.clear()
                     decrypted[packed] = value
                 }
             }
