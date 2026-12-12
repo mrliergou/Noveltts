@@ -54,6 +54,7 @@ Status: implemented
 按 MiMo、分段、缓存、预取、首段、并发检索活跃 proposed/implemented/rejected，核对 architecture 与 testing 分类：
 
 - [职责专项](../../rejected/architecture/2026-12-01-state-ownership-and-duplication.md)部分重叠并互链；本篇是实际等待反馈触发的专项，不使整套职责迁移自动开工。
+- [Edge 流式与规则缓存](2026-12-09-edge-streaming-and-rules-ipc-cache.md)部分重叠并互链；后者在保留本篇批次合并与系统 TTS 预取边界的前提下，进一步优化 Edge 连接复用、流式 MP3 解码与 `:rules` 规则缓存。
 - [真机分层验证](../testing/2026-12-01-device-pressure-and-playback-boundaries.md)部分重叠并互链；复用其真实入口与受控时序区分，本次具体反馈只重启相应预取/等待验证，不恢复已取消的全矩阵。
 - [声音参数](../feature/2026-12-02-sound-filter-budget-and-online-params.md)部分重叠并互链；保留本地语速与额度边界，流式处理不能忽略它们。
 - 后台加载笔记解决启动 IO 和续读写入，不等于合成提速；角色归属、共享筛选、Key 管理的命中是相关边界，不取代其决定。没有完全吸收的笔记或应拒绝的旧提案。

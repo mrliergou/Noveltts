@@ -35,7 +35,7 @@ Status: implemented
 
 ## Related decisions
 
-- 本篇书籍/全局互斥部分由[统一角色入口与跨书复用](../../implemented/architecture/2026-12-03-unified-role-workspace.md)的新决定取代；下文保留原决定及其验证范围，系统旁白、重配与自动加入决定继续有效。
+- 本篇书籍/全局互斥部分由[统一角色入口与跨书复用](../../implemented/architecture/2026-12-03-unified-role-workspace.md)的新决定取代；`autoAdoptCharacters` 自动加入门控由[角色识别与说话人归属引擎重构](2026-12-11-character-recognition-architecture-redesign.md)细化为两阶段分级证据转正；下文保留原决定及其验证范围，系统旁白、重配与回落不改绑决定继续有效。
 
 - [角色配置与预览收敛](../../rejected/architecture/2026-12-03-role-configuration-convergence.md)部分重叠：提出时沿用本篇隔离与绑定决定，其互斥入口方案现由上述统一角色决定部分取代；剩余替换预览调整未实施。本篇对 HTTP 显式音色与替换顺序的描述按源码校正，不表示修改协议或执行顺序。
 - [按书收集人物候选](../../implemented/feature/2026-12-01-book-character-candidates.md)部分重叠：本篇沿用其提取规则、忽略列表与版本检查，在其基础上增加可选的「自动加入人物并配音」开关（默认关闭，保留原待确认模式）；双方互链。

@@ -22,7 +22,7 @@ Status: implemented
 
 ## Existing decisions
 
-已检索活跃笔记的 MiMo、流式、超时、截止、PCM。与[短段合并和预取](2026-12-04-online-speech-latency.md)部分重叠，本篇承接其中的流式候选，保留其批次映射、缓存限制及第一批证据；与[声音参数](../feature/2026-12-02-sound-filter-budget-and-online-params.md)部分重叠，保留音调与账号额度语义。其他候选、Key 管理、MP3 修复及设备验证笔记不被取代，不归档旧篇。
+已检索活跃笔记的 MiMo、流式、超时、截止、PCM。与[短段合并和预取](2026-12-04-online-speech-latency.md)部分重叠，本篇承接其中的流式候选，保留其批次映射、缓存限制及第一批证据；与[Edge 流式与规则缓存](2026-12-09-edge-streaming-and-rules-ipc-cache.md)部分重叠，后者复用本篇 `Prepared.Growing` 增量 spool 与出声后不重放边界至 Edge（并保留非账号音频写缓存）；与[声音参数](../feature/2026-12-02-sound-filter-budget-and-online-params.md)部分重叠，保留音调与账号额度语义。其他候选、Key 管理、MP3 修复及设备验证笔记不被取代，不归档旧篇。
 
 ## Alternatives considered
 

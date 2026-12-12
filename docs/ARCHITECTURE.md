@@ -65,7 +65,7 @@ flowchart TD
     STORE --> REG
 ```
 
-三入口通过 `EntryDependencies.create` 独立持有设置、仓库、注册表与合成器并负责关闭，共享进程内配置锁、`:rules` 执行进程与 `BackendScheduler`；开始朗读时冻结规则与合成设置，仅 BGM 在应用内播放期实时响应调节。
+三入口通过 `EntryDependencies.create` 独立持有设置、仓库、注册表与合成器并负责关闭，共享进程内配置锁、`:rules` 执行进程与 `BackendScheduler`；开始朗读时冻结规则与合成设置，BGM 通过进程级 `BgmCoordinator` 在应用内与系统 TTS 播放期实时响应调节（HTTP 转发不混入）。
 
 ## 源码布局
 
@@ -75,28 +75,28 @@ flowchart TD
 | --- | --- | --- |
 | （根） | 入口与路由 | `MainActivity.kt`、`NovelTtsApplication.kt` |
 | `runtime` | 三入口依赖工厂与关闭 | `EntryDependencies.kt` |
-| `domain` | 纯 Kotlin 文本规划、归属、偏好/性别提示与校验 | `TextPipeline.kt`、`SpeakerAttribution.kt`、`SpeakerEvidence.kt`、`SynthesisPlanBuilder.kt`、`BookRoles.kt`、`CharacterDiscovery.kt`、`Rules.kt`、`VoicePreference.kt`、`GenderHintRules.kt`、`RuleValidation.kt`、`ReplacementBudget.kt`、`Hashes.kt` |
+| `domain` | 纯 Kotlin 文本规划、归属、偏好/性别提示与校验 | `TextPipeline.kt`、`SpeakerAttribution.kt`、`SpeakerEvidence.kt`、`SpeechCues.kt`、`DialogueSessionMemory.kt`、`SynthesisPlanBuilder.kt`、`BookRoles.kt`、`CharacterDiscovery.kt`、`Rules.kt`、`VoicePreference.kt`、`GenderHintRules.kt`、`RuleValidation.kt`、`ReplacementBudget.kt`、`Hashes.kt` |
 | `rules` | 非导出 `:rules` 子进程正则执行与白名单序列化 | `RulesProcessService.kt`、`RulesProcessClient.kt`、`RuleWire.kt` |
 | `engine` | 多段合成、并发调度、重试与诊断日志 | `MultiSegmentSynthesizer.kt`、`EngineManager.kt`、`BackendScheduler.kt`、`RetryPolicy.kt`、`DiagnosticsLog.kt` |
-| `engine.edge` | Edge Read Aloud 与 MP3 解码 | `EdgeTtsEngine.kt`、`EdgeGec.kt`、`EdgeFrames.kt`、`Mp3PcmDecoder.kt` |
-| `engine.online` | HTTPS/SSE 在线合成、本地 WSOLA 变速与目录 | `OnlineEngineAdapter.kt`、`MimoSpeech.kt`、`MimoStream.kt`、`PcmSpeedProcessor.kt`、`SpeakerDirectory.kt`、`DeviceAuthorization.kt` |
+| `engine.edge` | Edge Read Aloud 与流式 MP3 解码 | `EdgeTtsEngine.kt`、`EdgeGec.kt`、`EdgeFrames.kt`、`Mp3FrameFramer.kt`、`Mp3PcmDecoder.kt` |
+| `engine.online` | HTTPS/SSE 流式在线合成、连续 WAV 重采样、本地 WSOLA 变速与目录 | `OnlineEngineAdapter.kt`、`OnlineWav.kt`、`OnlineNetworkTiming.kt`、`BaiduSpeech.kt`、`MimoSpeech.kt`、`MimoStream.kt`、`PcmSpeedProcessor.kt`、`SpeakerDirectory.kt`、`DeviceAuthorization.kt` |
 | `engine.microsoft` | 微软 Embedded Speech 离线后端 | `MicrosoftEmbeddedEngine.kt` |
 | `engine.api` | 后端契约、24 kHz PCM/WAV/SSML 工具与预算 | `EngineApi.kt`、`PcmAudio.kt`、`ResourceBudget.kt` |
 | `data` | JSON 深度/空串校验与原子写盘 | `JsonInput.kt`、`JsonStrings.kt`、`AtomicFiles.kt` |
 | `data.voicepack` | 双 YAML / `online.yaml` 解析、包内许可证与注册表 | `VoicePackStore.kt`、`OriginalPackParser.kt`、`PackYaml.kt`、`OnlinePack.kt`、`PackInput.kt`、`VoiceRegistry.kt`、`VoiceOverrides.kt` |
 | `data.online` / `ui.online` | 独立在线服务配置、余额/每日限额守卫与界面 | `OnlineService.kt`、`OnlineServiceStore.kt`、`OnlineUsageGuard.kt`、`OnlineServicesViewModel.kt`、`OnlineServicesPage.kt` |
-| `data.config` | 规则、按书人物、替换/角色导入冲突、草稿与续读 | `RulesRepository.kt`、`RuleJsonCodec.kt`、`BookRolesRepository.kt`、`BookLibraryJson.kt`、`RuleMutations.kt`、`RulesImport.kt`、`ReplacementImport.kt`、`ReplacementConflicts.kt`、`ReadingSnapshot.kt` |
+| `data.config` | 规则、按书人物、BGM 歌单、替换/角色导入冲突、草稿与续读 | `RulesRepository.kt`、`RuleJsonCodec.kt`、`BookRolesRepository.kt`、`BookLibraryJson.kt`、`BgmModels.kt`、`BgmPlaylistRepository.kt`、`RuleMutations.kt`、`RulesImport.kt`、`ReplacementImport.kt`、`ReplacementConflicts.kt`、`ReadingSnapshot.kt` |
 | `data.settings` | 偏好与 Keystore 加密凭据 | `SettingsStore.kt`、`SecretStore.kt` |
 | `data.backup` | 应用备份（schema 2）与跨文件恢复事务 | `BackupManager.kt`、`BackupSettings.kt`、`RestoreTransaction.kt` |
 | `data.cache` | 音频缓存与活动文件引用保护 | `AudioCache.kt`、`CacheManager.kt`、`ActiveAudioFiles.kt` |
 | `data.update` | 手动检查 GitHub 正式版 Release 与版本比较 | `AppUpdateChecker.kt` |
 | `service` | 系统 TTS 服务与前台保活服务 | `NovelTtsService.kt`、`SynthesisCallbackPump.kt`、`PlaybackForegroundService.kt`、`ForwardForegroundService.kt` |
 | `forward` | 本机 HTTP/1.1 服务与 Legado 导出 | `ForwardServer.kt`、`ForwardProtocol.kt`、`TtsHttpHandler.kt`、`ForwardPcmCollector.kt`、`LegadoIntegration.kt` |
-| `audio` | 应用内 BGM、音频焦点与 MediaSession | `BgmPlayer.kt`、`PlaybackAudioPolicy.kt` |
+| `audio` | 应用内与系统 TTS 伴播 BGM、音频焦点与 MediaSession | `BgmPlayer.kt`、`BgmCoordinator.kt`、`BgmQueue.kt`、`BgmSafHelper.kt`、`PlaybackAudioPolicy.kt` |
 | `ui` | 单一不可变 `MainUiState`、各 `*Operations`、导航与播放控制 | `MainViewModel.kt`、`MainUiState.kt`、`PageNavigation.kt`、`AppPlaybackController.kt`、`ReadingRequest.kt`、`RuleOperations.kt`、`BookOperations.kt`、`PackOperations.kt`、`DataOperations.kt`、`CacheOperations.kt` |
 | `ui.workbench` / `ui.books` | 工作台、默认声音配置与按书人物管理 | `WorkbenchPage.kt`、`RoleConfigSheet.kt`、`BookRolesPage.kt`、`BookEditorSheet.kt` |
 | `ui.rules` | 全局角色、替换规则、共用编辑器与性别提示弹层 | `RolesPage.kt`、`ReplacementsPage.kt`、`RuleEditorSheet.kt`（全局角色与替换共用）、`GenderHintRulesSheet.kt`、`ImportConflictSheet.kt`、`RuleGroupPickerSheet.kt` |
-| `ui.packs` / `ui.settings` / `ui.common` | 语音包管理、设置详情页与公共选声/偏好组件 | `PacksPage.kt`、`PackVoicesSheet.kt`、`OnlinePackDialog.kt`、`SettingsPage.kt`、`SettingsSections.kt`、`DataManagementPage.kt`、`VoicePickerSheet.kt`、`VoicePreferenceControls.kt` |
+| `ui.packs` / `ui.settings` / `ui.common` | 语音包管理、设置详情页与公共选声/偏好组件 | `PacksPage.kt`、`PackVoicesSheet.kt`、`OnlinePackDialog.kt`、`SettingsPage.kt`、`SettingsSections.kt`、`SettingsPlaybackSections.kt`、`SettingsAboutSection.kt`、`DataManagementPage.kt`、`VoicePickerSheet.kt`、`VoicePreferenceControls.kt` |
 
 `MainUiState` 是唯一聚合状态快照（由 `NovelTtsApplication` 持有的 `ViewModelStore` 维持，重建 Activity 不中断朗读），各 `*Operations` 与 `AppPlaybackController` 在同一 `StateFlow` 上原子更新。
 
@@ -116,11 +116,11 @@ flowchart TD
 | 阅读方案 | 切换默认音色、倍率与启用分组，不切书、不复制人物表 | `ReadingProfiles` 与偏好 |
 
 - **测试范围差异**：工作台预览携带当前书籍；全局角色/替换编辑器的草稿测试仅基于全局规则，不带入当前书籍且不落盘。
-- **说话人归属（`SpeakerAttributor` / `SpeakerEvidence`）**：只分析同段紧邻旁白，优先级为「明确说话（含主语/听者/感官辨析，前后冲突放弃） > 弱动作提及（排除听者/宾语/否定/转述） > 无归属策略（默认 `INHERIT`，可选 `DEFAULT_VOICE`） > 旧式规则 > 默认对话」。每次规划创建新判定器，不跨请求继承上下文；单次分析受 2048/512 字与 128 匹配预算保护。
+- **说话人归属（`SpeakerAttributor` / `SpeakerEvidence` / `SpeechCues` / `DialogueSessionMemory`）**：与发现器共用中文说话线索与句内引用过滤（旁白句内短强调引号保持旁白、逗号夹引双侧共享说话人），支持相邻「职业/头衔 + 真名」同位语优先归真名、已知主体后的有界短情绪/动作谓语宽容归属、本人身心/声音所有格放行与带双守卫的 `他/她` 性别感知代词消解；优先级为「明确说话（含主语/听者/感官辨析，前后冲突放弃） > 弱动作提及（排除听者/宾语/他人所有格/否定/转述） > 带双守卫代词消解 > 纯旁白段唯一主语承接 / 沿用上一说话人（`INHERIT`，可在设置切回 `DEFAULT_VOICE`） > 旧式规则 > 默认对话」。系统 TTS 与 HTTP 转发在 `INHERIT` 模式下共用纯内存短时会话记忆（仅存角色 ID 指针与计数，90 秒 TTL，切书、改配置、`onStop()`、未知新人入场或章标题/弹幕线索即重置，预览/试听严格绕过，经 `RuleWire` 透传 `:rules`）；单次分析受 2048/512 字与 128 匹配预算保护。
 - **按书人物、声音池与候选发现**：
   - 仅对未绑定的 `POOL` 人物分配声音：有效偏好（`人工偏好 > 用户启用性别提示规则 > 内置显性称谓与去姓氏强名部用字兜底 > 未指定`）优先匹配池内同类，缺同类仍在可用池内按最少占用与池序分配；修改偏好/规则/分类、重启或调整池均不重绑已有音色，仅显式重配保存后变更。
-  - `CharacterDiscovery` 仅扫描单次输入前 100,000 字内完整直接引语与有限说话句式，在整篇完成/系统交付/HTTP 合成成功后经 `recordCompletedCandidates` 写入候选或自动入表（下一次新计划生效），试听/预览/失败/取消不写入。
-- **规则执行隔离（`:rules`）**：用户正则（角色/替换/性别提示）始终在非导出 `:rules` 子进程编译执行（`RuleWire` 白名单序列化），预览/校验 2 s、正式规划 10 s 超时，超时先解绑再终止进程，绝不回落主进程执行；另有输入长度、单次替换与累计展开预算。
+  - `CharacterDiscovery` 仅扫描单次输入前 100,000 字内单行完整直接引语（跳过句内短引用），先以本书与已启用全局 `AUTO` 角色做已知实体锚定（避免 `陆野硬气道` 等分裂新人物），再剥离同位语、叠词/数量词/副词与复合说话词，在整篇完成/系统交付/HTTP 合成成功后经 `recordCompletedCandidates` 先入 `candidates` 累计证据；开启自动加入时按分级门槛转正（常见单复姓/具名称谓/亲属与昵称 1 次明确说话转正，非姓氏译名与泛职业累计 ≥ 2 次独立引语转正，下一次新计划生效），试听/预览/失败/取消不写入。
+- **规则执行隔离与缓存（`:rules`）**：`RulesRepository` 与 `BookRolesRepository` 按文件内容指纹（长度、修改时间、CRC32）做进程内只读缓存，任何写入或外部改动立即失效。用户正则（角色/替换/性别提示）始终在非导出 `:rules` 子进程编译执行（`RuleWire` 白名单序列化），`RulesProcessClient` 复用常驻连接（空闲 60 s 自动解绑）并在同一 worker 内缓存已编译替换快照（缓存未命中自动重发全量），预览/校验 2 s、正式规划 10 s 超时，超时先解绑再终止进程，绝不回落主进程执行；另有输入长度、单次替换与累计展开预算。
 
 ## 合成链路与音色注册表
 
@@ -138,9 +138,9 @@ flowchart TD
 
 - **多段合成与调度（`MultiSegmentSynthesizer` / `BackendScheduler`）**：统一输出 24 kHz 16-bit 单声道 PCM。三入口经 `OnlineSynthesisBatches` 合并相邻同属性在线短段（上限 `min(96, 单段上限)`）。进程共享调度器限 2 活动 + 8 等待（前台优先于预取）；单段预算 `20s + 字数×150ms`（夹在用户超时与 300s 间），各层设压缩 16 MiB / 原始 PCM 64 MiB / 归一化与临时文件 16 MiB / HTTP 总输出 32 MiB 上限。缓存键为全参数与内容版本 SHA-256，活动文件引用计数保护。
 - **后端要点**：
-  - **Edge**：WebSocket 收齐 MP3 后整段解码重采样，握手 403 校时重试一次；401/403/429 终止常规重试。
+  - **Edge**：按端点维护空闲 WebSocket 连接池（TTL 25 s / 总寿命 240 s，复用未出声前失败自动新建重试），经 `Mp3FrameFramer` 与 `Mp3PcmDecoder.Stream` 边收边解并走 `MultiSegmentSynthesizer` 增量 spool 交付（完成后照常写缓存）；握手 403 校时重试一次，401/403/429 终止常规重试。
   - **微软 Embedded**：模型位于 `microsoft/<voiceCode>`，按 `microsoft/<voiceCode>/license.txt` → `microsoft/license.txt` → `license.txt` → 全局加密许可证读取，SDK 与原生扩展库须同为 `1.37.0`。
-  - **独立在线服务（MiMo）与 HTTPS 语音包**：共用 `OnlineEngineAdapter` 调度与凭据核对；官方 MiMo `mimo-v2.5-tts` 走 `MimoStream` SSE 增量播放（已交付音频后中途失败不整段重放），其余走完整解码；无服务端数值语速时经 `PcmSpeedProcessor` 本地 WSOLA 无变调变速。协议细节见 [ONLINE_SERVICES](ONLINE_SERVICES.md)。
+  - **独立在线服务（MiMo）与 HTTPS 语音包**：共用 `OnlineEngineAdapter` 调度、凭据核对与脱敏 `OnlineNetworkTiming` 阶段诊断；官方 MiMo `mimo-v2.5-tts` 走 `MimoStream` SSE，其余 `mp3`（`Mp3PcmDecoder.Stream`，无临时文件）、`wav`（`OnlineWav.Stream` 跨块连续重采样）与百度多段（`BaiduSpeech.synthesizeStream`）统一串接 `PcmSpeedProcessor.Stream` 并经 `MultiSegmentSynthesizer` 增量 spool 交付（首音前失败走重试/备用音色，首音后失败不整段重放，非账号音色正常写缓存）。协议细节见 [ONLINE_SERVICES](ONLINE_SERVICES.md)。
 - **音色身份与注册表（`VoiceRegistry`）**：唯一格式 `noveltts:<packId>:<engineCode>:<voiceCode>`，精确匹配，旧 `multitts:` 引用原样保留并提示失效。包内音色覆盖（`VoiceOverrides`）与独立服务 `ServiceVoice.gender` 分开持久化，互不遮蔽。`PackYaml` 按内容缓存解析，系统 TTS / HTTP 的 `VoiceCatalog` 保留 5 秒可用性快照；不可用音色不暴露给系统。格式细节见 [VOICE_PACK_FORMAT](VOICE_PACK_FORMAT.md)。
 - **系统 TTS 与 HTTP 转发**：`NovelTtsService` 仅在框架合成线程按 `maxBufferSize` 回调；`CHECK_TTS_DATA` 只返回去重 ISO3 locale（不可混入音色 ID），服务声明须含 `CATEGORY_DEFAULT`。`ForwardServer` 默认关闭、绑定 `127.0.0.1`，由前台服务持有，协议见 [HTTP_API](HTTP_API.md)。
 
