@@ -591,8 +591,9 @@ private fun ReplacementEditor(
             OutlinedTextField(
                 value = find,
                 onValueChange = { find = it },
-                label = { Text(if (isRegex) "查找（正则）" else "查找") },
-                supportingText = { Text(regexError ?: "与正文逐字匹配，可用正则分组引用", color = if (regexError != null) Accent else Muted) },
+                label = { Text(if (isRegex) "原文匹配（正则）" else "原文中的文字") },
+                placeholder = { Text(if (isRegex) "匹配表达式" else "例如「我」") },
+                supportingText = { regexError?.let { Text(it, color = Accent) } },
                 isError = regexError != null,
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
@@ -600,17 +601,27 @@ private fun ReplacementEditor(
             OutlinedTextField(
                 value = replaceWith,
                 onValueChange = { replaceWith = it },
-                label = { Text("替换为") },
+                label = { Text("朗读时替换为") },
+                placeholder = { Text("留空则跳过匹配内容") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
             ToggleSettingRow("使用正则", isRegex, { isRegex = it })
             ChoiceField("作用范围", replacementScope.name, listOf(ReplacementScope.ALL.name to "全文",
                 ReplacementScope.NARRATION.name to "旁白", ReplacementScope.DIALOGUE.name to "对话",
-                ReplacementScope.ROLE.name to "指定角色")) { replacementScope = ReplacementScope.valueOf(it) }
+                ReplacementScope.ROLE.name to "指定全局角色")) { replacementScope = ReplacementScope.valueOf(it) }
+            Text(
+                when (replacementScope) {
+                    ReplacementScope.ALL -> "先替换，再识别说话人。改动人名可能影响配音。"
+                    ReplacementScope.NARRATION -> "识别说话人后，只替换旁白，保留对话原句。"
+                    ReplacementScope.DIALOGUE -> "识别说话人后，替换所有人的对话，保留旁白原句。"
+                    ReplacementScope.ROLE -> "仅对归给该全局角色的片段生效。同名花名册人物优先匹配。"
+                },
+                style = MaterialTheme.typography.bodySmall, color = Muted,
+            )
             if (replacementScope == ReplacementScope.ROLE) {
                 ChoiceField("目标角色", targetRoleId, roles.map { it.id to (it.name + if (it.enabled) "" else "（已停用）") }) { targetRoleId = it }
-                if (roles.isEmpty()) Text("请先在角色页建立角色规则，再选择作用对象。", style = MaterialTheme.typography.labelSmall, color = Muted)
+                if (roles.isEmpty()) Text("暂无全局角色", style = MaterialTheme.typography.labelSmall, color = Muted)
                 else if (roles.none { it.id == targetRoleId }) Text("请选择一个现有角色。", style = MaterialTheme.typography.labelSmall, color = Accent)
             }
             OutlinedTextField(
@@ -622,7 +633,7 @@ private fun ReplacementEditor(
             )
             ToggleSettingRow("启用", enabled, { enabled = it })
             RuleDraftTestSection(
-                label = "测试文本（当前草稿）",
+                label = "测试文本（不含花名册人物）",
                 testInput = testInput,
                 onTestInputChange = { testInput = it },
                 testOutput = testOutput,

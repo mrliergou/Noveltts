@@ -13,6 +13,8 @@ import app.noveltts.domain.AttributionKind
 import app.noveltts.domain.BookLibrary
 import app.noveltts.domain.BuiltInRoleSettings
 import app.noveltts.domain.GenderHintMatch
+import app.noveltts.domain.GenderHintMatchMode
+import app.noveltts.domain.GenderHintRule
 import app.noveltts.domain.GenderHintSet
 import app.noveltts.domain.PipelineIssue
 import app.noveltts.domain.PipelineSegment
@@ -22,17 +24,81 @@ import app.noveltts.domain.RuleGroup
 import app.noveltts.domain.RuleSet
 import app.noveltts.domain.UnattributedPolicy
 import app.noveltts.domain.VoiceId
+import app.noveltts.domain.VoicePreference
 import app.noveltts.engine.EngineHealthResult
+import app.noveltts.forward.ForwardConfig
 import app.noveltts.ui.settings.SettingsDetailPage
 import app.noveltts.ui.theme.ThemeMode
 
 enum class AppSection(val label: String) {
-    WORKBENCH("工作台"),
+    WORKBENCH("朗读"),
     PACKS("语音包"),
     ONLINE_SERVICES("在线服务"),
     BOOKS("角色"),
     REPLACEMENTS("替换"),
     SETTINGS("设置"),
+}
+
+enum class RolesSubTab(val label: String) {
+    BOOK("配音规则"),
+    GLOBAL("全局角色"),
+    REPLACEMENTS("替换规则"),
+}
+
+enum class RoleDetailPage(val label: String) {
+    VOICE_POOL("声音池"),
+    IGNORED_NAMES("忽略池"),
+    ADVANCED_RECOGNITION("高级识别规则"),
+    SPEAKER_CUES("说话人识别词表"),
+    SPEAKER_CUE_EDITOR("编辑识别词表"),
+    GENDER_HINT_EDITOR("性别提示规则"),
+}
+
+data class GenderHintEditorDraft(
+    val original: GenderHintRule? = null,
+    val id: String = original?.id ?: java.util.UUID.randomUUID().toString(),
+    val name: String = original?.name.orEmpty(),
+    val pattern: String = original?.pattern.orEmpty(),
+    val preference: VoicePreference = original?.preference ?: VoicePreference.FEMALE,
+    val matchMode: GenderHintMatchMode = original?.matchMode ?: GenderHintMatchMode.CONTAINS,
+    val enabled: Boolean = original?.enabled ?: true,
+    val sortIndex: Int = original?.sortIndex ?: 0,
+    val saving: Boolean = false,
+) {
+    val isNew: Boolean get() = original == null
+    fun toRule(): GenderHintRule = GenderHintRule(
+        id = id,
+        name = name.trim(),
+        pattern = pattern.trim(),
+        preference = preference,
+        matchMode = matchMode,
+        enabled = enabled,
+        sortIndex = sortIndex,
+    )
+    val dirty: Boolean
+        get() = if (original == null) {
+            name.isNotBlank() || pattern.isNotBlank() || preference != VoicePreference.FEMALE ||
+                matchMode != GenderHintMatchMode.CONTAINS || !enabled
+        } else {
+            toRule() != original
+        }
+}
+
+data class CueEditorDraft(
+    val profileId: String = "",
+    val originalName: String = "",
+    val originalWords: app.noveltts.domain.CueWords = app.noveltts.domain.CueWords.DEFAULT,
+    val name: String = "",
+    val words: app.noveltts.domain.CueWords = app.noveltts.domain.CueWords.DEFAULT,
+    val error: String? = null,
+) {
+    val isNew: Boolean get() = profileId.isEmpty()
+    val dirty: Boolean
+        get() = if (isNew) {
+            name.isNotBlank() || !words.isDefault
+        } else {
+            name != originalName || words != originalWords
+        }
 }
 
 internal const val PACK_BUSY_IMPORT = "import"
@@ -102,6 +168,11 @@ internal fun speakerExplanation(segment: PipelineSegment): String {
     }
 }
 
+/** Kept in the ViewModel only. An incomplete port must never block stopping the listener. */
+data class ForwardDraft(val portText: String, val bind: String, val token: String) {
+    fun config(running: Boolean) = ForwardConfig(running, bind, portText.toIntOrNull() ?: 0, token.trim())
+}
+
 data class MainUiState(
     val startupLoading: Boolean = false,
     val startupError: String? = null,
@@ -109,7 +180,12 @@ data class MainUiState(
     val section: AppSection = AppSection.WORKBENCH,
     val settingsDetail: SettingsDetailPage? = null,
     val navigationBackStack: List<PageDestination> = emptyList(),
-    val globalRolesTab: Boolean = false,
+    val rolesTab: RolesSubTab = RolesSubTab.BOOK,
+    val roleDetail: RoleDetailPage? = null,
+    val onlineEditor: OnlineEditor? = null,
+    val voiceSourceDetailKey: String? = null,
+    val voiceCheckFilter: String? = null,
+    val managedSoundSource: String? = null,
     val text: String = "",
     val speed: Int = 50,
     val volume: Int = 50,
@@ -136,6 +212,9 @@ data class MainUiState(
     val booksLoadError: String? = null,
     val bookBusy: Boolean = false,
     val bookOperationError: String? = null,
+    val advancedRecognitionTab: Int = 0,
+    val cueEditorDraft: CueEditorDraft? = null,
+    val genderHintEditorDraft: GenderHintEditorDraft? = null,
     val profilesLoadError: String? = null,
     val activeProfileId: String = "",
     val recoveryCandidates: List<RuleRecoveryCandidate> = emptyList(),
@@ -159,6 +238,7 @@ data class MainUiState(
     val edgeEndpoint: String = SettingsStore.DEFAULT_EDGE_ENDPOINT,
     val themeMode: ThemeMode = ThemeMode.DEFAULT,
     val themeColor: ThemeColor = ThemeColor.DEFAULT,
+    val pureBlackDark: Boolean = SettingsStore.DEFAULT_PURE_BLACK_DARK,
     val maxRetryCount: Int = SettingsStore.DEFAULT_MAX_RETRY_COUNT,
     val requestTimeoutSec: Int = SettingsStore.DEFAULT_REQUEST_TIMEOUT_SEC,
     val maxSegmentChars: Int = SettingsStore.DEFAULT_MAX_SEGMENT_CHARS,
@@ -182,6 +262,7 @@ data class MainUiState(
     val forwardPort: Int = SettingsStore.DEFAULT_FORWARD_PORT,
     val forwardBind: String = SettingsStore.DEFAULT_FORWARD_BIND,
     val forwardToken: String = "",
+    val forwardDraft: ForwardDraft? = null,
     val forwardRunning: Boolean = false,
     val forwardApplying: Boolean = false,
     val forwardError: String? = null,
@@ -209,11 +290,18 @@ data class MainUiState(
     val packBusyId: String? = null,
     val packProgress: Int = -1,
     val packStatus: String? = null,
+    val lastPackImport: PackImportResult? = null,
     val appVersion: String = "",
     val updateChecking: Boolean = false,
     val updateResult: UpdateCheckResult? = null,
     val updateCheckedAt: String = "",
 ) {
+    val savedForward: ForwardDraft get() = ForwardDraft(forwardPort.toString(), forwardBind, forwardToken)
+    fun forwardToggle(enable: Boolean): ForwardConfig {
+        val saved = savedForward.config(enable)
+        return if (enable && saved.token.isBlank()) saved.copy(token = java.util.UUID.randomUUID().toString()) else saved
+    }
+    val globalRolesTab: Boolean get() = rolesTab == RolesSubTab.GLOBAL
     val narratorVoiceId: String get() = builtInRoles.narrator.voiceId
     val dialogueVoiceId: String get() = builtInRoles.dialogue.voiceId
     val usableVoices: List<VoiceDescriptor> get() = voices.filter { it.usable }

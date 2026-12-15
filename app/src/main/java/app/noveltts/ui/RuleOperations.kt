@@ -169,6 +169,7 @@ internal class RuleOperations(
             replacements = rules,
             filterPurePunctuation = false,
             roleGroups = state.roleGroups,
+            cueWords = state.bookLibrary.cues?.words ?: app.noveltts.domain.CueWords.DEFAULT,
             replacementGroups = if (includeSaved) state.replacementGroups else emptyList(),
         ) }
         return buildString {
@@ -389,6 +390,7 @@ internal class RuleOperations(
             filterPurePunctuation = false,
             voices = state.voices,
             unattributedPolicy = state.unattributedPolicy,
+            cueWords = state.bookLibrary.cues?.words ?: app.noveltts.domain.CueWords.DEFAULT,
         ).pipeline }
         if (result.segments.isEmpty()) return "没有可测试的片段。"
         val matched = result.segments.mapIndexed { index, segment ->

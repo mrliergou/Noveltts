@@ -2,8 +2,10 @@ package app.noveltts.ui.settings
 
 import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -26,7 +28,7 @@ import app.noveltts.ui.MainViewModel
 import app.noveltts.ui.common.AppIcon
 import app.noveltts.ui.common.AppIconGlyph
 import app.noveltts.ui.common.Badge
-import app.noveltts.ui.common.SectionCard
+import app.noveltts.ui.common.InsetGroupedSection
 import app.noveltts.ui.common.copyToClipboard
 import app.noveltts.ui.common.formatSize
 import app.noveltts.ui.theme.Ink
@@ -50,7 +52,8 @@ internal fun AboutAndUpdateSettings(state: MainUiState, viewModel: MainViewModel
         }
     }
 
-    SectionCard {
+    InsetGroupedSection(title = "应用版本", contentPadding = PaddingValues(16.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -101,13 +104,15 @@ internal fun AboutAndUpdateSettings(state: MainUiState, viewModel: MainViewModel
                 color = Muted,
             )
         }
+        }
     }
 
     when (val result = state.updateResult) {
         is UpdateCheckResult.UpdateAvailable -> {
             val release = result.release
             val asset = release.apkAsset
-            SectionCard {
+            InsetGroupedSection(title = "检查结果", contentPadding = PaddingValues(16.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -176,15 +181,17 @@ internal fun AboutAndUpdateSettings(state: MainUiState, viewModel: MainViewModel
                     }
                 }
                 Text(
-                    text = "覆盖安装需与当前应用签名一致；如更换安装包前需要保留数据，建议先在「备份与数据」导出备份。",
+                    text = "覆盖安装需与当前应用签名一致；如更换安装包前需要保留数据，建议先在「备份与缓存」导出备份。",
                     style = MaterialTheme.typography.labelSmall,
                     color = Muted,
                 )
+                }
             }
         }
 
         is UpdateCheckResult.UpToDate -> {
-            SectionCard {
+            InsetGroupedSection(title = "检查结果", contentPadding = PaddingValues(16.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -209,11 +216,13 @@ internal fun AboutAndUpdateSettings(state: MainUiState, viewModel: MainViewModel
                     style = MaterialTheme.typography.bodySmall,
                     color = Muted,
                 )
+                }
             }
         }
 
         is UpdateCheckResult.Failed -> {
-            SectionCard {
+            InsetGroupedSection(title = "检查结果", contentPadding = PaddingValues(16.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     text = result.message,
                     style = MaterialTheme.typography.bodySmall,
@@ -246,6 +255,7 @@ internal fun AboutAndUpdateSettings(state: MainUiState, viewModel: MainViewModel
                         )
                         Text("复制发布页链接")
                     }
+                }
                 }
             }
         }

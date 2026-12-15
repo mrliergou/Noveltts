@@ -5,7 +5,7 @@ import app.noveltts.domain.BookCharacter
 
 internal fun bookNameError(value: String, character: Boolean): String? {
     val name = value.trim()
-    val label = if (character) "人物名" else "书名"
+    val label = if (character) "人物名" else "规则名称"
     val limit = if (character) 60 else 80
     return when {
         name.isEmpty() -> "请输入$label"
@@ -23,7 +23,7 @@ internal fun bookCharacterErrors(name: String, aliases: String, id: String, othe
     val normalized = bookAliases(aliases, name)
     val ownedNames = others.filterNot { it.id == id }.flatMap { it.names }.toSet()
     val nameError = bookNameError(name, character = true)
-        ?: if (name.trim() in ownedNames) "本书已有人物使用此姓名或别名，请改名或合并" else null
+        ?: if (name.trim() in ownedNames) "当前规则已有人物使用此姓名或别名，请改名或合并" else null
     val aliasError = when {
         normalized.size > BookLibraryJson.MAX_ALIASES -> "最多 ${BookLibraryJson.MAX_ALIASES} 个别名"
         normalized.any { it.length > 60 || it.any(Char::isISOControl) } -> "每个别名最多 60 字，不能含控制字符"

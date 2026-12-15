@@ -1,20 +1,14 @@
 package app.noveltts.ui.common
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -36,30 +30,6 @@ import app.noveltts.ui.theme.Ink
 import app.noveltts.ui.theme.Muted
 import java.util.Collections
 import kotlin.math.roundToInt
-
-@Composable
-fun SectionCard(content: @Composable ColumnScope.() -> Unit) {
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-            content = content,
-        )
-    }
-}
-
-@Composable
-fun SectionTitle(text: String) {
-    Column {
-        Text(text = text, fontWeight = FontWeight.SemiBold, color = Ink)
-        HorizontalDivider(modifier = Modifier.padding(top = 4.dp))
-    }
-}
 
 @Composable
 fun AppIntSliderRow(
@@ -170,9 +140,12 @@ fun SelectedVoiceReorderRow(
     enabled: Boolean = true,
 ) {
     val label = voice?.displayName ?: "原绑定音色"
-    val suffix = if (voice?.usable == true) "" else " · 暂不可用"
+    val status = voice?.let(::voiceStatusLabel) ?: "暂不可用"
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text("${index + 1}. $label$suffix", modifier = Modifier.weight(1f))
+        Column(Modifier.weight(1f)) {
+            Text("${index + 1}. $label")
+            Text(status, style = MaterialTheme.typography.labelSmall, color = Muted)
+        }
         IconButton(
             onClick = {
                 val reordered = ids.toMutableList()

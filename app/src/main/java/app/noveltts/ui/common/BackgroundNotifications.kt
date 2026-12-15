@@ -18,10 +18,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.noveltts.data.settings.SettingsStore
+import app.noveltts.ui.common.InsetGroupedSection
 import app.noveltts.ui.theme.Muted
 
 /** Ask once when a background feature is used; an explicit settings action remains available. */
@@ -44,8 +46,7 @@ internal fun BackgroundNotificationPermission(active: Boolean = false, showSetti
         if (active && !granted && settings.claimNotificationPermissionPrompt()) launcher.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
     if (!showSetting) return
-    SectionTitle("后台通知")
-    SectionCard {
+    InsetGroupedSection(title = "后台通知", contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp)) {
         if (granted) Text("后台通知已开启", color = Muted)
         else {
             Text("允许通知后，可在通知栏查看后台状态并停止朗读或 HTTP 转发。", color = Muted)

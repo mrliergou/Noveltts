@@ -6,6 +6,7 @@ import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -30,6 +31,7 @@ class MainActivity : ComponentActivity() {
     private var pendingCatalogUrl by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         volumeControlStream = android.media.AudioManager.STREAM_MUSIC
         Log.i(TAG, "onCreate action=${intent?.action}")
@@ -48,12 +50,14 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val themeFlow = remember(viewModel) {
-                viewModel.uiState.map { it.themeMode to it.themeColor }.distinctUntilChanged()
+                viewModel.uiState
+                    .map { Triple(it.themeMode, it.themeColor, it.pureBlackDark) }
+                    .distinctUntilChanged()
             }
             val theme by themeFlow.collectAsStateWithLifecycle(
-                initialValue = viewModel.uiState.value.let { it.themeMode to it.themeColor },
+                initialValue = viewModel.uiState.value.let { Triple(it.themeMode, it.themeColor, it.pureBlackDark) },
             )
-            NovelTtsTheme(themeMode = theme.first, themeColor = theme.second) {
+            NovelTtsTheme(themeMode = theme.first, themeColor = theme.second, pureBlackDark = theme.third) {
                 NovelTtsScreen(
                     viewModel = viewModel,
                     onOpenSystemSpeechSettings = ::openSystemSpeechSettings,

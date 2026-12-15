@@ -11,12 +11,9 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -26,12 +23,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -50,6 +46,9 @@ import app.noveltts.ui.common.AppIconGlyph
 import app.noveltts.ui.common.Badge
 import app.noveltts.ui.common.EmptyState
 import app.noveltts.ui.common.FilterChipRow
+import app.noveltts.ui.common.InsetDivider
+import app.noveltts.ui.common.InsetGroupedSection
+import app.noveltts.ui.common.WideContentContainer
 import app.noveltts.ui.common.copyToClipboard
 import app.noveltts.ui.theme.Accent
 import app.noveltts.ui.theme.Ink
@@ -122,18 +121,11 @@ private fun buildLogText(entries: List<LogEntry>, timeFormat: SimpleDateFormat):
 }
 
 /**
- * 全屏诊断日志页：级别筛选、类别筛选、清空、复制、导出为文本。
- *
- * 入口建议：从抽屉或设置页进入，例如
- * ```kotlin
- * var showLogs by remember { mutableStateOf(false) }
- * if (showLogs) LogPage(onBack = { showLogs = false })
- * ```
- * 页面自己绘制标题栏，不依赖外层 Scaffold，可整屏替换当前内容。
+ * 诊断日志推送页（归属 SettingsDetailPage.LOGS，复用应用外壳统一顶栏返回与悬浮迷你播控）。
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun LogPage(onBack: () -> Unit = {}) {
+fun LogPage() {
     val entries by DiagnosticsLog.entriesFlow.collectAsStateWithLifecycle()
     val context = androidx.compose.ui.platform.LocalContext.current
     var levelFilter by remember { mutableStateOf(LevelFilter.ALL) }
@@ -143,13 +135,16 @@ fun LogPage(onBack: () -> Unit = {}) {
     var statusLine by remember { mutableStateOf<String?>(null) }
     var confirmClear by remember { mutableStateOf(false) }
     if (confirmClear) app.noveltts.ui.common.ConfirmDialog(
-        title = "清空诊断日志？", message = "将清空内存日志和本机日志文件。",
-        confirmLabel = "清空", dangerous = true,
+        title = "清空诊断日志？",
+        message = "将清空内存日志和本机日志文件。",
+        confirmLabel = "清空",
+        dangerous = true,
         onConfirm = {
             confirmClear = false
             DiagnosticsLog.clear()
             statusLine = "已清空日志"
-        }, onDismiss = { confirmClear = false },
+        },
+        onDismiss = { confirmClear = false },
     )
     val timeFormat = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
     val scope = rememberCoroutineScope()
@@ -163,12 +158,16 @@ fun LogPage(onBack: () -> Unit = {}) {
         if (uri != null && text != null) scope.launch {
             exporting = true
             try {
-                val result = withContext(Dispatchers.IO) { runCatching {
-                    val output = context.contentResolver.openOutputStream(uri, "wt") ?: error("无法打开保存位置")
-                    output.use { it.write(text.toByteArray(Charsets.UTF_8)) }
-                } }
+                val result = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val output = context.contentResolver.openOutputStream(uri, "wt") ?: error("无法打开保存位置")
+                        output.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+                    }
+                }
                 statusLine = result.fold({ "已保存 $count 条诊断日志" }, { "导出失败：${it.message}" })
-            } finally { exporting = false }
+            } finally {
+                exporting = false
+            }
         }
     }
 
@@ -204,179 +203,119 @@ fun LogPage(onBack: () -> Unit = {}) {
         }
     }
 
-    Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .safeDrawingPadding()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+    var verbosity by remember {
+        mutableStateOf(
+            app.noveltts.engine.LogVerbosity.fromStorage(
+                app.noveltts.data.settings.SettingsStore(context).logVerbosity,
+            ),
+        )
+    }
+
+    WideContentContainer(modifier = Modifier.fillMaxSize()) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = onBack, contentPadding = PaddingValues(horizontal = 0.dp)) {
-                    AppIconGlyph(
-                        icon = AppIcon.ARROW_BACK,
-                        size = 18.dp,
-                        tint = Accent,
-                        modifier = Modifier.padding(end = 4.dp),
-                    )
-                    Text(text = "返回", color = Accent)
-                }
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = "诊断日志",
-                    style = MaterialTheme.typography.headlineSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = Ink,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    text = "${filtered.size}/${entries.size} 条",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Muted,
-                )
-            }
-
-            var verbosity by remember {
-                mutableStateOf(
-                    app.noveltts.engine.LogVerbosity.fromStorage(
-                        app.noveltts.data.settings.SettingsStore(context).logVerbosity,
-                    ),
-                )
-            }
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                    text = "日志记录模式（详细模式最多保留 2000 条内存 / 12 MB 磁盘，适合长时间排障）",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Muted,
-                )
-                FilterChipRow(
-                    options = app.noveltts.engine.LogVerbosity.entries.map { it to it.label },
-                    selected = verbosity,
-                    onSelect = { selected ->
-                        verbosity = selected
-                        app.noveltts.data.settings.SettingsStore(context).logVerbosity = selected.name
-                        DiagnosticsLog.setVerbosity(selected)
-                        statusLine = "已切换为「${selected.label}」日志模式"
+            item(key = "controls") {
+                InsetGroupedSection(
+                    title = "记录与筛选（${filtered.size}/${entries.size} 条）",
+                    footnote = buildString {
+                        append("日志已脱敏，不含朗读正文、本地路径与密钥。")
+                        if (DiagnosticsLog.isStoreAttached()) append(" 已落盘保存，内存保留最近 ${entries.size} 条。")
                     },
-                )
-            }
-
-            FilterChipRow(
-                options = listOf(
-                    LevelFilter.ALL to "全部",
-                    LevelFilter.WARN to "警告",
-                    LevelFilter.ERROR to "错误",
-                ),
-                selected = levelFilter,
-                onSelect = { levelFilter = it },
-            )
-
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Box {
-                    OutlinedButton(
-                        onClick = { categoryMenuOpen = true },
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    ) {
-                        AppIconGlyph(
-                            icon = AppIcon.FILTER,
-                            size = 18.dp,
-                            modifier = Modifier.padding(end = 6.dp),
+                    contentPadding = PaddingValues(14.dp),
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = "记录模式（详细模式最多保留 2000 条 / 12 MB，适合长时间排障）",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Muted,
                         )
-                        Text(text = "类别：${categoryFilter?.label() ?: "全部"}")
-                    }
-                    DropdownMenu(
-                        expanded = categoryMenuOpen,
-                        onDismissRequest = { categoryMenuOpen = false },
-                    ) {
-                        DropdownMenuItem(
-                            text = { Text("全部类别") },
-                            onClick = {
-                                categoryFilter = null
-                                categoryMenuOpen = false
+                        FilterChipRow(
+                            options = app.noveltts.engine.LogVerbosity.entries.map { it to it.label },
+                            selected = verbosity,
+                            onSelect = { selected ->
+                                verbosity = selected
+                                app.noveltts.data.settings.SettingsStore(context).logVerbosity = selected.name
+                                DiagnosticsLog.setVerbosity(selected)
+                                statusLine = "已切换为「${selected.label}」日志模式"
                             },
                         )
-                        Category.values().forEach { category ->
-                            DropdownMenuItem(
-                                text = { Text(category.label()) },
-                                onClick = {
-                                    categoryFilter = category
-                                    categoryMenuOpen = false
-                                },
+                        InsetDivider(startIndent = 0.dp)
+                        FilterChipRow(
+                            options = listOf(
+                                LevelFilter.ALL to "全部",
+                                LevelFilter.WARN to "警告",
+                                LevelFilter.ERROR to "错误",
+                            ),
+                            selected = levelFilter,
+                            onSelect = { levelFilter = it },
+                        )
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Box {
+                                OutlinedButton(
+                                    onClick = { categoryMenuOpen = true },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    AppIconGlyph(icon = AppIcon.FILTER, size = 16.dp, modifier = Modifier.padding(end = 6.dp))
+                                    Text(text = "类别：${categoryFilter?.label() ?: "全部"}")
+                                }
+                                DropdownMenu(expanded = categoryMenuOpen, onDismissRequest = { categoryMenuOpen = false }) {
+                                    DropdownMenuItem(
+                                        text = { Text("全部类别") },
+                                        onClick = { categoryFilter = null; categoryMenuOpen = false },
+                                    )
+                                    Category.values().forEach { category ->
+                                        DropdownMenuItem(
+                                            text = { Text(category.label()) },
+                                            onClick = { categoryFilter = category; categoryMenuOpen = false },
+                                        )
+                                    }
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = { confirmClear = true },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                AppIconGlyph(icon = AppIcon.DELETE, size = 16.dp, modifier = Modifier.padding(end = 6.dp))
+                                Text("清空")
+                            }
+                            OutlinedButton(
+                                onClick = copyLogsToClipboard,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                AppIconGlyph(icon = AppIcon.COPY, size = 16.dp, modifier = Modifier.padding(end = 6.dp))
+                                Text("复制")
+                            }
+                            OutlinedButton(
+                                onClick = { exportToFile() },
+                                enabled = !exporting && pendingExport == null,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                AppIconGlyph(icon = AppIcon.DOWNLOAD, size = 16.dp, modifier = Modifier.padding(end = 6.dp))
+                                Text(if (exporting) "正在保存…" else "导出…")
+                            }
+                        }
+                        if (statusLine != null) {
+                            Text(
+                                text = statusLine.orEmpty(),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Teal,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
                 }
-                OutlinedButton(
-                    onClick = {
-                        confirmClear = true
-                    },
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                ) {
-                    AppIconGlyph(
-                        icon = AppIcon.DELETE,
-                        size = 18.dp,
-                        modifier = Modifier.padding(end = 6.dp),
-                    )
-                    Text("清空")
-                }
-                OutlinedButton(
-                    onClick = copyLogsToClipboard,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                ) {
-                    AppIconGlyph(
-                        icon = AppIcon.COPY,
-                        size = 18.dp,
-                        modifier = Modifier.padding(end = 6.dp),
-                    )
-                    Text("复制")
-                }
-                OutlinedButton(
-                    onClick = { exportToFile() },
-                    enabled = !exporting && pendingExport == null,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                ) {
-                    AppIconGlyph(
-                        icon = AppIcon.DOWNLOAD,
-                        size = 18.dp,
-                        modifier = Modifier.padding(end = 6.dp),
-                    )
-                    Text(if (exporting) "正在保存…" else "导出…")
-                }
-            }
-
-            if (statusLine != null) {
-                Text(
-                    text = statusLine.orEmpty(),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Teal,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Text(
-                text = "日志已脱敏，不含朗读正文、本地路径与密钥。",
-                style = MaterialTheme.typography.labelSmall,
-                color = Muted,
-            )
-            if (DiagnosticsLog.isStoreAttached()) {
-                Text(
-                    text = "已保存到文件 · 内存保留最近 " + entries.size + " 条",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Muted,
-                )
             }
 
             if (filtered.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                ) {
+                item(key = "empty") {
                     EmptyState(
                         message = if (entries.isEmpty()) {
                             "暂无日志。合成、导入语音包或引擎出错时会自动记录。"
@@ -395,30 +334,20 @@ fun LogPage(onBack: () -> Unit = {}) {
                     )
                 }
             } else {
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    itemsIndexed(
-                        items = filtered,
-                        key = { index, entry -> "${entry.timeMillis}|${entry.level.ordinal}|${entry.category.ordinal}|${entry.message.hashCode()}|$index" },
-                    ) { _, entry ->
-                        val key = "${entry.timeMillis}|${entry.level.ordinal}|${entry.category.ordinal}|${entry.message}|${entry.detail.orEmpty()}"
-                        LogRow(
-                            entry = entry,
-                            timeFormat = timeFormat,
-                            expanded = key in expandedKeys,
-                            onToggle = {
-                                expandedKeys = if (key in expandedKeys) {
-                                    expandedKeys - key
-                                } else {
-                                    expandedKeys + key
-                                }
-                            },
-                        )
-                    }
+                itemsIndexed(
+                    items = filtered,
+                    key = { index, entry -> "${entry.timeMillis}|${entry.level.ordinal}|${entry.category.ordinal}|${entry.message.hashCode()}|$index" },
+                ) { pos, entry ->
+                    val key = "${entry.timeMillis}|${entry.level.ordinal}|${entry.category.ordinal}|${entry.message}|${entry.detail.orEmpty()}"
+                    LogRow(
+                        entry = entry,
+                        timeFormat = timeFormat,
+                        expanded = key in expandedKeys,
+                        showDivider = pos < filtered.lastIndex,
+                        onToggle = {
+                            expandedKeys = if (key in expandedKeys) expandedKeys - key else expandedKeys + key
+                        },
+                    )
                 }
             }
         }
@@ -430,18 +359,16 @@ private fun LogRow(
     entry: LogEntry,
     timeFormat: SimpleDateFormat,
     expanded: Boolean,
+    showDivider: Boolean,
     onToggle: () -> Unit,
 ) {
     val hasDetail = !entry.detail.isNullOrBlank()
-    Surface(
-        shape = RoundedCornerShape(10.dp),
-        color = MaterialTheme.colorScheme.surface,
-        modifier = Modifier
-            .fillMaxWidth()
-            .then(if (hasDetail) Modifier.clickable(onClick = onToggle) else Modifier),
-    ) {
+    Column(modifier = Modifier.fillMaxWidth()) {
         Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(if (hasDetail) Modifier.clickable(onClick = onToggle) else Modifier)
+                .padding(horizontal = 4.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.Top,
         ) {
@@ -457,7 +384,7 @@ private fun LogRow(
                 color = Muted,
                 fontFamily = FontFamily.Monospace,
             )
-            Column(modifier = Modifier.weight(1f)) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -477,16 +404,16 @@ private fun LogRow(
                 )
                 AnimatedVisibility(visible = expanded && hasDetail) {
                     Surface(
-                        shape = RoundedCornerShape(6.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant,
-                        modifier = Modifier.padding(top = 4.dp),
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier.padding(top = 4.dp).fillMaxWidth(),
                     ) {
                         Text(
                             text = entry.detail.orEmpty(),
                             style = MaterialTheme.typography.labelSmall,
                             color = Muted,
                             fontFamily = FontFamily.Monospace,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
                         )
                     }
                 }
@@ -499,5 +426,6 @@ private fun LogRow(
                 )
             }
         }
+        if (showDivider) InsetDivider(startIndent = 24.dp)
     }
 }

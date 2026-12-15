@@ -8,6 +8,7 @@ import app.noveltts.data.settings.SettingsStore
 import app.noveltts.data.voicepack.VoiceRegistry
 import app.noveltts.domain.BookCharacter
 import app.noveltts.domain.BookRoleProfile
+import app.noveltts.domain.CueProfiles
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -49,7 +50,7 @@ internal class BookOperations(
             _uiState.update {
                 it.copy(
                     bookBusy = false,
-                    globalRolesTab = showGlobal,
+                    rolesTab = if (showGlobal) RolesSubTab.GLOBAL else it.rolesTab,
                     bookOperationError = result.exceptionOrNull()?.message,
                     statusMessage = result.exceptionOrNull()?.message
                         ?: "已复制为全局草稿，请确认音色后保存；本书人物保持独立",
@@ -80,11 +81,17 @@ internal class BookOperations(
         bookRepository.create(book, select = true)
     }
 
+    suspend fun saveCues(expected: CueProfiles, updated: CueProfiles): Result<Unit> = runBookAction {
+        bookRepository.saveCues(expected, updated)
+    }
+
     fun selectBook(id: String, expectedRevision: String) = launchBookAction {
         rulesRepository.withConfigurationLock {
             val voices = usableBookVoices()
             bookRepository.select(id, expectedRevision, voices.keys, voices, rulesRepository.loadGenderHints())
         }
+        // 切换配音规则时清空纯内存短时会话记忆，防止上一本书尾句说话人串场。
+        app.noveltts.domain.DialogueSessionMemory.clearAll()
     }
 
     suspend fun updateBook(expected: BookRoleProfile, name: String, pool: List<String>): Result<Unit> = runBookAction {
@@ -127,6 +134,34 @@ internal class BookOperations(
 
     fun ignoreBookCandidate(expected: BookRoleProfile, name: String) = launchBookAction {
         bookRepository.ignoreCandidate(expected, name)
+    }
+
+    suspend fun addIgnoredBookName(expected: BookRoleProfile, rawName: String): Result<Boolean> {
+        if (_uiState.value.bookBusy) return Result.failure(IllegalStateException("正在处理上一项规则变更"))
+        _uiState.update { it.copy(bookBusy = true, bookOperationError = null) }
+        val result = withContext(Dispatchers.IO) {
+            runCatching {
+                val added = bookRepository.addIgnoredName(expected, rawName)
+                refreshBooks()
+                added.removedCandidate
+            }
+        }
+        _uiState.update {
+            val cleaned = rawName.trim()
+            val msg = result.fold(
+                onSuccess = { removedCandidate ->
+                    if (removedCandidate) "已将「$cleaned」加入忽略池，并从待确认中移出"
+                    else "已将「$cleaned」加入忽略池"
+                },
+                onFailure = { err -> err.message ?: "添加忽略称呼失败" },
+            )
+            it.copy(
+                bookBusy = false,
+                bookOperationError = result.exceptionOrNull()?.message,
+                statusMessage = msg,
+            )
+        }
+        return result
     }
 
     fun removeIgnoredBookName(expected: BookRoleProfile, name: String) = launchBookAction {

@@ -1,24 +1,23 @@
 package app.noveltts.ui.common
 
-import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -31,9 +30,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import app.noveltts.data.voicepack.VoiceCosts
 import app.noveltts.data.voicepack.VoiceDescriptor
+import app.noveltts.data.voicepack.networkCounts
 import app.noveltts.data.voicepack.sourceKey
 import app.noveltts.data.voicepack.voiceSources
 import app.noveltts.ui.theme.Accent
@@ -42,13 +48,10 @@ import app.noveltts.ui.theme.Muted
 import kotlinx.coroutines.launch
 
 /**
- * 音色选择底部弹窗：可搜索、可按在线/离线筛选，按语音包分组（吸顶组头）。
- * 不可用音色灰显并给出原因但仍保留在列表里，让用户知道它存在、缺什么。
- * 当前选中的音色排在所在分组最前；传入 [onPreview] 时每个音色带「试听」按钮。
- *
- * 选中后先回调 [onSelect]，再播完收起动画后回调 [onDismiss]；调用方只需在 [onDismiss] 里关闭。
+ * 音色选择底部轻弹层：去卡片胶囊，按来源（语音包 / 在线服务）以紧凑 InsetGroupedSection 分组呈现；
+ * 每组仅在组尾展示一次费用提示，单行直接点选、行尾紧凑试听。
  */
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun VoicePickerSheet(
     title: String,
@@ -70,7 +73,6 @@ fun VoicePickerSheet(
     var query by rememberSaveable { mutableStateOf("") }
     val filters = rememberVoiceFilters(sharedFilters)
     val visible = remember(voices, query, filters.value) { voices.filter { filters.value.matches(it, query) } }
-    // 按语音包分组：组顺序取音色原始出现顺序，组内「当前」置顶、可用优先、再按名称。
     val groups: List<Pair<String, List<VoiceDescriptor>>> = remember(visible, selectedId, preferredGender) {
         visible.map { it.sourceKey }.distinct().map { pack ->
             pack to visible
@@ -90,45 +92,46 @@ fun VoicePickerSheet(
     }
 
     AppModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
-        // 整个弹窗只用一个滚动容器：小屏/横屏时头部 + 列表总高超出可用空间也能滚动。
         LazyColumn(
             modifier = Modifier.fillMaxWidth(),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item(key = "header") {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         text = title,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
+                        style = MaterialTheme.typography.titleLarge,
                         color = Ink,
                         modifier = Modifier.weight(1f),
                     )
-                    TextButton(onClick = hideThenDismiss) {
-                        AppIconGlyph(icon = AppIcon.CLOSE, size = 18.dp, modifier = Modifier.padding(end = 4.dp))
-                        Text("关闭")
+                    IconButton(onClick = hideThenDismiss) {
+                        AppIconGlyph(icon = AppIcon.CLOSE, size = 20.dp, tint = Muted, contentDescription = "关闭音色选择")
                     }
                 }
             }
-            item(key = "search") {
-                SearchField(value = query, onValueChange = { query = it }, placeholder = "搜索音色、语音包或引擎")
+            item(key = "search-and-filters") {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SearchField(value = query, onValueChange = { query = it }, placeholder = "搜索音色、语音包或引擎")
+                    VoiceFilterControls(voices, filters, scopeLabel = if (sharedFilters) null else "当前限定范围")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "${visible.size} / ${voices.size} 个音色" +
+                                if (previewVoiceId != null || previewError != null) " · ${previewError ?: previewStatus}" else "",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (previewError != null) MaterialTheme.colorScheme.error else Muted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        ManageSoundsButton(filters.value.source) { onStopPreview?.invoke() }
+                    }
+                }
             }
-            item(key = "filter") {
-                VoiceFilterControls(voices, filters, scopeLabel = if (sharedFilters) null else "当前限定范围")
-                ManageSoundsButton(filters.value.source) { onStopPreview?.invoke() }
-            }
-            item(key = "count") {
-                // 试听状态并进计数行：单独一行的话，试听开始/结束时整个列表会上下错一行。
-                Text(
-                    text = "${visible.size} / ${voices.size} 个音色" +
-                        if (previewVoiceId != null || previewError != null) " · ${previewError ?: previewStatus}" else "",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Muted,
-                    maxLines = 1,
-                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                )
-            }
+
             if (visible.isEmpty()) {
                 item(key = "empty") {
                     EmptyState(
@@ -140,24 +143,28 @@ fun VoicePickerSheet(
                     )
                 }
             } else {
-                groups.forEach { (pack, packVoices) ->
-                    stickyHeader(key = "pack:$pack") {
-                        val source = sources.first { it.key == pack }
-                        PackHeader(name = source.label(sources.count { it.name == source.name } > 1), count = packVoices.size)
-                    }
-                    items(packVoices, key = { "voice:${it.systemName}" }) { voice ->
-                        VoiceOptionCard(
-                            voice = voice,
-                            selected = voice.systemName == selectedId,
-                            onClick = {
-                                onSelect(voice.systemName)
-                                hideThenDismiss()
-                            },
-                            onPreview = onPreview?.takeIf { voice.usable }?.let { preview ->
-                                { if (previewVoiceId == voice.systemName) onStopPreview?.invoke() else preview(voice) }
-                            },
-                            playing = previewVoiceId == voice.systemName,
-                        )
+                groups.forEach { (packKey, packVoices) ->
+                    val source = sources.firstOrNull { it.key == packKey }
+                    val sourceTitle = source?.label(sources.count { it.name == source.name } > 1) ?: packVoices.first().packName
+                    voiceSourceHeader(packKey, sourceTitle, packVoices)
+                    item(key = "group:$packKey") {
+                        VoiceSourceSection(packVoices) {
+                            packVoices.forEachIndexed { index, voice ->
+                                if (index > 0) InsetDivider(startIndent = 16.dp)
+                                VoiceSelectRow(
+                                    voice = voice,
+                                    selected = voice.systemName == selectedId,
+                                    onClick = {
+                                        onSelect(voice.systemName)
+                                        hideThenDismiss()
+                                    },
+                                    onPreview = onPreview?.takeIf { voice.usable }?.let { preview ->
+                                        { if (previewVoiceId == voice.systemName) onStopPreview?.invoke() else preview(voice) }
+                                    },
+                                    playing = previewVoiceId == voice.systemName,
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -165,79 +172,134 @@ fun VoicePickerSheet(
     }
 }
 
-@Composable
-internal fun PackHeader(name: String, count: Int) {
-    Surface(color = MaterialTheme.colorScheme.surface) {
+/** 标题与费用只统计本组筛选命中的音色。混合包不能用第一个音色代表整组。 */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+internal fun LazyListScope.voiceSourceHeader(key: String, title: String, voices: List<VoiceDescriptor>) {
+    stickyHeader(key = "heading:$key") {
+        val network = remember(voices) { voices.networkCounts() }
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 6.dp),
+            Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background)
+                .semantics(mergeDescendants = true) { heading() }
+                .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text(
-                text = name,
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = FontWeight.SemiBold,
-                color = Ink,
-                modifier = Modifier.weight(1f),
-            )
-            Text(
-                text = "$count 个音色",
-                style = MaterialTheme.typography.labelSmall,
-                color = Muted,
-            )
+            val icon = when {
+                network.mixed -> AppIcon.SWAP
+                network.online > 0 -> AppIcon.GLOBE
+                else -> AppIcon.FOLDER
+            }
+            AppIconGlyph(icon, size = 20.dp, tint = MaterialTheme.colorScheme.primary)
+            Column(Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.titleMedium, color = Ink, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(network.summary, style = MaterialTheme.typography.bodySmall, color = Muted)
+            }
         }
     }
 }
 
 @Composable
-internal fun VoiceOptionCard(
+internal fun VoiceSourceSection(voices: List<VoiceDescriptor>, content: @Composable () -> Unit) {
+    val costs = remember(voices) {
+        voices.map { VoiceCosts.describe(it) }.distinct().joinToString("\n") { "${it.label} · ${it.conditions}" }
+    }
+    InsetGroupedSection(footnote = costs) { content() }
+}
+
+/** 紧凑无胶囊音色选择行，供音色选择器与声音池共用。 */
+@Composable
+internal fun VoiceSelectRow(
     voice: VoiceDescriptor,
     selected: Boolean,
     onClick: () -> Unit,
     onPreview: (() -> Unit)? = null,
     playing: Boolean = false,
+    clickable: Boolean = voice.usable,
+    multiSelect: Boolean = false,
 ) {
-    Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = if (selected) {
-            MaterialTheme.colorScheme.primary.copy(alpha = 0.10f)
-        } else {
-            MaterialTheme.colorScheme.surface
-        },
+    val rowBg = if (selected) {
+        MaterialTheme.colorScheme.primary.copy(alpha = 0.09f)
+    } else {
+        Color.Transparent
+    }
+    val meta = buildList {
+        add(voiceStatusLabel(voice))
+        add(voiceGenderLabel(voice.gender))
+        voice.localeTag.takeIf { it.isNotBlank() && it != "und" }?.let { add(it) }
+    }.joinToString(" · ")
+
+    Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(enabled = voice.usable, onClick = onClick),
+            .background(rowBg)
+            .clickable(enabled = clickable, onClick = onClick)
+            .heightIn(min = 54.dp)
+            .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(
             modifier = Modifier
-                .padding(horizontal = 12.dp, vertical = 10.dp)
-                .alpha(if (voice.usable) 1f else 0.6f),
+                .weight(1f)
+                .alpha(if (voice.usable) 1f else 0.58f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text(
                     text = voice.displayName,
                     style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                     color = if (voice.usable) Ink else Muted,
-                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
                 )
-                if (onPreview != null) {
-                    TextButton(onClick = onPreview) { Text(if (playing) "停止试听" else "试听") }
+                if (voice.favorite) {
+                    AppIconGlyph(AppIcon.STAR_FILLED, size = 13.dp, tint = MaterialTheme.colorScheme.primary)
                 }
-                if (selected) {
-                    Spacer(Modifier.width(6.dp))
-                    Badge(text = "当前", highlight = true)
-                }
-                Spacer(Modifier.width(6.dp))
-                Badge(text = voiceStatusLabel(voice), highlight = voice.usable && voice.isOffline)
             }
-            Spacer(Modifier.height(2.dp))
-            Text(text = voiceSubtitle(voice), style = MaterialTheme.typography.labelSmall, color = Muted)
-            VoiceCostSummary(app.noveltts.data.voicepack.VoiceCosts.describe(voice))
+            Text(
+                text = meta,
+                style = MaterialTheme.typography.labelSmall,
+                color = Muted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             voice.unusableReason?.takeIf { it.isNotBlank() }?.let { reason ->
-                Spacer(Modifier.height(2.dp))
-                Text(text = reason, style = MaterialTheme.typography.labelSmall, color = Accent)
+                Text(
+                    text = reason,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Accent,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (onPreview != null) {
+            IconButton(
+                onClick = onPreview,
+                modifier = Modifier.semantics {
+                    contentDescription = if (playing) "停止试听 ${voice.displayName}" else "试听 ${voice.displayName}"
+                },
+            ) {
+                AppIconGlyph(
+                    icon = if (playing) AppIcon.STOP else AppIcon.PLAY,
+                    size = 18.dp,
+                    tint = if (playing) MaterialTheme.colorScheme.primary else Ink,
+                )
+            }
+        }
+        if (selected || multiSelect) {
+            Spacer(Modifier.width(2.dp))
+            Box(
+                modifier = Modifier.padding(end = 6.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                AppIconGlyph(
+                    icon = if (selected) AppIcon.CHECK else AppIcon.ADD,
+                    size = 18.dp,
+                    tint = if (selected) MaterialTheme.colorScheme.primary else Muted.copy(alpha = 0.45f),
+                    contentDescription = if (selected) "已选 ${voice.displayName}" else "加入 ${voice.displayName}",
+                )
             }
         }
     }

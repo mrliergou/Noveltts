@@ -113,7 +113,6 @@ internal fun RulesPageScaffold(
     showTitle: Boolean = true,
     replacementMode: Boolean = false,
     importing: Boolean = false,
-    replacementSummary: String = "",
     onShowImportReport: (() -> Unit)? = null,
     controls: @Composable () -> Unit = {},
     content: LazyListScope.() -> Unit,
@@ -139,10 +138,15 @@ internal fun RulesPageScaffold(
     Column(Modifier.fillMaxSize()) {
     if (replacementMode) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            if (density.fontScale > 1.3f) Text(replacementSummary, style = MaterialTheme.typography.bodyMedium, color = Muted)
+            val separateTitle = density.fontScale > 1.2f ||
+                androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp < 360
+            if (separateTitle) Text(description, style = MaterialTheme.typography.titleMedium, color = Ink)
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (density.fontScale <= 1.3f) Text(replacementSummary, style = MaterialTheme.typography.bodyMedium,
-                    color = Muted, modifier = Modifier.weight(1f)) else Spacer(Modifier.weight(1f))
+                if (!separateTitle) {
+                    Text(description, style = MaterialTheme.typography.titleMedium, color = Ink, modifier = Modifier.weight(1f))
+                } else {
+                    Spacer(Modifier.weight(1f))
+                }
                 TextButton(onClick = onCreate, enabled = editable, modifier = Modifier.heightIn(min = 48.dp)) { Text("新增") }
                 Button(onClick = onImport, enabled = editable && !importing, modifier = Modifier.heightIn(min = 48.dp)) {
                     Text(if (importing) "检测中…" else "导入")
@@ -150,7 +154,7 @@ internal fun RulesPageScaffold(
                 RulesOverflowMenu(editable && !importing, onCreateGroup, onImport, onExport,
                     replacementMode = true, onShowImportReport = onShowImportReport)
             }
-            SearchField(query, onQueryChange, "搜索规则、内容或来源", onSearch = { focus.clearFocus() })
+            SearchField(query, onQueryChange, "搜索规则、角色、内容或来源", onSearch = { focus.clearFocus() })
             controls()
             if (importing) {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -463,7 +467,6 @@ internal fun <T> ManagedRulesPage(
         description = description,
         replacementMode = replacementMode,
         importing = importing,
-        replacementSummary = "共 ${rules.size} 条规则",
         onShowImportReport = if (importReport != null) ({ showImportReport = true }) else null,
         controls = {
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -495,7 +498,7 @@ internal fun <T> ManagedRulesPage(
         bannerContent()
         if (replacementMode && rules.isNotEmpty()) item(key = "list-summary") {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("显示 ${visibleRules.size} 条 · ${visibleGroups.size} 个分组", style = MaterialTheme.typography.bodySmall,
+                Text("显示 ${visibleRules.size} / ${rules.size} 条 · ${visibleGroups.size} 个分组", style = MaterialTheme.typography.bodySmall,
                     color = Muted, modifier = Modifier.weight(1f))
                 if (visibleGroups.isNotEmpty()) {
                     val allCollapsed = visibleGroups.all { it.id in collapsed }
@@ -518,8 +521,8 @@ internal fun <T> ManagedRulesPage(
             item(key = "empty") {
                 EmptyState(
                     message = emptyMessage,
-                    actionLabel = when { !editable || importing -> null; replacementMode -> "导入规则文件"; else -> emptyActionLabel },
-                    onAction = { if (replacementMode && editable) importLauncher.launch(arrayOf("*/*")) else onCreate(firstGroupId) },
+                    actionLabel = if (!editable || importing) null else emptyActionLabel,
+                    onAction = { onCreate(selectedGroup ?: firstGroupId) },
                 )
             }
         } else if (visibleRules.isEmpty()) {

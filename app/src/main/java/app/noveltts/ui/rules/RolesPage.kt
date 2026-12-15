@@ -1,5 +1,6 @@
 package app.noveltts.ui.rules
 
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.width
@@ -32,7 +33,8 @@ import app.noveltts.ui.common.voicePreferenceStatus
 import app.noveltts.data.voicepack.VoiceDescriptor
 import app.noveltts.domain.GenderHintMatch
 import app.noveltts.ui.common.ConfirmDialog
-import app.noveltts.ui.common.SectionCard
+import app.noveltts.ui.common.InsetGroupedSection
+import app.noveltts.ui.common.InsetListRow
 import app.noveltts.ui.theme.Accent
 import app.noveltts.ui.theme.Ink
 import app.noveltts.ui.theme.Muted
@@ -40,7 +42,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 @Composable
-fun RolesPage(state: MainUiState, viewModel: MainViewModel) {
+fun RolesPage(
+    state: MainUiState,
+    viewModel: MainViewModel,
+    onOpenGenderRules: (() -> Unit)? = null,
+) {
     val editable = state.rolesLoadError == null
     var editor by remember {
         mutableStateOf<RuleEditorTarget?>(
@@ -58,7 +64,7 @@ fun RolesPage(state: MainUiState, viewModel: MainViewModel) {
     ManagedRulesPage(
         kind = RulesKind.ROLE,
         title = "全局角色",
-        description = "对所有书籍生效；同名角色优先使用「本书人物」配音。",
+        description = "对所有小说生效；同名角色优先使用当前「配音规则」中的人物绑定。",
         emptyMessage = "还没有全局角色。未命中的对话会使用「默认对话音色」。",
         emptyActionLabel = "新建全局角色",
         loadError = state.rolesLoadError,
@@ -83,9 +89,30 @@ fun RolesPage(state: MainUiState, viewModel: MainViewModel) {
         onToggle = viewModel::toggleRole,
         onDelete = { pendingDelete = it },
         bannerContent = {
+            if (onOpenGenderRules != null) {
+                item(key = "gender-hints-entry") {
+                    val activeCustom = state.genderHints.rules.count { it.enabled }
+                    val summary = when {
+                        state.genderHintsLoadError != null -> "读取异常"
+                        activeCustom > 0 && state.genderHints.builtinEnabled -> "自定义 $activeCustom 条 + 内置"
+                        activeCustom > 0 -> "自定义 $activeCustom 条"
+                        state.genderHints.builtinEnabled -> "内置兜底"
+                        else -> "已停用"
+                    }
+                    InsetGroupedSection {
+                        InsetListRow(
+                            leadingIcon = AppIcon.PERSON,
+                            title = "性别提示规则",
+                            subtitle = "全局共用，为未指定偏好的角色提供选声建议",
+                            trailingText = summary,
+                            onClick = onOpenGenderRules,
+                        )
+                    }
+                }
+            }
             if (editable && legacyCount > 0) {
                 item(key = "migrate-auto") {
-                    SectionCard {
+                    InsetGroupedSection(contentPadding = PaddingValues(14.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             AppIconGlyph(AppIcon.INFO, size = 18.dp, tint = Accent)
                             Spacer(Modifier.width(8.dp))

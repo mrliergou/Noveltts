@@ -1,16 +1,34 @@
 package app.noveltts.ui
 
+import app.noveltts.audio.BgmPlaybackState
+import app.noveltts.audio.IndependentBgm
+import app.noveltts.data.config.BgmTrack
 import app.noveltts.data.config.ReadingProfile
 import app.noveltts.data.settings.ThemeColor
+import app.noveltts.data.voicepack.OnlineConnection
+import app.noveltts.data.voicepack.OnlineVoiceAccess
+import app.noveltts.data.voicepack.PackEngine
+import app.noveltts.data.voicepack.PackVoice
 import app.noveltts.data.voicepack.VoiceDescriptor
 import app.noveltts.data.voicepack.VoicePack
 import app.noveltts.domain.BookCharacter
 import app.noveltts.domain.BookLibrary
 import app.noveltts.domain.BookRoleProfile
+import app.noveltts.domain.BookVoiceMode
 import app.noveltts.domain.BuiltInRoleSettings
+import app.noveltts.domain.ReplacementScope
 import app.noveltts.domain.RolePlaybackSettings
 import app.noveltts.domain.RoleRule
+import app.noveltts.ui.books.needsVoiceReview
+import app.noveltts.ui.packs.PackAction
+import app.noveltts.ui.packs.allEnginesUnsupported
+import app.noveltts.ui.packs.packAction
+import app.noveltts.ui.rules.replacementScopeLabel
 import app.noveltts.ui.settings.SettingsDetailPage
+import app.noveltts.ui.settings.ambienceSummary
+import app.noveltts.ui.settings.backgroundMusicStatus
+import app.noveltts.ui.settings.trackGainLabel
+import app.noveltts.ui.settings.trackMixSummary
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import org.junit.Assert.assertEquals
@@ -22,10 +40,129 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class UiStateAndNavigationTest {
+    @Test
+    fun forwardSwitchUsesSavedParametersEvenWithInvalidDraft() {
+        val state = MainUiState(forwardRunning = true, forwardPort = 8088, forwardToken = "saved",
+            forwardDraft = ForwardDraft("", "0.0.0.0", ""))
+        assertFalse(state.forwardToggle(false).enabled)
+        assertNull(state.forwardToggle(false).validationError())
+        assertEquals(8088, state.forwardToggle(true).port)
+        assertEquals("saved", state.forwardToggle(true).token)
+        assertEquals("127.0.0.1", state.forwardToggle(true).bindAddress)
+        assertTrue(MainUiState().forwardToggle(true).token.isNotBlank())
+        val draft = ForwardDraft("8888", "0.0.0.0", " draft ")
+        assertFalse(draft.config(false).enabled)
+        assertTrue(draft.config(true).enabled)
+        assertEquals("draft", draft.config(true).token)
+        assertTrue(draft.copy(token = "").config(true).blockedByMissingToken)
+    }
+
     private fun voice(id: String) = VoiceDescriptor(
         id, "pack", "pack", "fake", id, id, id, "zh-CN",
         0, false, 24000, 1f, 1f, 1f, "", false, true, null,
     )
+
+    @Test
+    fun packImportMatchesOnlyTheRefreshedInstallationAndPreservesExistingOrder() {
+        val old = VoicePack("one", "旧包", installedAt = 1, contentRevision = "a")
+        val other = VoicePack("two", "另一个包", installedAt = 2)
+        val updated = old.copy(installedAt = 3, contentRevision = "b")
+        val added = VoicePack("three", "新包", installedAt = 4)
+        val result = PackImportResult("one", "b", 3)
+        assertTrue(result.matches(updated))
+        assertFalse(result.matches(updated.copy(id = "other")))
+        assertFalse(result.matches(updated.copy(installedAt = 1)))
+        assertFalse(result.matches(updated.copy(contentRevision = "a")))
+        val sorted = listOf(added, updated, other).keepingPackOrder(listOf(other, old))
+        assertEquals(listOf(added, other, updated), sorted)
+        assertEquals(listOf(other, updated), listOf(updated, other).keepingPackOrder(sorted))
+    }
+
+    @Test
+    fun packActionsSeparateHiddenVoicesMissingModelsAndLicenses() {
+        val ok = voice("ok")
+        val license = voice("offline").copy(usable = false, licenseRequired = true)
+        val missing = license.copy(modelMissing = true, modelDirectory = java.io.File("missing"))
+        val hidden = missing.copy(userEnabled = false)
+        assertEquals(PackAction.IMPORT, packAction(emptyList(), false))
+        assertEquals(PackAction.BROWSE, packAction(listOf(ok), false))
+        assertEquals(PackAction.HIDDEN, packAction(listOf(hidden), false))
+        assertEquals(PackAction.MODEL, packAction(listOf(ok, missing), false))
+        assertEquals(PackAction.LICENSE, packAction(listOf(hidden, license), false))
+        val unsupported = VoicePack("p", "包", voices = listOf(PackVoice("v", "音色", engineCode = "unknown")))
+        assertTrue(unsupported.allEnginesUnsupported())
+        assertFalse(unsupported.copy(engines = listOf(PackEngine("unknown", "已接入", true))).allEnginesUnsupported())
+    }
+
+    @Test
+    fun accountAndVoiceProbeFailuresHaveDifferentDestinations() {
+        val login = voice("online").copy(isOnline = true, usable = false,
+            connection = OnlineConnection("https://example.org", "bearer", "/tts"))
+        assertEquals(PackAction.ACCOUNT, packAction(listOf(login), true))
+        val connected = login.copy(accountStamp = "connected")
+        for (status in listOf(401, 403)) {
+            assertEquals(PackAction.ACCOUNT, packAction(listOf(connected.copy(onlineStatus = status)), true))
+        }
+        val failed = connected.copy(onlineStatus = OnlineVoiceAccess.PROBE_FAILED)
+        assertEquals(PackAction.CHECK, packAction(listOf(failed), true))
+        assertEquals(PackAction.HIDDEN, packAction(listOf(failed.copy(userEnabled = false)), true))
+    }
+
+    @Test
+    fun rosterReviewHonorsExplicitDefaultAndPreservedBindings() {
+        val available = setOf("usable")
+        val person = BookCharacter(name = "老周")
+        assertTrue(person.needsVoiceReview(available))
+        assertFalse(person.copy(voiceMode = BookVoiceMode.DEFAULT).needsVoiceReview(available))
+        assertFalse(person.copy(voiceId = "usable").needsVoiceReview(available))
+        assertTrue(person.copy(voiceId = "gone", voiceMode = BookVoiceMode.FIXED).needsVoiceReview(available))
+    }
+
+    @Test
+    fun replacementLabelsShowOnlyTheActualScope() {
+        assertEquals("全文", replacementScopeLabel(ReplacementScope.ALL, "老周"))
+        assertEquals("仅旁白", replacementScopeLabel(ReplacementScope.NARRATION, null))
+        assertEquals("仅对话", replacementScopeLabel(ReplacementScope.DIALOGUE, null))
+        assertEquals("全局角色 · 老周", replacementScopeLabel(ReplacementScope.ROLE, "老周"))
+        assertTrue(replacementScopeLabel(ReplacementScope.ROLE, null).contains("失效"))
+    }
+
+    @Test
+    fun trackSummaryUsesPlaybackCurveAndClippingLimit() {
+        assertEquals("跟随歌单", trackGainLabel(100))
+        assertEquals("减半", trackGainLabel(50))
+        assertEquals("1.5×", trackGainLabel(150))
+        assertEquals("歌单已静音", trackMixSummary(0, 50))
+        assertEquals("此曲已静音", trackMixSummary(20, 0))
+        assertTrue(trackMixSummary(20, 100).endsWith("-34.9 dB"))
+        assertTrue(trackMixSummary(100, 200).endsWith(" 0.0 dB"))
+    }
+
+    @Test
+    fun musicStatusSeparatesPreviewFromAutomaticPlaybackAndPermissionErrors() {
+        val empty = MainUiState(bgmEnabled = false, bgmVolume = 20)
+        assertTrue(backgroundMusicStatus(empty).contains("首次添加"))
+        val track = BgmTrack(uri = "content://music/one", displayName = "雨声")
+        val playlist = empty.copy(bgmTracks = listOf(track))
+        val manual = BgmPlaybackState(independent = IndependentBgm.PLAYING, isPlaying = true, currentTrackName = track.displayName)
+        assertEquals("独立播放中 · 雨声", backgroundMusicStatus(playlist.copy(bgmPlayback = manual)))
+        assertEquals("已暂停 · 雨声", backgroundMusicStatus(playlist.copy(
+            bgmPlayback = manual.copy(independent = IndependentBgm.PAUSED, isPlaying = false),
+        )))
+        assertTrue(backgroundMusicStatus(playlist).contains("已关"))
+        val preview = playlist.copy(bgmPlayback = BgmPlaybackState(isPlaying = true, isPreview = true,
+            currentTrackId = track.id, currentTrackName = track.displayName))
+        assertTrue(ambienceSummary(preview).contains("试听中"))
+        assertEquals("试听中 · 雨声", backgroundMusicStatus(preview))
+        assertEquals("伴播中 · 雨声", backgroundMusicStatus(preview.copy(
+            bgmEnabled = true, bgmPlayback = preview.bgmPlayback.copy(isPreview = false))))
+        assertEquals("歌单已静音", backgroundMusicStatus(preview.copy(bgmVolume = 0)))
+        val mutedTrack = preview.copy(bgmTracks = listOf(track.copy(volumePercent = 0)))
+        assertEquals("单曲已静音 · 雨声", backgroundMusicStatus(mutedTrack))
+        assertTrue(ambienceSummary(mutedTrack).contains("当前曲目已静音"))
+        assertTrue(backgroundMusicStatus(playlist.copy(bgmMissingPermissionUris = setOf(track.uri))).contains("重新授权"))
+        assertEquals("读取失败", backgroundMusicStatus(playlist.copy(bgmPlayback = BgmPlaybackState(lastError = "读取失败"))))
+    }
 
     @Test
     fun readingRequestFreezesPlanInputsPreservesMissingBindingsAndBlocksCorruptBooks() {
@@ -106,11 +243,69 @@ class UiStateAndNavigationTest {
         assertNull(reset.settingsDetail)
 
         val root = MutableStateFlow(appearance)
-        root.update { it.copy(isSpeaking = true, completedSegments = 3, themeColor = ThemeColor.ROSE) }
+        root.update { it.copy(isSpeaking = true, completedSegments = 3, themeColor = ThemeColor.ROSE, pureBlackDark = true) }
         val back = root.value.backToParent()
         assertTrue(back.isSpeaking)
         assertEquals(3, back.completedSegments)
         assertEquals(ThemeColor.ROSE, back.themeColor)
+        assertTrue(back.pureBlackDark)
+
+        // Stage 2: 首屏改名「朗读」、氛围与日志收编统一推送栈、语音包音色与管理声音无 Dialog 叠加推送。
+        assertEquals("朗读", AppSection.WORKBENCH.label)
+        assertEquals("氛围与音效", SettingsDetailPage.BACKGROUND_MUSIC.title)
+        assertEquals("诊断日志", SettingsDetailPage.LOGS.title)
+        val logsFromWorkbench = MainUiState(section = AppSection.WORKBENCH)
+            .openPage(PageDestination(AppSection.SETTINGS, SettingsDetailPage.LOGS))
+        assertTrue(logsFromWorkbench.isDetailPage)
+        assertEquals(AppSection.WORKBENCH, logsFromWorkbench.backToParent().section)
+
+        val packRoot = MainUiState(section = AppSection.PACKS)
+        val packVoices = packRoot.openPage(PageDestination(AppSection.PACKS, voiceSourceDetailKey = "pack:pack-1"))
+        assertTrue(packVoices.isDetailPage && packVoices.voiceSourceDetailKey == "pack:pack-1")
+        assertEquals(packRoot, packVoices.backToParent())
+        val serviceRoot = MainUiState(section = AppSection.ONLINE_SERVICES)
+        val serviceVoices = serviceRoot.openPage(PageDestination(AppSection.ONLINE_SERVICES, voiceSourceDetailKey = "service:service-1"))
+        assertTrue(serviceVoices.isDetailPage && serviceVoices.voiceSourceDetailKey == "service:service-1")
+        assertEquals(serviceRoot, serviceVoices.backToParent())
+
+        val serviceEditor = serviceVoices.openPage(
+            PageDestination(AppSection.ONLINE_SERVICES, onlineEditor = OnlineEditor.VOICE, voiceSourceDetailKey = "service:service-1"),
+        )
+        assertTrue(serviceEditor.isDetailPage && serviceEditor.onlineEditor == OnlineEditor.VOICE)
+        assertEquals(serviceVoices, serviceEditor.backToParent())
+        val voiceCheck = serviceVoices.openPage(
+            PageDestination(AppSection.ONLINE_SERVICES, voiceSourceDetailKey = "service:service-1", voiceCheckFilter = ""),
+        )
+        assertTrue(voiceCheck.isDetailPage && voiceCheck.voiceCheckFilter == "")
+        assertEquals(serviceVoices, voiceCheck.backToParent())
+        val serviceSettings = serviceRoot.openPage(
+            PageDestination(AppSection.ONLINE_SERVICES, onlineEditor = OnlineEditor.SERVICE),
+        )
+        assertEquals(serviceRoot, serviceSettings.backToParent())
+        val rolesCaller = MainUiState(section = AppSection.BOOKS, rolesTab = RolesSubTab.GLOBAL)
+        val manageSounds = rolesCaller.openPage(PageDestination(AppSection.PACKS, voiceSourceDetailKey = "pack:pack-1", managedSoundSource = "pack:pack-1"))
+        assertTrue(manageSounds.isDetailPage && manageSounds.managedSoundSource == "pack:pack-1")
+        assertEquals(rolesCaller, manageSounds.backToParent())
+        assertTrue(manageSounds.backToParent().globalRolesTab)
+
+        // Stage 3: 角色子页签更名「配音规则」，声音池、忽略池与说话人识别词表/编辑页均走统一推送栈返回来源。
+        assertEquals("配音规则", RolesSubTab.BOOK.label)
+        val rolesRoot = MainUiState(section = AppSection.BOOKS, rolesTab = RolesSubTab.BOOK)
+        val poolDetail = rolesRoot.openPage(PageDestination(AppSection.BOOKS, rolesTab = RolesSubTab.BOOK, roleDetail = RoleDetailPage.VOICE_POOL))
+        assertTrue(poolDetail.isDetailPage && poolDetail.roleDetail == RoleDetailPage.VOICE_POOL)
+        assertEquals(rolesRoot, poolDetail.backToParent())
+        val ignoredDetail = rolesRoot.openPage(PageDestination(AppSection.BOOKS, rolesTab = RolesSubTab.BOOK, roleDetail = RoleDetailPage.IGNORED_NAMES))
+        assertTrue(ignoredDetail.isDetailPage && ignoredDetail.roleDetail == RoleDetailPage.IGNORED_NAMES)
+        assertEquals(rolesRoot, ignoredDetail.backToParent())
+        val cuesDetail = rolesRoot.openPage(PageDestination(AppSection.BOOKS, rolesTab = RolesSubTab.BOOK, roleDetail = RoleDetailPage.ADVANCED_RECOGNITION))
+        val cuesEditor = cuesDetail.openPage(PageDestination(AppSection.BOOKS, rolesTab = RolesSubTab.BOOK, roleDetail = RoleDetailPage.SPEAKER_CUE_EDITOR))
+        assertEquals(cuesDetail, cuesEditor.backToParent())
+        val genderEditor = cuesDetail.openPage(PageDestination(AppSection.BOOKS, rolesTab = RolesSubTab.BOOK, roleDetail = RoleDetailPage.GENDER_HINT_EDITOR))
+        assertEquals(cuesDetail, genderEditor.backToParent())
+        assertEquals(rolesRoot, cuesDetail.backToParent())
+        val fromReadingSettings = MainUiState(section = AppSection.SETTINGS, settingsDetail = SettingsDetailPage.READING)
+            .openPage(PageDestination(AppSection.BOOKS, rolesTab = RolesSubTab.BOOK, roleDetail = RoleDetailPage.ADVANCED_RECOGNITION))
+        assertEquals(SettingsDetailPage.READING, fromReadingSettings.backToParent().settingsDetail)
     }
 
     @Test

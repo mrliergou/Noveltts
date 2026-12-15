@@ -3,6 +3,9 @@ package app.noveltts.ui
 import android.app.Application
 import android.content.Intent
 import android.net.Uri
+import app.noveltts.data.config.BookLibraryJson
+import app.noveltts.domain.CueProfile
+import app.noveltts.domain.CueProfiles
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -140,6 +143,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             ForwardController.state.collect { runtime ->
                 _uiState.update { it.copy(forwardRunning = runtime.running, forwardApplying = runtime.applying,
+                    forwardEnabled = if (runtime.port != 0 && !runtime.applying && runtime.error == null)
+                        runtime.desiredEnabled else it.forwardEnabled,
                     forwardError = runtime.error, forwardActiveRequests = runtime.activeRequests,
                     forwardQueuedRequests = runtime.queuedRequests) }
             }
@@ -149,23 +154,107 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectSection(section: AppSection) {
         _uiState.update {
-            if (section == AppSection.REPLACEMENTS) it.openPage(PageDestination(section, globalRolesTab = it.globalRolesTab))
+            if (section == AppSection.REPLACEMENTS) it.openPage(PageDestination(section, rolesTab = it.rolesTab))
             else it.selectRootPage(section)
         }
         if (section == AppSection.BOOKS) refreshBooks()
     }
 
     fun openRoles(global: Boolean = false) {
-        _uiState.update { it.openPage(PageDestination(AppSection.BOOKS, globalRolesTab = global)) }
+        val tab = if (global) RolesSubTab.GLOBAL else RolesSubTab.BOOK
+        _uiState.update { it.openPage(PageDestination(AppSection.BOOKS, rolesTab = tab)) }
         refreshBooks()
     }
 
-    fun openSettingsDetail(page: app.noveltts.ui.settings.SettingsDetailPage) {
-        _uiState.update { it.openPage(PageDestination(AppSection.SETTINGS, page, it.globalRolesTab)) }
+    fun openRoleDetail(detail: RoleDetailPage) {
+        _uiState.update {
+            it.openPage(PageDestination(AppSection.BOOKS, rolesTab = RolesSubTab.BOOK, roleDetail = detail))
+        }
     }
 
-    fun openOnlineServices() {
-        _uiState.update { it.openPage(PageDestination(AppSection.ONLINE_SERVICES, globalRolesTab = it.globalRolesTab)) }
+    fun openAdvancedRecognition(tab: Int = 0) {
+        val clamped = tab.coerceIn(0, 1)
+        _uiState.update {
+            it.copy(advancedRecognitionTab = clamped)
+                .openPage(PageDestination(AppSection.BOOKS, rolesTab = it.rolesTab, roleDetail = RoleDetailPage.ADVANCED_RECOGNITION))
+        }
+    }
+
+    fun selectAdvancedRecognitionTab(tab: Int) {
+        _uiState.update { it.copy(advancedRecognitionTab = tab.coerceIn(0, 1)) }
+    }
+
+    fun openGenderHintEditor(original: app.noveltts.domain.GenderHintRule? = null) {
+        _uiState.update {
+            it.copy(genderHintEditorDraft = GenderHintEditorDraft(original = original))
+                .openPage(PageDestination(AppSection.BOOKS, rolesTab = it.rolesTab, roleDetail = RoleDetailPage.GENDER_HINT_EDITOR))
+        }
+    }
+
+    fun updateGenderHintDraft(transform: (GenderHintEditorDraft) -> GenderHintEditorDraft) {
+        _uiState.update { state ->
+            val current = state.genderHintEditorDraft ?: return@update state
+            state.copy(genderHintEditorDraft = transform(current))
+        }
+    }
+
+    fun closeGenderHintEditor() {
+        _uiState.update { it.copy(genderHintEditorDraft = null).backToParent() }
+    }
+
+    fun openSettingsDetail(page: app.noveltts.ui.settings.SettingsDetailPage) {
+        _uiState.update { it.openPage(PageDestination(AppSection.SETTINGS, page, it.rolesTab)) }
+    }
+
+    fun openLogs() = openSettingsDetail(app.noveltts.ui.settings.SettingsDetailPage.LOGS)
+
+    fun openAmbience() = openSettingsDetail(app.noveltts.ui.settings.SettingsDetailPage.BACKGROUND_MUSIC)
+
+    fun openOnlineEditor(editor: OnlineEditor) {
+        _uiState.update { it.openPage(it.destination().copy(onlineEditor = editor)) }
+    }
+
+    fun openVoiceCheck(filter: String = "") {
+        stopPreview()
+        _uiState.update { it.openPage(it.destination().copy(voiceCheckFilter = filter)) }
+    }
+
+    fun openPackVoices(packId: String, checkVoices: Boolean = false) {
+        if (checkVoices) {
+            stopPreview()
+            _uiState.update {
+                it.openPage(it.destination().copy(voiceSourceDetailKey = "pack:$packId", voiceCheckFilter = ""))
+            }
+        } else openSourceVoices("pack:$packId")
+    }
+
+    fun openSourceVoices(sourceKey: String) {
+        val section = if (sourceKey.startsWith("pack:")) AppSection.PACKS else AppSection.ONLINE_SERVICES
+        _uiState.update {
+            it.openPage(
+                PageDestination(
+                    section = section,
+                    rolesTab = it.rolesTab,
+                    voiceSourceDetailKey = sourceKey,
+                    managedSoundSource = it.managedSoundSource,
+                ),
+            )
+        }
+    }
+
+    fun openManageSounds(source: String) {
+        val target = soundSectionForSource(source)
+        val initialSourceKey = source.takeIf { it.startsWith("pack:") || it.startsWith("service:") }
+        _uiState.update {
+            it.openPage(
+                PageDestination(
+                    section = target,
+                    rolesTab = it.rolesTab,
+                    voiceSourceDetailKey = initialSourceKey,
+                    managedSoundSource = source.ifBlank { "all" },
+                ),
+            )
+        }
     }
 
     fun switchSoundSection(section: AppSection) {
@@ -185,7 +274,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         rulesRepository.withConfigurationLock {
             val hints = runCatching { rulesRepository.loadGenderHints() }.getOrDefault(_uiState.value.genderHints)
-            val result = runCatching { _uiState.value.usableVoices.associate { it.systemName to it.gender }.let { bookRepository.prepare(it.keys, it, hints) } }
+            val result = runCatching { _uiState.value.usableVoices.associate { it.systemName to it.gender }.let { bookRepository.ensureDefaultProfile(it.keys, it, hints) } }
             val nextLibrary = result.getOrDefault(_uiState.value.bookLibrary)
             val bookHints = computeBookHints(nextLibrary, hints)
             _uiState.update { it.copy(bookLibrary = nextLibrary, booksLoadError = result.exceptionOrNull()?.message, bookCharacterHints = bookHints) }
@@ -193,13 +282,96 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshPreview()
     }
 
-    fun selectRoleTab(global: Boolean) {
-        _uiState.update { it.copy(globalRolesTab = global) }
+    fun selectRoleTab(tab: RolesSubTab) {
+        _uiState.update { it.copy(rolesTab = tab) }
     }
 
     fun prepareGlobalRole(book: BookRoleProfile, character: BookCharacter) = bookOperations.prepareGlobalRole(book, character)
 
     suspend fun createBook(book: BookRoleProfile): Result<Unit> = bookOperations.createBook(book)
+
+    suspend fun saveCues(expected: CueProfiles, updated: CueProfiles) = bookOperations.saveCues(expected, updated)
+
+    fun openSpeakerCueEditor(
+        profile: CueProfile? = null,
+        existing: Boolean = false,
+        label: String = profile?.name.orEmpty(),
+    ) {
+        val baseWords = profile?.words ?: app.noveltts.domain.CueWords.DEFAULT
+        val draft = CueEditorDraft(
+            profileId = if (existing) requireNotNull(profile).id else "",
+            originalName = if (existing) requireNotNull(profile).name else "",
+            originalWords = baseWords,
+            name = label,
+            words = baseWords,
+        )
+        _uiState.update {
+            it.copy(cueEditorDraft = draft)
+                .openPage(PageDestination(AppSection.BOOKS, rolesTab = RolesSubTab.BOOK, roleDetail = RoleDetailPage.SPEAKER_CUE_EDITOR))
+        }
+    }
+
+    fun updateSpeakerCueDraft(transform: (CueEditorDraft) -> CueEditorDraft) {
+        _uiState.update { state ->
+            val current = state.cueEditorDraft ?: return@update state
+            state.copy(cueEditorDraft = transform(current).copy(error = null))
+        }
+    }
+
+    fun closeSpeakerCueEditor() {
+        _uiState.update { it.copy(cueEditorDraft = null).backToParent() }
+    }
+
+    fun saveSpeakerCueDraft() {
+        val snapshot = _uiState.value
+        val draft = snapshot.cueEditorDraft ?: return
+        if (snapshot.bookBusy) return
+        val profiles = snapshot.bookLibrary.cues ?: CueProfiles()
+        val existing = if (draft.profileId.isNotEmpty()) profiles.items.firstOrNull { it.id == draft.profileId } else null
+        if (draft.profileId.isNotEmpty() && (existing == null || existing.name != draft.originalName || existing.words != draft.originalWords)) {
+            _uiState.update { it.copy(cueEditorDraft = draft.copy(error = "识别方案已变化，请返回后重新打开编辑")) }
+            return
+        }
+        val label = draft.name.trim()
+        if (label.isBlank() || label.length > 32 || label.any(Char::isISOControl)) {
+            _uiState.update { it.copy(cueEditorDraft = draft.copy(error = "请输入 1–32 个字的方案名称")) }
+            return
+        }
+        if (label == "内置默认" || profiles.items.any { it.name == label && it.id != draft.profileId }) {
+            _uiState.update { it.copy(cueEditorDraft = draft.copy(error = "方案名称重复或不可使用「内置默认」")) }
+            return
+        }
+        if (draft.isNew && profiles.items.size >= BookLibraryJson.MAX_CUE_PROFILES) {
+            _uiState.update { it.copy(cueEditorDraft = draft.copy(error = "最多保存 ${BookLibraryJson.MAX_CUE_PROFILES} 套自定义识别方案")) }
+            return
+        }
+        val normalized = runCatching { app.noveltts.domain.CueWords.normalize(draft.words.groups) }.getOrElse { err ->
+            _uiState.update { it.copy(cueEditorDraft = draft.copy(error = err.message ?: "词表校验失败")) }
+            return
+        }
+        val nextProfile = existing?.copy(name = label, words = normalized) ?: CueProfile(label, normalized)
+        val activate = draft.isNew || profiles.activeId == existing?.id
+        viewModelScope.launch {
+            bookOperations.saveCues(profiles, profiles.save(nextProfile, activate = activate)).fold(
+                onSuccess = {
+                    _uiState.update { it.copy(cueEditorDraft = null).backToParent() }
+                },
+                onFailure = { err ->
+                    _uiState.update { state ->
+                        state.copy(cueEditorDraft = state.cueEditorDraft?.copy(error = err.message ?: "保存失败"))
+                    }
+                },
+            )
+        }
+    }
+
+    suspend fun exportCues(uri: Uri, profile: CueProfile) = withContext(Dispatchers.IO) {
+        runCatching { writeJsonTo(uri, BookLibraryJson.exportCueProfile(profile)) }
+    }
+
+    suspend fun importCues(uri: Uri) = withContext(Dispatchers.IO) {
+        runCatching { BookLibraryJson.importCueProfile(configurationFiles.readImportText(uri)) }
+    }
 
     fun selectBook(id: String, expectedRevision: String) = bookOperations.selectBook(id, expectedRevision)
 
@@ -213,6 +385,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setBookAutoAdopt(expected: BookRoleProfile, enabled: Boolean) = bookOperations.setBookAutoAdopt(expected, enabled)
     fun reassignBookPoolCharacters(expected: BookRoleProfile) = bookOperations.reassignBookPoolCharacters(expected)
     fun ignoreBookCandidate(expected: BookRoleProfile, name: String) = bookOperations.ignoreBookCandidate(expected, name)
+    suspend fun addIgnoredBookName(expected: BookRoleProfile, rawName: String): Result<Boolean> = bookOperations.addIgnoredBookName(expected, rawName)
     fun removeIgnoredBookName(expected: BookRoleProfile, name: String) = bookOperations.removeIgnoredBookName(expected, name)
     fun resetIgnoredBookNames(expected: BookRoleProfile) = bookOperations.resetIgnoredBookNames(expected)
     suspend fun deleteBookCharacter(expected: BookRoleProfile, id: String): Result<Unit> = bookOperations.deleteBookCharacter(expected, id)
@@ -352,10 +525,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(themeColor = app.noveltts.data.settings.ThemeColor.fromStorage(settings.themeColor)) }
     }
 
+    fun setPureBlackDark(enabled: Boolean) {
+        if (_uiState.value.pureBlackDark == enabled) return
+        settings.pureBlackDark = enabled
+        _uiState.update { it.copy(pureBlackDark = settings.pureBlackDark) }
+    }
+
     fun resetAppearance() {
         settings.resetAppearance()
-        _uiState.update { it.copy(themeMode = ThemeMode.DEFAULT,
-            themeColor = app.noveltts.data.settings.ThemeColor.DEFAULT) }
+        _uiState.update {
+            it.copy(
+                themeMode = ThemeMode.DEFAULT,
+                themeColor = app.noveltts.data.settings.ThemeColor.DEFAULT,
+                pureBlackDark = SettingsStore.DEFAULT_PURE_BLACK_DARK,
+            )
+        }
     }
 
     private val keepAwakeMutex = kotlinx.coroutines.sync.Mutex()
@@ -439,6 +623,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 try { refreshConfiguration(voicesOnly) }
                 catch (error: kotlinx.coroutines.CancellationException) { throw error }
                 catch (error: Exception) { _uiState.update { it.copy(startupLoading = false,
+                    packStatus = if (it.lastPackImport != null) "语音包已导入，暂时无法确认可用音色" else it.packStatus,
                     startupError = if (!initialLoad.isCompleted) "配置读取失败：${error.message}" else null,
                     statusMessage = "配置读取失败：${error.message}") } }
             }
@@ -479,7 +664,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val replacements = if (onlyVoices) null else loadRules { rulesRepository.loadReplacements() }
             val genderHintsResult = if (onlyVoices) null else runCatching { rulesRepository.loadGenderHints() }
             val activeGenderHints = genderHintsResult?.getOrNull() ?: _uiState.value.genderHints
-            val books = runCatching { bookRepository.prepare(voices.filter { it.usable }.mapTo(HashSet()) { it.systemName }, voices.associate { it.systemName to it.gender }, activeGenderHints) }
+            val books = runCatching { bookRepository.ensureDefaultProfile(voices.filter { it.usable }.mapTo(HashSet()) { it.systemName }, voices.associate { it.systemName to it.gender }, activeGenderHints) }
             val overrides = runCatching { voiceOverrides.load() }
             val effectiveLibrary = books.getOrNull() ?: _uiState.value.bookLibrary
             val effectiveRoles = roles?.getOrNull()?.items ?: _uiState.value.roles
@@ -490,7 +675,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     recoveryWarning = app.noveltts.data.backup.ConfigurationRecovery.lastError,
-                    packs = packs,
+                    packs = packs.keepingPackOrder(it.packs),
+                    packStatus = if (it.lastPackImport != null && packs.none(it.lastPackImport::matches))
+                        "语音包已导入，暂时无法确认可用音色" else it.packStatus,
                     packProblems = packStore.problems() + listOfNotNull(registry.serviceProblem),
                     voiceOverrides = overrides.getOrDefault(emptyMap()),
                     voiceOverridesError = overrides.exceptionOrNull()?.message,
@@ -986,6 +1173,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun restoreBgmTrack(track: BgmTrack, index: Int) {
+        viewModelScope.launch {
+            bgmMutex.withLock {
+                val current = _uiState.value
+                if (current.bgmTracks.any { it.id == track.id || it.uri == track.uri }) return@withLock
+                val restored = current.bgmTracks.toMutableList()
+                restored.add(index.coerceIn(0, restored.size), track)
+                persistBgmPlaylist(BgmPlaylist(restored, current.bgmFolders), autoEnable = false, notice = "已恢复《${track.displayName}》")
+            }
+        }
+    }
+
     fun clearBgmPlaylist() {
         BgmCoordinator.stopPreview()
         viewModelScope.launch {
@@ -1001,9 +1200,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(bgmMissingPermissionUris = missing) }
     }
 
-    fun toggleBgmPreview(trackId: String? = null) {
-        val bgmState = _uiState.value.bgmPlayback
-        if (bgmState.isPreview && (trackId == null || bgmState.currentTrackId == trackId)) {
+    fun toggleBgmPlayback(trackId: String? = null) {
+        val bgmState = BgmCoordinator.state.value
+        val sameTrack = trackId == null || bgmState.currentTrackId == trackId
+        if (bgmState.independent.active) {
+            val pause = sameTrack && bgmState.independent == IndependentBgm.PLAYING
+            BgmCoordinator.setIndependent(getApplication(), if (pause) IndependentBgm.PAUSED else IndependentBgm.PLAYING, trackId)
+        } else if (bgmState.isPreview && sameTrack) {
             BgmCoordinator.stopPreview()
         } else {
             BgmCoordinator.startPreview(getApplication(), trackId)
@@ -1065,13 +1268,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    suspend fun applyForwardConfig(config: ForwardConfig): Result<String> {
-        val result = ForwardController.apply(getApplication(), config)
-        return result.map { runtime ->
-            val message = if (runtime.running) "HTTP 转发已监听 ${runtime.host}:${runtime.port}" else "HTTP 转发已停止"
-            _uiState.update { it.copy(forwardEnabled = settings.forwardEnabled, forwardPort = settings.forwardPort,
-                forwardBind = settings.forwardBind, forwardToken = settings.forwardToken, statusMessage = message) }
-            message
+    fun editForward(draft: ForwardDraft?) {
+        _uiState.update { state -> state.copy(forwardDraft = draft?.takeUnless { it == state.savedForward }) }
+    }
+
+    fun toggleForward(enabled: Boolean) = applyForwardConfig(_uiState.value.forwardToggle(enabled), false)
+
+    fun applyForwardParameters() {
+        val state = _uiState.value
+        val draft = state.forwardDraft ?: return
+        applyForwardConfig(draft.config(state.forwardRunning), true)
+    }
+
+    private fun applyForwardConfig(config: ForwardConfig, parameters: Boolean) {
+        if (_uiState.value.forwardApplying || ForwardController.state.value.applying) return
+        _uiState.update { it.copy(forwardApplying = true, forwardError = null) }
+        viewModelScope.launch {
+            ForwardController.apply(getApplication(), config).onSuccess { runtime ->
+                val message = when {
+                    parameters && !runtime.running -> "监听参数已保存"
+                    runtime.running -> "HTTP 转发已监听 ${runtime.host}:${runtime.port}"
+                    else -> "HTTP 转发已停止"
+                }
+                _uiState.update { it.copy(forwardEnabled = config.enabled, forwardPort = config.port,
+                    forwardBind = config.host, forwardToken = config.token, statusMessage = message,
+                    forwardDraft = when {
+                        parameters -> null
+                        it.forwardDraft?.token == it.forwardToken -> it.forwardDraft.copy(token = config.token)
+                        else -> it.forwardDraft
+                    }, forwardApplying = false) }
+            }.onFailure { error ->
+                _uiState.update { it.copy(forwardApplying = false, forwardError =
+                    ForwardController.state.value.error ?: error.message ?: "转发设置未生效") }
+            }
         }
     }
     private fun refreshForwardServer() { ForwardController.startConfigured(getApplication()) }
@@ -1083,16 +1312,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         expected: app.noveltts.data.voicepack.VoiceOverride?): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching { voiceOverrides.save(id, draft, expected); VoicePackEvents.notifyChanged(getApplication()); refreshAll() }
     }
-    suspend fun setVoicesVisible(ids: Collection<String>, visible: Boolean): Result<Int> = withContext(Dispatchers.IO) {
-        val unique = ids.filter { it.isNotBlank() }.distinct()
-        if (unique.isEmpty()) return@withContext Result.success(0)
+    suspend fun curateVoices(
+        voices: List<VoiceDescriptor>,
+        patch: app.noveltts.data.voicepack.VoiceCurationPatch,
+    ): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
-            voiceOverrides.saveBatch(unique.associateWith { visible })
-            VoicePackEvents.notifyChanged(getApplication())
-            refreshAll()
-            unique.size
+            app.noveltts.data.voicepack.VoiceCurationRepository(getApplication()).apply(voices, patch).also {
+                if (it > 0) refreshAll()
+            }
         }
     }
+
     fun recoverVoiceOverrides() {
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) { runCatching { voiceOverrides.recoverBackup(); VoicePackEvents.notifyChanged(getApplication()) } }
@@ -1180,6 +1410,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         edgeEndpoint = settings.edgeEndpoint,
         themeMode = ThemeMode.fromStorage(settings.themeMode),
         themeColor = app.noveltts.data.settings.ThemeColor.fromStorage(settings.themeColor),
+        pureBlackDark = settings.pureBlackDark,
         catalogUrl = preferences.getString(KEY_CATALOG_URL, "").orEmpty(),
     )
 

@@ -22,6 +22,19 @@ import app.noveltts.data.voicepack.VoicePackStore
 import app.noveltts.domain.RuleSet
 import java.io.File
 
+data class PackImportResult(val id: String, val revision: String, val installedAt: Long) {
+    fun matches(pack: VoicePack): Boolean =
+        pack.id == id && pack.contentRevision == revision && pack.installedAt == installedAt
+}
+
+/** 商店按最新安装时间排序。覆盖导入只更新旧位置的内容，新包继续排在前面。 */
+internal fun List<VoicePack>.keepingPackOrder(previous: List<VoicePack>): List<VoicePack> {
+    if (previous.isEmpty() || isEmpty()) return this
+    val byId = associateBy { it.id }
+    val existing = previous.mapTo(HashSet()) { it.id }
+    return filterNot { it.id in existing } + previous.mapNotNull { byId[it.id] }
+}
+
 internal class PackOperations(
     private val application: Application,
     private val scope: kotlinx.coroutines.CoroutineScope,
@@ -65,10 +78,10 @@ internal class PackOperations(
         if (_uiState.value.packBusyId != null) return
         val url = _uiState.value.catalogUrl.trim()
         if (url.isEmpty()) {
-            _uiState.update { it.copy(packStatus = "请先填写在线目录地址") }
+            _uiState.update { it.copy(packStatus = "请先填写在线目录地址", lastPackImport = null) }
             return
         }
-        updatePackBusy(PACK_BUSY_CATALOG, "正在拉取在线语音包目录…")
+        updatePackBusy(PACK_BUSY_CATALOG, "正在刷新在线目录…")
         scope.launch {
             val result = withContext(Dispatchers.IO) { runCatching { VoicePackCatalog.fetch(url) } }
             result.onSuccess { entries ->
@@ -77,7 +90,7 @@ internal class PackOperations(
                         catalog = entries,
                         packBusyId = null,
                         packProgress = -1,
-                        packStatus = if (entries.isEmpty()) "目录里暂时没有语音包" else "在线语音包 ${entries.size} 个",
+                        packStatus = if (entries.isEmpty()) "目录里暂时没有语音包" else "目录中有 ${entries.size} 个语音包",
                     )
                 }
             }.onFailure { error ->
@@ -190,26 +203,19 @@ internal class PackOperations(
                 refreshVoices()
             }
             _uiState.update {
-                it.copy(packStatus = if (removed) "已删除「${pack.name}」" else "删除失败：${pack.name}")
+                it.copy(packStatus = if (removed) "已删除「${pack.name}」" else "删除失败：${pack.name}", lastPackImport = null)
             }
         }
     }
 
-    private fun installedPackSummary(pack: VoicePack): String {
-        val connected = pack.engines.filter { it.supported }.map { it.code }.toSet()
-        val count = pack.voices.count { it.engineCode in connected }
-        return "已导入「${pack.name}」（可用音色 $count / 共 ${pack.voices.size} 个）"
-    }
+    private fun installedPackSummary(pack: VoicePack): String =
+        "已导入「${pack.name}」，正在检查音色…"
 
     private fun finishPackOperation(
         result: Result<VoicePack>,
         success: (VoicePack) -> String,
         failure: (Throwable) -> String,
     ) {
-        result.onSuccess {
-            VoicePackEvents.notifyChanged(application)
-            refreshVoices()
-        }
         val status = result.fold(success) { error ->
             if (error is PackUpdateCancelled) error.message.orEmpty()
             else {
@@ -222,12 +228,19 @@ internal class PackOperations(
                 packBusyId = null,
                 packProgress = -1,
                 packStatus = status,
+                lastPackImport = result.getOrNull()?.let { pack ->
+                    PackImportResult(pack.id, pack.contentRevision, pack.installedAt)
+                },
             )
+        }
+        result.onSuccess {
+            VoicePackEvents.notifyChanged(application)
+            refreshVoices()
         }
     }
 
     private fun updatePackBusy(id: String, status: String) {
-        _uiState.update { it.copy(packBusyId = id, packProgress = -1, packStatus = status) }
+        _uiState.update { it.copy(packBusyId = id, packProgress = -1, packStatus = status, lastPackImport = null) }
     }
 
     private companion object {

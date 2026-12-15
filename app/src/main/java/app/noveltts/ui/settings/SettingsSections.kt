@@ -1,6 +1,7 @@
 package app.noveltts.ui.settings
 
-import androidx.compose.foundation.clickable
+import app.noveltts.audio.IndependentBgm
+
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -15,6 +16,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
@@ -22,106 +24,200 @@ import androidx.compose.ui.unit.dp
 import app.noveltts.data.update.UpdateCheckResult
 import app.noveltts.ui.MainUiState
 import app.noveltts.ui.MainViewModel
+import app.noveltts.ui.common.AmbienceIndicator
+import app.noveltts.ui.common.AmbienceStatusGlyph
 import app.noveltts.ui.common.AppIcon
-import app.noveltts.ui.common.AppIconGlyph
 import app.noveltts.ui.common.AppIntSliderRow
+import app.noveltts.ui.common.InsetDivider
+import app.noveltts.ui.common.InsetGroupedSection
+import app.noveltts.ui.common.InsetListRow
+import app.noveltts.ui.common.LocalTabReselectTick
+import app.noveltts.ui.common.RuntimeIconState
+import app.noveltts.ui.common.StatefulLeadingIcon
+import app.noveltts.ui.common.WideContentContainer
 import app.noveltts.ui.common.formatSize
+import app.noveltts.ui.common.resolveForwardIconState
 import app.noveltts.ui.theme.AppearanceSelector
 import app.noveltts.ui.theme.Ink
 import app.noveltts.ui.theme.Muted
 
-/** 一级列表里的一个二级页入口。 */
-private data class SettingsEntry(
-    val page: SettingsDetailPage,
-    val icon: AppIcon,
-    val subtitle: String,
-)
-
-/** A grouped index exposes summaries; complete tasks open as ordinary pages. */
+/** 一级设置页：5 组 InsetGroupedSection，无重复的「在线服务」入口，并收拢原抽屉的诊断日志。 */
 @Composable
-internal fun SettingsIndexPage(state: MainUiState, onOpenServices: () -> Unit, onOpen: (SettingsDetailPage) -> Unit) {
-    val reading = listOf(
-        SettingsEntry(SettingsDetailPage.READING, AppIcon.VOICE, readingSummary(state)),
-        SettingsEntry(SettingsDetailPage.PROFILES, AppIcon.BOOK, "${state.readingProfiles.size} 个方案 · 保存或切换朗读配置"),
-        SettingsEntry(SettingsDetailPage.BACKGROUND_MUSIC, AppIcon.MUSIC, backgroundMusicSummary(state)),
-    )
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(20.dp),
-    ) {
-        SettingsGroup("个性化") {
-            SettingsEntryRow(AppIcon.GEAR, "外观", "${state.themeMode.label} · ${state.themeColor.label}") {
-                onOpen(SettingsDetailPage.APPEARANCE)
+internal fun SettingsIndexPage(state: MainUiState, onOpen: (SettingsDetailPage) -> Unit) {
+    val scrollState = rememberScrollState()
+    val reselectTick = LocalTabReselectTick.current
+    LaunchedEffect(reselectTick) {
+        if (reselectTick > 0) scrollState.animateScrollTo(0)
+    }
+
+    WideContentContainer(modifier = Modifier.fillMaxSize()) {
+        Column(
+            Modifier
+                .fillMaxSize()
+                .verticalScroll(scrollState)
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(22.dp),
+        ) {
+            val ambienceIndicator = AmbienceIndicator.resolve(
+                chapterSfxEnabled = state.chapterSfxEnabled,
+                bgmEnabled = state.bgmEnabled || state.bgmPlayback.independent.active,
+                bgmTrackCount = state.bgmTracks.size,
+                bgmMissingPermissionCount = state.bgmMissingPermissionUris.size,
+                bgmLastError = state.bgmPlayback.lastError,
+            )
+            InsetGroupedSection(title = "朗读与听感") {
+                InsetListRow(
+                    leadingContent = {
+                        AmbienceStatusGlyph(
+                            indicator = ambienceIndicator,
+                            size = 20.dp,
+                            showContainerHalo = true,
+                        )
+                    },
+                    title = SettingsDetailPage.BACKGROUND_MUSIC.title,
+                    subtitle = ambienceSummary(state),
+                    onClick = { onOpen(SettingsDetailPage.BACKGROUND_MUSIC) },
+                )
+                InsetDivider(startIndent = 52.dp)
+                InsetListRow(
+                    leadingIcon = AppIcon.VOICE,
+                    title = SettingsDetailPage.READING.title,
+                    subtitle = readingSummary(state),
+                    onClick = { onOpen(SettingsDetailPage.READING) },
+                )
+                InsetDivider(startIndent = 52.dp)
+                InsetListRow(
+                    leadingIcon = AppIcon.BOOK,
+                    title = SettingsDetailPage.PROFILES.title,
+                    subtitle = "${state.readingProfiles.size} 个方案 · 朗读参数与音色",
+                    onClick = { onOpen(SettingsDetailPage.PROFILES) },
+                )
             }
-        }
-        SettingsGroup("朗读") {
-            reading.forEachIndexed { index, entry ->
-                if (index > 0) SettingsRowDivider()
-                SettingsEntryRow(entry.icon, entry.page.title, entry.subtitle) { onOpen(entry.page) }
+
+            InsetGroupedSection(title = "外观") {
+                val pureBlackSuffix = if (state.pureBlackDark) " · 纯黑" else ""
+                InsetListRow(
+                    leadingIcon = AppIcon.GEAR,
+                    title = SettingsDetailPage.APPEARANCE.title,
+                    subtitle = "${state.themeMode.label} · ${state.themeColor.label}$pureBlackSuffix",
+                    onClick = { onOpen(SettingsDetailPage.APPEARANCE) },
+                )
             }
-        }
-        SettingsGroup("连接与声音") {
-            SettingsEntryRow(AppIcon.GLOBE, "在线服务", "账号连接、音色与参数", onOpenServices)
-            SettingsRowDivider()
-            SettingsEntryRow(AppIcon.EXTERNAL, SettingsDetailPage.EXTERNAL_CALL.title, externalCallSummary(state)) {
-                onOpen(SettingsDetailPage.EXTERNAL_CALL)
+
+            InsetGroupedSection(title = "接入其他应用") {
+                InsetListRow(
+                    leadingIcon = AppIcon.EXTERNAL,
+                    title = SettingsDetailPage.INTEGRATION.title,
+                    subtitle = integrationSummary(state),
+                    onClick = { onOpen(SettingsDetailPage.INTEGRATION) },
+                )
+                InsetDivider(startIndent = 52.dp)
+                val forwardIconState = resolveForwardIconState(
+                    enabled = state.forwardEnabled,
+                    running = state.forwardRunning,
+                    applying = state.forwardApplying,
+                    error = state.forwardError,
+                )
+                InsetListRow(
+                    leadingContent = {
+                        StatefulLeadingIcon(
+                            icon = AppIcon.GLOBE,
+                            state = forwardIconState,
+                        )
+                    },
+                    title = SettingsDetailPage.EXTERNAL_CALL.title,
+                    subtitle = externalCallSummary(state),
+                    onClick = { onOpen(SettingsDetailPage.EXTERNAL_CALL) },
+                )
             }
-            SettingsRowDivider()
-            SettingsEntryRow(AppIcon.VOICE, SettingsDetailPage.INTEGRATION.title, integrationSummary(state)) {
-                onOpen(SettingsDetailPage.INTEGRATION)
+
+            InsetGroupedSection(title = "合成与维护") {
+                InsetListRow(
+                    leadingIcon = AppIcon.WIFI,
+                    title = SettingsDetailPage.SYNTHESIS.title,
+                    subtitle = synthesisSummary(state),
+                    onClick = { onOpen(SettingsDetailPage.SYNTHESIS) },
+                )
+                InsetDivider(startIndent = 52.dp)
+                InsetListRow(
+                    leadingIcon = AppIcon.UPLOAD,
+                    title = SettingsDetailPage.DATA.title,
+                    subtitle = "配置备份 · 最近文本 · 缓存 ${formatSize(state.cacheBytes)}",
+                    onClick = { onOpen(SettingsDetailPage.DATA) },
+                )
+                InsetDivider(startIndent = 52.dp)
+                InsetListRow(
+                    leadingIcon = AppIcon.TERMINAL,
+                    title = SettingsDetailPage.LOGS.title,
+                    subtitle = "脱敏运行日志 · 三档记录模式与导出",
+                    onClick = { onOpen(SettingsDetailPage.LOGS) },
+                )
             }
-        }
-        SettingsGroup("数据与高级") {
-            SettingsEntryRow(AppIcon.UPLOAD, SettingsDetailPage.DATA.title, "备份与还原 · 缓存 ${formatSize(state.cacheBytes)}") {
-                onOpen(SettingsDetailPage.DATA)
-            }
-            SettingsRowDivider()
-            SettingsEntryRow(AppIcon.WIFI, SettingsDetailPage.SYNTHESIS.title, synthesisSummary(state)) {
-                onOpen(SettingsDetailPage.SYNTHESIS)
-            }
-        }
-        SettingsGroup("关于") {
-            SettingsEntryRow(AppIcon.INFO, SettingsDetailPage.ABOUT.title, aboutSummary(state)) {
-                onOpen(SettingsDetailPage.ABOUT)
+
+            InsetGroupedSection(title = "关于") {
+                val hasUpdate = state.updateResult is UpdateCheckResult.UpdateAvailable
+                InsetListRow(
+                    leadingContent = {
+                        StatefulLeadingIcon(
+                            icon = AppIcon.INFO,
+                            state = if (hasUpdate) RuntimeIconState.ACTIVE else RuntimeIconState.OFF,
+                        )
+                    },
+                    title = SettingsDetailPage.ABOUT.title,
+                    subtitle = aboutSummary(state),
+                    onClick = { onOpen(SettingsDetailPage.ABOUT) },
+                )
             }
         }
     }
-}
-
-@Composable
-private fun SettingsGroup(title: String, content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) {
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(title, Modifier.padding(start = 12.dp), style = MaterialTheme.typography.labelLarge, color = Muted)
-        androidx.compose.material3.Surface(
-            shape = androidx.compose.foundation.shape.RoundedCornerShape(16.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
-        ) { Column(Modifier.fillMaxWidth(), content = content) }
-    }
-}
-
-@Composable
-private fun SettingsRowDivider() {
-    androidx.compose.material3.HorizontalDivider(Modifier.padding(start = 54.dp), color = MaterialTheme.colorScheme.outlineVariant)
 }
 
 /** 外观与顶栏共用即时选择器。 */
 @Composable
 internal fun AppearanceSettings(state: MainUiState, viewModel: MainViewModel) {
-    AppearanceSelector(state.themeMode, state.themeColor,
-        viewModel::setThemeMode, viewModel::setThemeColor, viewModel::resetAppearance)
+    AppearanceSelector(
+        themeMode = state.themeMode,
+        themeColor = state.themeColor,
+        pureBlackDark = state.pureBlackDark,
+        onThemeMode = viewModel::setThemeMode,
+        onThemeColor = viewModel::setThemeColor,
+        onPureBlackDark = viewModel::setPureBlackDark,
+        onReset = viewModel::resetAppearance,
+    )
     Text(
         text = "切换立即生效，无需重启；主题设置会随备份一起迁移。",
         style = MaterialTheme.typography.labelSmall,
         color = Muted,
+        modifier = Modifier.padding(horizontal = 4.dp),
     )
 }
 
-private fun readingSummary(state: MainUiState): String {
-    val voice = state.voices.firstOrNull { it.systemName == state.systemVoiceId }?.displayName
-    return "标点过滤 " + (if (state.punctuationFilter) "开" else "关") +
-        " · " + (voice ?: "跟随系统") +
-        " · 静音 " + state.silenceBetweenSegmentsMs + " ms"
+private val MainUiState.currentTrackMuted: Boolean
+    get() = bgmPlayback.isPlaying && bgmTracks.any { it.id == bgmPlayback.currentTrackId && it.volumePercent == 0 }
+
+internal fun ambienceSummary(state: MainUiState): String {
+    val music = when {
+        state.bgmPlayback.lastError != null || state.bgmMissingPermissionUris.isNotEmpty() -> "背景音乐待检查"
+        state.bgmVolume == 0 && (state.bgmEnabled || state.bgmPlayback.isPreview || state.bgmPlayback.independent.active) -> "歌单已静音"
+        state.currentTrackMuted -> "当前曲目已静音"
+        state.bgmPlayback.independent == IndependentBgm.PAUSED -> "音乐已暂停"
+        state.bgmPlayback.independent.active -> if (state.bgmPlayback.isPlaying) "音乐独立播放中" else "音乐准备中"
+        state.bgmPlayback.isPreview -> "背景音乐试听中"
+        !state.bgmEnabled -> "背景音乐已关"
+        state.bgmTracks.isEmpty() -> "歌单为空"
+        else -> "背景音乐 ${state.bgmVolume}%"
+    }
+    val chapter = when {
+        !state.chapterSfxEnabled -> "切章音效已关"
+        state.chapterSfxVolume == 0 -> "切章已静音"
+        else -> "切章 ${state.chapterSfxVolume}%"
+    }
+    return "$music · $chapter"
 }
+
+private fun readingSummary(state: MainUiState): String =
+    "段间停顿 ${state.silenceBetweenSegmentsMs} 毫秒 · " +
+        if (state.unattributedPolicy == app.noveltts.domain.UnattributedPolicy.INHERIT) "沿用上一位说话人" else "未署名用默认对话"
 
 private fun synthesisSummary(state: MainUiState): String =
     "重试 " + state.maxRetryCount + " 次 · 超时 " + state.requestTimeoutSec + " 秒 · 单段 " + state.maxSegmentChars + " 字"
@@ -131,30 +227,50 @@ internal fun backgroundMusicStatus(state: MainUiState): String = when {
     state.bgmPlayback.lastError != null -> state.bgmPlayback.lastError
     state.bgmMissingPermissionUris.isNotEmpty() ->
         "有 ${state.bgmMissingPermissionUris.size} 首音乐缺少读取权限，请重新授权文件或文件夹。"
-    !state.bgmEnabled && !state.bgmPlayback.isPreview -> "未启用：打开开关后，朗读时自动播放歌单中的音乐。"
-    state.bgmTracks.isEmpty() -> "未添加音乐：请在下方选择音乐文件或文件夹。"
+    state.bgmTracks.isEmpty() -> "歌单为空 · 首次添加后自动开启伴播"
+    state.bgmVolume == 0 -> "歌单已静音"
+    state.currentTrackMuted -> "单曲已静音 · ${state.bgmPlayback.currentTrackName}"
+    state.bgmPlayback.independent == IndependentBgm.PAUSED -> "已暂停 · ${state.bgmPlayback.currentTrackName}"
+    state.bgmPlayback.independent.active && !state.bgmPlayback.isPlaying -> "正在准备音乐…"
     state.bgmPlayback.isPlaying -> {
         val name = state.bgmPlayback.currentTrackName.ifBlank { "背景音乐" }
-        val prefix = if (state.bgmPlayback.isPreview) "试听中" else "播放中"
-        "$prefix：$name"
+        val prefix = when {
+            state.bgmPlayback.independent.active -> "独立播放中"
+            state.bgmPlayback.isPreview -> "试听中"
+            else -> "伴播中"
+        }
+        "$prefix · $name"
     }
-    else -> "朗读开始时自动播放，停止朗读后停止。"
+    !state.bgmEnabled -> "自动伴播已关 · 歌单可单独试听"
+    state.bgmPlayback.currentTrackName.isNotBlank() -> "待播放 · ${state.bgmPlayback.currentTrackName}"
+    else -> "等待朗读 · ${state.bgmPlayMode.label}"
 }
 
-private fun backgroundMusicSummary(state: MainUiState): String = if (!state.bgmEnabled) {
-    "已关闭 · 朗读时不会播放"
-} else {
-    "${state.bgmTracks.size} 首 · 音量 ${state.bgmVolume}% · ${state.bgmPlayMode.label}"
+internal fun trackGainLabel(percent: Int): String = when (percent) {
+    0 -> "静音"
+    50 -> "减半"
+    100 -> "跟随歌单"
+    else -> "${percent / 100.0}×"
+}
+
+internal fun trackMixSummary(global: Int, track: Int): String {
+    if (global == 0) return "歌单已静音"
+    if (track == 0) return "此曲已静音"
+    val gain = app.noveltts.audio.bgmEffectiveVolume(global, track)
+    val db = java.lang.String.format(java.util.Locale.ROOT, "%.1f", 20 * kotlin.math.log10(gain.toDouble()))
+    return "歌单 $global% · 单曲 ${trackGainLabel(track)} · 增益 $db dB"
 }
 
 private fun externalCallSummary(state: MainUiState): String = when {
-    !state.forwardEnabled -> "未启用 · 打开后会监听本机端口"
+    state.forwardApplying -> "正在应用…"
     state.forwardRunning -> "运行中 · " + state.forwardBind + ":" + state.forwardPort
-    else -> "已启用但未运行 · 请检查端口占用或访问令牌"
+    state.forwardError != null -> state.forwardError
+    !state.forwardEnabled -> "「阅读」导入 · 本机转发已关"
+    else -> "服务未运行 · 检查端口与访问令牌"
 }
 
 private fun integrationSummary(state: MainUiState): String =
-    (if (state.licenseConfigured) "许可证已配置" else "许可证未配置") + " · 系统语音设置"
+    "Android 首选引擎 · " + if (state.licenseConfigured) "全局许可已配置" else "微软离线许可"
 
 private fun aboutSummary(state: MainUiState): String {
     val version = state.appVersion.trim().removePrefix("v").removePrefix("V")
@@ -164,36 +280,6 @@ private fun aboutSummary(state: MainUiState): String {
         state.updateResult is UpdateCheckResult.UpdateAvailable ->
             "$prefix · 发现新版本 v${state.updateResult.release.version}"
         else -> "$prefix · 手动检查正式版更新"
-    }
-}
-
-/** 一级列表的入口行：标题 / 副标题 / chevron。 */
-@Composable
-private fun SettingsEntryRow(icon: AppIcon, title: String, subtitle: String, onClick: () -> Unit) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 72.dp)
-            .clickable(role = Role.Button, onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        AppIconGlyph(icon = icon, size = 22.dp, tint = Muted)
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            Text(text = title, color = Ink)
-            if (subtitle.isNotBlank()) {
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Muted,
-                )
-            }
-        }
-        AppIconGlyph(icon = AppIcon.CHEVRON_RIGHT, size = 18.dp, tint = Muted)
     }
 }
 
@@ -207,24 +293,24 @@ internal fun ToggleSettingRow(
     enabled: Boolean = true,
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).toggleable(
+        modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).toggleable(
             value = checked,
             enabled = enabled,
             role = Role.Switch,
             onValueChange = onCheckedChange,
         ),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Column(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            Text(text = title, color = if (enabled) Ink else Muted)
+            Text(text = title, style = MaterialTheme.typography.bodyLarge, color = if (enabled) Ink else Muted)
             if (subtitle != null) {
                 Text(
                     text = subtitle,
-                    style = MaterialTheme.typography.labelSmall,
+                    style = MaterialTheme.typography.bodySmall,
                     color = if (enabled) Muted else Muted.copy(alpha = 0.7f),
                 )
             }

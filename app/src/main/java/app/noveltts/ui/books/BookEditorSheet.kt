@@ -94,7 +94,7 @@ internal fun BookEditorSheet(
         bookCharacterErrors(name, aliases, characterId, currentCharacters)
     }
     val nameError = when (kind) {
-        "new", "rename" -> if (nameInputTooLong) "书名最多 80 字，超长粘贴未接收" else bookNameError(name, character = false)
+        "new", "rename" -> if (nameInputTooLong) "规则名称最多 80 字，超长粘贴未接收" else bookNameError(name, character = false)
         "character" -> if (nameInputTooLong) "人物名最多 60 字，超长粘贴未接收" else characterErrors.first
         else -> null
     }
@@ -111,8 +111,8 @@ internal fun BookEditorSheet(
     val poolAddition = remember(ids, poolCandidates) { addVisibleVoices(ids, poolCandidates, BookLibraryJson.MAX_POOL) }
     val voicesById = remember(state.voices) { state.voices.associateBy { it.systemName } }
     val title = when (kind) {
-        "new" -> "新建书籍"
-        "rename" -> "修改书名"
+        "new" -> "新建规则"
+        "rename" -> "重命名规则"
         "pool" -> "管理声音池"
         "character" -> if (isExistingCharacter) "编辑人物" else "添加人物"
         else -> "合并人物"
@@ -165,12 +165,15 @@ internal fun BookEditorSheet(
                         if (!nameInputTooLong) name = it
                         nameEdited = true; error = null
                     },
-                        label = { Text(if (kind == "character") "人物姓名" else "书名") },
-                        supportingText = { Text(nameError ?: if (kind == "character") "保存到「${expected.name}」" else "最多 80 字") },
+                        label = { Text(if (kind == "character") "人物姓名" else "规则名称") },
+                        supportingText = { Text(nameError ?: if (kind == "character") "保存到「${expected.name}」" else "例如：古风群像、现代都市（最多 80 字）") },
                         isError = nameEdited && nameError != null, enabled = !busy, singleLine = true, modifier = Modifier.fillMaxWidth())
                 }
                 if (kind == "new") item(key = "new-help") {
-                    Text("创建后自动选中这本书。接下来选择声音池、添加人物，即可开始固定配音。", color = Muted)
+                    Text("创建后将切换使用此规则，可连续用于多部小说；声音池与人物可稍后配置。", style = MaterialTheme.typography.bodySmall, color = Muted)
+                }
+                if (kind == "character" && isExistingCharacter) item(key = "shared-warning") {
+                    Text("修改已有配音将影响使用「${expected.name}」的所有书；保存后下一次规划使用新声。", style = MaterialTheme.typography.bodySmall, color = Muted)
                 }
                 if (kind == "pool") {
                     item(key = "pool-summary") {
