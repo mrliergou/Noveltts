@@ -5,8 +5,10 @@ import app.noveltts.data.backup.ConfigurationRecovery
 import java.io.File
 import app.noveltts.data.settings.SecretStore
 import app.noveltts.data.config.CONFIGURATION_LOCK
+import app.noveltts.data.online.OnlineService
 import app.noveltts.data.online.SavedKeyIdentity
 import app.noveltts.data.online.SavedServiceKeyAccess
+import app.noveltts.data.online.ServiceKeySlot
 import app.noveltts.domain.sha256Hex
 
 /** A fresh Keystore ciphertext on every save also gives in-flight requests an account generation. */
@@ -16,6 +18,48 @@ class OnlineAccounts(context: Context) {
     private val secrets = SecretStore(applicationContext, PREFS)
 
     private fun slot(packId: String, connection: OnlineConnection) = "$packId|${connection.auth}|${connection.origin}"
+    private fun keySlot(serviceId: String, connection: OnlineConnection, keyId: String): String =
+        "$serviceId|${connection.auth}|${connection.origin}|$keyId"
+
+    private fun encryptedSlotValue(serviceId: String, auth: String, origin: String, keyId: String): String? {
+        val specific = secrets.encryptedValue("$serviceId|$auth|$origin|$keyId")
+        if (specific != null) return specific
+        return if (keyId == ServiceKeySlot.DEFAULT_ID) secrets.encryptedValue("$serviceId|$auth|$origin") else null
+    }
+
+    private fun decryptSlotValue(serviceId: String, auth: String, origin: String, keyId: String): String? {
+        val specific = secrets.encryptedValue("$serviceId|$auth|$origin|$keyId")
+        if (specific != null) return secrets.get("$serviceId|$auth|$origin|$keyId")
+        return if (keyId == ServiceKeySlot.DEFAULT_ID) secrets.get("$serviceId|$auth|$origin") else null
+    }
+
+    fun slotStamp(serviceId: String, connection: OnlineConnection, keyId: String): String? =
+        encryptedSlotValue(serviceId, connection.auth, connection.origin, keyId)?.sha256Hex()
+
+    fun readSlot(serviceId: String, connection: OnlineConnection, keyId: String): String? =
+        decryptSlotValue(serviceId, connection.auth, connection.origin, keyId)
+
+    /** Stable digest of enabled key slots with saved credentials; independent of round-robin cursor. */
+    fun servicePoolStamp(service: OnlineService): String? {
+        val connection = service.connection()
+        val activeStamps = service.effectiveKeySlots
+            .filter { it.enabled }
+            .mapNotNull { slot -> slotStamp(service.id, connection, slot.id)?.let { "${slot.id}:$it" } }
+        if (activeStamps.isEmpty()) return null
+        return activeStamps.joinToString("|").sha256Hex()
+    }
+
+    fun configuredKeyCount(service: OnlineService): Int {
+        val connection = runCatching { service.connection() }.getOrNull() ?: return 0
+        return service.effectiveKeySlots.count { slotStamp(service.id, connection, it.id) != null }
+    }
+
+    fun isSlotCurrent(serviceId: String, contentRevision: String, connection: OnlineConnection, keyId: String, expectedSlotStamp: String): Boolean {
+        val current = runCatching { serviceStore.load().firstOrNull { it.id == serviceId } }.getOrNull() ?: return false
+        if (!current.enabled || current.revision != contentRevision) return false
+        val slot = current.effectiveKeySlots.firstOrNull { it.id == keyId && it.enabled } ?: return false
+        return slotStamp(serviceId, connection, slot.id) == expectedSlotStamp
+    }
 
     fun stamp(packId: String, connection: OnlineConnection): String? {
         if (connection.auth == "device-code") return runCatching {
@@ -27,7 +71,11 @@ class OnlineAccounts(context: Context) {
     }
 
     fun current(voice: VoiceDescriptor): Boolean {
-        if (voice.serviceId != null && !serviceStore.current(voice.serviceId, voice.contentRevision)) return false
+        if (voice.serviceId != null) {
+            val current = runCatching { serviceStore.load().firstOrNull { it.id == voice.serviceId } }.getOrNull() ?: return false
+            if (!current.enabled || current.revision != voice.contentRevision) return false
+            return voice.accountStamp != null && voice.accountStamp == servicePoolStamp(current)
+        }
         val connection = voice.connection ?: return true
         return connection.auth == "none" || (voice.accountStamp != null && voice.accountStamp == stamp(voice.packId, connection))
     }
@@ -80,12 +128,17 @@ class OnlineAccounts(context: Context) {
         val locks = Array(16) { Any() }
     }
 
-    fun read(packId: String, connection: OnlineConnection): String? = secrets.get(slot(packId, connection))
+    fun read(packId: String, connection: OnlineConnection): String? =
+        if (packId.startsWith("service-")) {
+            readSlot(packId, connection, ServiceKeySlot.DEFAULT_ID)
+        } else {
+            secrets.get(slot(packId, connection))
+        }
 
     private val savedKeys = SavedServiceKeyAccess(
         service = { id -> serviceStore.load().firstOrNull { it.id == id } },
-        ciphertext = { identity -> secrets.encryptedValue("${identity.serviceId}|${identity.auth}|${identity.origin}") },
-        decrypt = { identity -> secrets.get("${identity.serviceId}|${identity.auth}|${identity.origin}") },
+        ciphertext = { identity -> encryptedSlotValue(identity.serviceId, identity.auth, identity.origin, identity.keyId) },
+        decrypt = { identity -> decryptSlotValue(identity.serviceId, identity.auth, identity.origin, identity.keyId) },
     )
 
     internal fun savedKeyInfo(identity: SavedKeyIdentity) = synchronized(CONFIGURATION_LOCK) {
@@ -94,6 +147,43 @@ class OnlineAccounts(context: Context) {
 
     internal fun readSavedKey(identity: SavedKeyIdentity, stamp: String) = synchronized(CONFIGURATION_LOCK) {
         synchronized(OnlineAccounts::class.java) { savedKeys.read(identity, stamp) }
+    }
+
+    /** Atomically updates multiple key slots for one service and prunes deleted/cross-origin slots in a single recovery transaction. */
+    internal fun withKeyMutations(
+        id: String,
+        connection: OnlineConnection,
+        retainedSlotIds: Set<String>,
+        updates: Map<String, String?>,
+        commit: () -> Unit,
+    ) {
+        require(id.startsWith("service-") && VoicePack.isValidId(id))
+        updates.forEach { (slotId, value) ->
+            require(VoicePack.isValidId(slotId)) { "Key 标识无效" }
+            require(value == null || (value.length in 1..8192 && value.all { it.code in 33..126 })) { "Key 含有无效字符" }
+        }
+        synchronized(OnlineAccounts::class.java) {
+            val basePrefix = "$id|${connection.auth}|${connection.origin}"
+            val keepKeys = retainedSlotIds.mapTo(HashSet()) { "$basePrefix|$it" }.apply {
+                if (ServiceKeySlot.DEFAULT_ID in retainedSlotIds && updates[ServiceKeySlot.DEFAULT_ID] == null && !updates.containsKey(ServiceKeySlot.DEFAULT_ID)) {
+                    // Preserve legacy single-key slot untouched if default key wasn't replaced.
+                    add(basePrefix)
+                }
+            }
+            val before = secrets.encryptedSnapshot()
+            val shared = File(applicationContext.dataDir, "shared_prefs")
+            val targets = serviceStore.files() + listOf(File(shared, "$PREFS.xml"), File(shared, "$PREFS.xml.bak"))
+            ConfigurationRecovery.transaction(applicationContext).run(targets, rollbackMemory = { secrets.restoreEncryptedSnapshot(before) }) {
+                before.keys.filter { it.startsWith("$id|") && it !in keepKeys }.forEach { secrets.put(it, null) }
+                updates.forEach { (slotId, value) ->
+                    val targetSlot = keySlot(id, connection, slotId)
+                    if (slotId == ServiceKeySlot.DEFAULT_ID) secrets.put(basePrefix, null)
+                    secrets.put(targetSlot, value)
+                }
+                commit()
+            }
+        }
+        VoicePackEvents.invalidate()
     }
 
     /** Credential and service configuration either commit together or keep the previous key. */

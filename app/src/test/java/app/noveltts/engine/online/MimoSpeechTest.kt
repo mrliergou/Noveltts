@@ -64,4 +64,26 @@ class MimoSpeechTest {
         val error = runCatching { MimoSpeech.decodeJson(" ".repeat(24 * 1024 * 1024 + 1), 1f) {} }.exceptionOrNull()
         assertTrue(error is ResourceLimitException)
     }
+
+    @Test fun textOnlyResponseReportsModelMismatchAndPreservesUsage() {
+        val withUsage = JSONObject()
+            .put("choices", JSONArray().put(JSONObject().put("finish_reason", "stop")
+                .put("message", JSONObject().put("role", "assistant").put("content", "这是一段普通文本回复"))))
+            .put("usage", JSONObject().put("total_tokens", 88))
+            .toString()
+        val err1 = runCatching { MimoSpeech.decodeJsonWithUsage(withUsage, 1f) {} }.exceptionOrNull() as MimoSpeech.Failure
+        assertEquals(SynthesisError.MODEL_MISMATCH, err1.code)
+        assertEquals(88L, err1.reportedTokens)
+        assertTrue(err1.usageReported)
+
+        val withoutUsage = JSONObject()
+            .put("choices", JSONArray().put(JSONObject().put("finish_reason", "stop")
+                .put("message", JSONObject().put("role", "assistant").put("content", "普通文本"))))
+            .toString()
+        val err2 = runCatching { MimoSpeech.decodeJsonWithUsage(withoutUsage, 1f) {} }.exceptionOrNull() as MimoSpeech.Failure
+        assertEquals(SynthesisError.MODEL_MISMATCH, err2.code)
+        assertEquals(0L, err2.reportedTokens)
+        assertFalse(err2.usageReported)
+        assertTrue(err2.message.orEmpty().contains("未返回用量"))
+    }
 }

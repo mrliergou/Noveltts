@@ -35,6 +35,8 @@ data class VoiceDescriptor(
     val onlineStatus: Int? = null,
     val serviceId: String? = null,
     val speechInstruction: String = "",
+    val draftPreview: Boolean = false,
+    val modelMissing: Boolean = false,
 ) {
     val requiresAccount: Boolean get() = connection?.auth?.let { it != "none" } == true
     val isOffline: Boolean get() = !isOnline

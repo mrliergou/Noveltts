@@ -717,4 +717,167 @@ class OnlineHttpsTest {
             assertFalse(snapshot.contains(origin))
         } finally { release.countDown(); adapter.shutdown() }
     }
+
+    @Test fun fetchModelsListsAndClassifiesWithoutSynthesisOrVoiceCatalogCalls() {
+        val synthHits = AtomicInteger()
+        val voiceHits = AtomicInteger()
+        route("/stage2/v1/models") { e ->
+            val payload = """{"data":[{"id":"dall-e-3"},{"id":"mimo-v2.5-tts"},{"id":"mimo-v2.5-tts"},{"id":"my-custom-relay"},{"id":"mimo-v2.5-tts-voiceclone"}]}"""
+            e.send(200, payload.toByteArray())
+        }
+        route("/stage2/v1/chat/completions") { e -> synthHits.incrementAndGet(); e.send(500, ByteArray(0)) }
+        route("/stage2/voices") { e -> voiceHits.incrementAndGet(); e.send(500, ByteArray(0)) }
+        val models = kotlinx.coroutines.runBlocking {
+            ServiceDiscovery.fetchModels("$origin/stage2/v1", "fixture-key", 15, client)
+        }
+        assertEquals(listOf("mimo-v2.5-tts", "my-custom-relay", "dall-e-3", "mimo-v2.5-tts-voiceclone"), models.map { it.id })
+        assertEquals(app.noveltts.data.online.ModelTier.RECOMMENDED, models[0].tier)
+        assertEquals(app.noveltts.data.online.ModelTier.NEUTRAL, models[1].tier)
+        assertEquals(app.noveltts.data.online.ModelTier.CAUTION, models[2].tier)
+        assertEquals(app.noveltts.data.online.ModelTier.CAUTION, models[3].tier)
+        assertEquals(0, synthHits.get())
+        assertEquals(0, voiceHits.get())
+    }
+
+    @Test fun openModelSelectionAllowsNewNamesAndReliesOnRuntimeMismatchFailFast() {
+        val hits = AtomicInteger()
+        route("/stage2-open-model") { e ->
+            hits.incrementAndGet()
+            e.send(200, mimoAudioResponse().toByteArray())
+        }
+        val futureVoice = mimoVoice("/stage2-open-model").let {
+            it.copy(connection = it.connection!!.copy(model = "mimo-v3-future-model"))
+        }
+        val adapter = OnlineEngineAdapter(OnlinePack.MIMO, client, { "fixture-key" }, { true })
+        try {
+            val out = Result()
+            adapter.synthesize(futureVoice, SynthesisRequest("正文"), out)
+            out.await()
+            assertEquals(0, out.error)
+            assertEquals(1, hits.get())
+        } finally { adapter.shutdown() }
+    }
+
+    @Test fun textOnly200ResponseRecordsUsageOnceAndHaltsMultiSegmentPlayback() {
+        val hits = AtomicInteger()
+        val usageCalls = AtomicInteger()
+        val recordedTokens = java.util.concurrent.atomic.AtomicLong()
+        route("/stage2-text-only") { e ->
+            hits.incrementAndGet()
+            val body = """{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"普通文本回复"}}],"usage":{"total_tokens":73}}"""
+            e.send(200, body.toByteArray())
+        }
+        val v = mimoVoice("/stage2-text-only").let {
+            it.copy(connection = it.connection!!.copy(model = "my-custom-alias"))
+        }
+        val adapter = OnlineEngineAdapter(OnlinePack.MIMO, client, { "fixture-key" }, { true },
+            usageRecord = { _, _, tokens -> usageCalls.incrementAndGet(); recordedTokens.addAndGet(tokens) })
+        val root = Files.createTempDirectory("stage2-failfast").toFile()
+        val synth = app.noveltts.engine.MultiSegmentSynthesizer(
+            spoolDir = root,
+            retryPolicy = app.noveltts.engine.RetryPolicy(maxAttemptsPerVoice = 3, allowStandbyVoice = true),
+            silenceBetweenSegmentsMs = 0,
+            engineCall = adapter::synthesize,
+        )
+        val done = CountDownLatch(1)
+        val errCode = AtomicInteger()
+        try {
+            val segs = listOf(
+                app.noveltts.engine.PlannedSegment(app.noveltts.domain.PipelineSegment("第一段", false, v.systemName), v),
+                app.noveltts.engine.PlannedSegment(app.noveltts.domain.PipelineSegment("第二段", false, v.systemName), v),
+            )
+            synth.synthesize(segs, 1f, 1f, 1f, object : SynthesisListener {
+                override fun onStart(sampleRateHz: Int, audioFormat: Int, channelCount: Int) = Unit
+                override fun onAudio(pcm: ByteArray, offset: Int, length: Int) = Unit
+                override fun onComplete() { done.countDown() }
+                override fun onError(code: Int, message: String?) { errCode.set(code); done.countDown() }
+            })
+            assertTrue(done.await(8, TimeUnit.SECONDS))
+            assertEquals(SynthesisError.MODEL_MISMATCH, errCode.get())
+            assertEquals(1, hits.get())
+            assertEquals(1, usageCalls.get())
+            assertEquals(73L, recordedTokens.get())
+        } finally { synth.shutdown(); adapter.shutdown(); root.deleteRecursively() }
+    }
+
+    @Test fun multiKeyPoolFailsOverOn429And401ButNeverReplays500OrTimeout() {
+        val seenAuths = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val usageKeys = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val mode = java.util.concurrent.atomic.AtomicReference("429")
+        route("/stage3-pool") { e ->
+            val auth = e.requestHeaders.getFirst("api-key") ?: e.requestHeaders.getFirst("Authorization").orEmpty()
+            seenAuths += auth
+            when (mode.get()) {
+                "429" -> if ("key-a" in auth) {
+                    e.responseHeaders.add("Retry-After", "30")
+                    e.send(429, ByteArray(0))
+                } else {
+                    e.send(200, mimoAudioResponse().toByteArray())
+                }
+                "401" -> if ("key-b" in auth) {
+                    e.send(401, ByteArray(0))
+                } else {
+                    e.send(200, mimoAudioResponse().toByteArray())
+                }
+                "500" -> e.send(500, ByteArray(0))
+            }
+        }
+        val scheduler = app.noveltts.data.online.ServiceKeyScheduler()
+        val svc = app.noveltts.data.online.OnlineService(
+            id = "service-stage3",
+            endpoint = "$origin/stage3-pool",
+            keyStrategy = app.noveltts.data.online.KeySelectionStrategy.ROUND_ROBIN,
+            keySlots = listOf(
+                app.noveltts.data.online.ServiceKeySlot("ka", "A"),
+                app.noveltts.data.online.ServiceKeySlot("kb", "B"),
+                app.noveltts.data.online.ServiceKeySlot("kc", "C"),
+            ),
+        )
+        val secrets = mapOf("ka" to "key-a", "kb" to "key-b", "kc" to "key-c")
+        val pool = object : KeyPoolSession {
+            override fun select(descriptor: VoiceDescriptor, excludedKeyIds: Set<String>, pendingChars: Int) =
+                scheduler.select(svc, excludedKeyIds, { "st-$it" }, { secrets[it] }, { _, _ -> null })
+            override fun allowFailover(descriptor: VoiceDescriptor) = true
+            override fun isSlotCurrent(descriptor: VoiceDescriptor, keyId: String, keyStamp: String) = true
+            override fun beginInFlight(serviceId: String, keyId: String, chars: Int) = Unit
+            override fun endInFlight(serviceId: String, keyId: String, chars: Int) = Unit
+            override fun reportSuccess(serviceId: String, keyId: String) = scheduler.reportSuccess(serviceId, keyId)
+            override fun reportRateLimited(serviceId: String, keyId: String, retryAfterSec: Long?) =
+                scheduler.reportRateLimited(serviceId, keyId, retryAfterSec)
+            override fun reportAuthFailed(serviceId: String, keyId: String, keyStamp: String) =
+                scheduler.reportAuthFailed(serviceId, keyId, keyStamp)
+            override fun reportQuotaExhausted(serviceId: String, keyId: String, keyStamp: String) =
+                scheduler.reportQuotaExhausted(serviceId, keyId, keyStamp)
+            override fun recordUsage(serviceId: String, keyId: String, chars: Int, tokens: Long) { usageKeys += keyId }
+        }
+        val v = mimoVoice("/stage3-pool").copy(serviceId = svc.id)
+        val adapter = OnlineEngineAdapter(OnlinePack.MIMO, client, { null }, { true }, keyPool = pool)
+        try {
+            // 1. Key A gets 429 -> seamlessly fails over to Key B on same segment
+            val r1 = Result()
+            adapter.synthesize(v, SynthesisRequest("第一段"), r1)
+            r1.await()
+            assertEquals(0, r1.error)
+            assertEquals(listOf("kb"), usageKeys.toList())
+            assertEquals(2, seenAuths.size)
+
+            // 2. Key B gets 401 -> fails over to Key C (Key A is still in cooldown!)
+            seenAuths.clear(); usageKeys.clear(); mode.set("401")
+            // Next round-robin cursor is kc -> succeeds directly, then force kb via fixed or another cycle:
+            val r2 = Result()
+            adapter.synthesize(v, SynthesisRequest("第二段"), r2)
+            r2.await()
+            assertEquals(0, r2.error)
+            assertEquals(listOf("kc"), usageKeys.toList())
+
+            // 3. HTTP 500 -> NEVER fails over to another key!
+            seenAuths.clear(); usageKeys.clear(); mode.set("500")
+            val r3 = Result()
+            adapter.synthesize(v, SynthesisRequest("第三段"), r3)
+            r3.await()
+            assertEquals(500, r3.error)
+            assertEquals(1, seenAuths.size)
+            assertTrue(usageKeys.isEmpty())
+        } finally { adapter.shutdown() }
+    }
 }

@@ -2,9 +2,12 @@ package app.noveltts.engine.online
 
 import android.content.Context
 import android.media.AudioFormat
+import app.noveltts.data.online.KeySelectionResult
+import app.noveltts.data.online.KeySelectionStrategy
 import app.noveltts.data.online.OnlineBudgetGuard
 import app.noveltts.data.online.OnlineServiceStore
 import app.noveltts.data.online.OnlineUsageStore
+import app.noveltts.data.online.ServiceKeyScheduler
 import app.noveltts.data.voicepack.OnlineAccounts
 import app.noveltts.data.voicepack.OnlineConnection
 import app.noveltts.data.voicepack.VoiceDescriptor
@@ -38,6 +41,97 @@ internal interface OnlineMp3Decoder : AutoCloseable {
     fun finish()
 }
 
+/** Multi-Key session boundary used by independent online services across all three entrypoints. */
+internal interface KeyPoolSession {
+    fun select(descriptor: VoiceDescriptor, excludedKeyIds: Set<String>, pendingChars: Int): KeySelectionResult
+    fun allowFailover(descriptor: VoiceDescriptor): Boolean
+    fun isSlotCurrent(descriptor: VoiceDescriptor, keyId: String, keyStamp: String): Boolean
+    fun beginInFlight(serviceId: String, keyId: String, chars: Int)
+    fun endInFlight(serviceId: String, keyId: String, chars: Int)
+    fun reportSuccess(serviceId: String, keyId: String)
+    fun reportRateLimited(serviceId: String, keyId: String, retryAfterSec: Long?)
+    fun reportAuthFailed(serviceId: String, keyId: String, keyStamp: String)
+    fun reportQuotaExhausted(serviceId: String, keyId: String, keyStamp: String)
+    fun recordUsage(serviceId: String, keyId: String, chars: Int, tokens: Long)
+}
+
+internal class StoreKeyPoolSession(
+    private val serviceStore: OnlineServiceStore,
+    private val accounts: OnlineAccounts,
+    private val usageStore: OnlineUsageStore,
+    private val scheduler: ServiceKeyScheduler = ServiceKeyScheduler.shared,
+) : KeyPoolSession {
+    private fun loadService(serviceId: String) =
+        runCatching { serviceStore.load().firstOrNull { it.id == serviceId } }.getOrNull()
+
+    override fun select(descriptor: VoiceDescriptor, excludedKeyIds: Set<String>, pendingChars: Int): KeySelectionResult {
+        val serviceId = descriptor.serviceId ?: return KeySelectionResult.Blocked("缺少在线服务标识", SynthesisError.SERVICE_ACCESS)
+        val service = loadService(serviceId) ?: return KeySelectionResult.Blocked("在线服务已删除", SynthesisError.SERVICE_ACCESS)
+        if (!descriptor.draftPreview && service.revision != descriptor.contentRevision) {
+            return KeySelectionResult.Blocked("服务配置已变更，请重新开始朗读", 401)
+        }
+        val connection = descriptor.connection ?: service.connection()
+        val usage = runCatching { usageStore.today(serviceId) }.getOrDefault(app.noveltts.data.online.ServiceDailyUsage())
+        OnlineBudgetGuard.checkServiceTotalCaps(service, usage, pendingChars)?.let {
+            return KeySelectionResult.Blocked(it, SynthesisError.SERVICE_ACCESS)
+        }
+        return scheduler.select(
+            service = service,
+            excludedKeyIds = excludedKeyIds,
+            stampReader = { keyId -> accounts.slotStamp(serviceId, connection, keyId) },
+            secretReader = { keyId -> accounts.readSlot(serviceId, connection, keyId) },
+            budgetChecker = { slot, secret ->
+                OnlineBudgetGuard.checkBeforeSynthesis(
+                    service = service,
+                    usage = usage,
+                    key = secret,
+                    keySlot = slot,
+                    pendingChars = pendingChars,
+                )
+            },
+        )
+    }
+
+    override fun allowFailover(descriptor: VoiceDescriptor): Boolean {
+        val serviceId = descriptor.serviceId ?: return false
+        val service = loadService(serviceId) ?: return false
+        return service.keyStrategy != KeySelectionStrategy.FIXED && service.effectiveKeySlots.size > 1
+    }
+
+    override fun isSlotCurrent(descriptor: VoiceDescriptor, keyId: String, keyStamp: String): Boolean {
+        val serviceId = descriptor.serviceId ?: return false
+        val connection = descriptor.connection ?: return false
+        if (descriptor.draftPreview) {
+            return accounts.slotStamp(serviceId, connection, keyId) == keyStamp
+        }
+        return accounts.isSlotCurrent(serviceId, descriptor.contentRevision, connection, keyId, keyStamp)
+    }
+
+    override fun beginInFlight(serviceId: String, keyId: String, chars: Int) =
+        OnlineBudgetGuard.beginInFlight(serviceId, keyId, chars)
+
+    override fun endInFlight(serviceId: String, keyId: String, chars: Int) =
+        OnlineBudgetGuard.endInFlight(serviceId, keyId, chars)
+
+    override fun reportSuccess(serviceId: String, keyId: String) =
+        scheduler.reportSuccess(serviceId, keyId)
+
+    override fun reportRateLimited(serviceId: String, keyId: String, retryAfterSec: Long?) =
+        scheduler.reportRateLimited(serviceId, keyId, retryAfterSec)
+
+    override fun reportAuthFailed(serviceId: String, keyId: String, keyStamp: String) =
+        scheduler.reportAuthFailed(serviceId, keyId, keyStamp)
+
+    override fun reportQuotaExhausted(serviceId: String, keyId: String, keyStamp: String) =
+        scheduler.reportQuotaExhausted(serviceId, keyId, keyStamp)
+
+    override fun recordUsage(serviceId: String, keyId: String, chars: Int, tokens: Long) {
+        runCatching { usageStore.record(serviceId, chars, tokens, keyId = keyId) }.onFailure {
+            DiagnosticsLog.warn(Category.STORAGE, "在线用量记录失败", it.javaClass.simpleName)
+        }
+    }
+}
+
 internal class OnlineEngineAdapter(
     override val engineCode: String,
     private val client: OkHttpClient,
@@ -49,6 +143,7 @@ internal class OnlineEngineAdapter(
     private val budgetCheck: (VoiceDescriptor, String?) -> String? = { _, _ -> null },
     private val usageRecord: (VoiceDescriptor, Int, Long) -> Unit = { _, _, _ -> },
     private val mp3DecoderFactory: (Float, Long?, () -> Boolean, (ByteArray) -> Unit) -> OnlineMp3Decoder = ::defaultMp3Decoder,
+    private val keyPool: KeyPoolSession? = null,
 ) : EngineAdapter {
     constructor(context: Context, engineCode: String) : this(
         appContext = context.applicationContext,
@@ -94,6 +189,7 @@ internal class OnlineEngineAdapter(
                 }
             }
         },
+        keyPool = StoreKeyPoolSession(serviceStore, accounts, usageStore),
     )
 
     private class StreamFailure(val code: Int, message: String) : IOException(message)
@@ -147,12 +243,24 @@ internal class OnlineEngineAdapter(
                 checkActive()
                 return call.execute()
             }
+            var activeSlotId: String? = null
+            var activeSlotStamp: String? = null
+            fun credentialStillCurrent(): Boolean {
+                val pool = keyPool
+                val slotId = activeSlotId
+                val slotStamp = activeSlotStamp
+                return if (pool != null && slotId != null && slotStamp != null) {
+                    pool.isSlotCurrent(descriptor, slotId, slotStamp)
+                } else {
+                    accountCurrent(descriptor)
+                }
+            }
             fun deliver(pcm: ByteArray) {
                 checkActive()
-                if (!accountCurrent(descriptor)) { fail(401, "账号已变更"); return }
+                if (!credentialStillCurrent()) { fail(401, "账号已变更"); return }
                 if (done.compareAndSet(false, true)) {
                     request.timing.mark("$timingPrefix-first-pcm")
-                    if (!request.voiceCheck) report(descriptor, 200)
+                    if (!request.voiceCheck && !descriptor.draftPreview) report(descriptor, 200)
                     listener.onStart(24_000, AudioFormat.ENCODING_PCM_16BIT, 1)
                     listener.onAudio(pcm, 0, pcm.size)
                     listener.onComplete()
@@ -162,7 +270,7 @@ internal class OnlineEngineAdapter(
                 var started = false
                 val processor = PcmSpeedProcessor.Stream(localRate, volumeGain, ::checkActive) { pcm ->
                     checkActive()
-                    if (!accountCurrent(descriptor)) throw StreamFailure(401, "账号已变更")
+                    if (!credentialStillCurrent()) throw StreamFailure(401, "账号已变更")
                     if (!started) {
                         started = true
                         request.timing.mark("$timingPrefix-first-pcm")
@@ -175,11 +283,11 @@ internal class OnlineEngineAdapter(
                 val complete = {
                     processor.finish()
                     checkActive()
-                    if (!accountCurrent(descriptor)) throw StreamFailure(401, "账号已变更")
+                    if (!credentialStillCurrent()) throw StreamFailure(401, "账号已变更")
                     if (!started) throw StreamFailure(SynthesisError.UNSUPPORTED_AUDIO, "在线音频未产生有效 PCM")
                     if (done.compareAndSet(false, true)) {
                         request.timing.enter("$timingPrefix-complete")
-                        if (!request.voiceCheck) report(descriptor, 200)
+                        if (!request.voiceCheck && !descriptor.draftPreview) report(descriptor, 200)
                         listener.onComplete()
                     }
                 }
@@ -187,7 +295,96 @@ internal class OnlineEngineAdapter(
             }
             try {
                 checkActive()
-                if (cfg.auth == "mimo-key") request.timing.enter("mimo-credential")
+                if (cfg.auth == "mimo-key") {
+                    request.timing.enter("mimo-credential")
+                }
+                val pool = keyPool
+                val serviceId = descriptor.serviceId
+                if (pool != null && cfg.auth == "mimo-key" && serviceId != null) {
+                    val triedKeys = LinkedHashSet<String>()
+                    var failoversUsed = 0
+                    while (!done.get() && !closed) {
+                        checkActive()
+                        request.timing.enter("mimo-budget-check")
+                        val selection = pool.select(descriptor, triedKeys, request.text.length)
+                        request.timing.mark("mimo-budget-done")
+                        if (selection is KeySelectionResult.Blocked) {
+                            if (selection.code == 401 && !descriptor.draftPreview && accountCurrent(descriptor)) {
+                                report(descriptor, 401)
+                            }
+                            fail(selection.code, selection.reason)
+                            break
+                        }
+                        val picked = selection as KeySelectionResult.Selected
+                        triedKeys += picked.slot.id
+                        activeSlotId = picked.slot.id
+                        activeSlotStamp = picked.stamp
+                        pool.beginInFlight(serviceId, picked.slot.id, request.text.length)
+                        var switchToNextKey = false
+                        try {
+                            val http = OnlineRequests.synthesis(
+                                cfg, picked.secret, descriptor.providerVoiceId, descriptor.localeTag,
+                                request, descriptor.style, descriptor.speechInstruction,
+                            )
+                            execute(http).use { response ->
+                                if (!response.isSuccessful) {
+                                    when (response.code) {
+                                        401 -> pool.reportAuthFailed(serviceId, picked.slot.id, picked.stamp)
+                                        402 -> pool.reportQuotaExhausted(serviceId, picked.slot.id, picked.stamp)
+                                        429 -> {
+                                            val retryAfter = response.header("Retry-After")?.trim()?.toLongOrNull()
+                                            pool.reportRateLimited(serviceId, picked.slot.id, retryAfter)
+                                        }
+                                    }
+                                    val preBillingReject = response.code in setOf(401, 402, 429)
+                                    if (preBillingReject && pool.allowFailover(descriptor) && failoversUsed < ServiceKeyScheduler.MAX_PRE_BILLING_FAILOVER) {
+                                        failoversUsed++
+                                        switchToNextKey = true
+                                        return@use
+                                    }
+                                    if (!done.get() && (!request.voiceCheck || response.code == 401) && !descriptor.draftPreview && credentialStillCurrent()) {
+                                        report(descriptor, response.code)
+                                    }
+                                    fail(response.code, httpStatus(response.code))
+                                    return@use
+                                }
+                                val body = response.body ?: throw IOException()
+                                if (MimoSpeech.supportsStreaming(cfg)) {
+                                    if (body.contentType()?.subtype != "event-stream") {
+                                        throw MimoSpeech.Failure(SynthesisError.UNSUPPORTED_AUDIO, "MiMo 未返回流式音频")
+                                    }
+                                    val (processor, complete) = openStreamSink(localRate = request.rate, volumeGain = request.volume)
+                                    val tokens = MimoStream.decode(body, request.timing, ::checkActive) { pcm ->
+                                        request.timing.enter("mimo-speed")
+                                        processor.append(pcm)
+                                    }
+                                    request.timing.enter("mimo-speed-finish")
+                                    pool.reportSuccess(serviceId, picked.slot.id)
+                                    pool.recordUsage(serviceId, picked.slot.id, request.text.length, tokens)
+                                    complete()
+                                    return@use
+                                }
+                                request.timing.enter("mimo-full-decode")
+                                val decoded = MimoSpeech.decodeWithUsage(body, request.volume, ::checkActive, request.timing)
+                                request.timing.enter("mimo-speed")
+                                val processed = PcmSpeedProcessor.process(decoded.pcm, request.rate, 1f, ::checkActive)
+                                pool.reportSuccess(serviceId, picked.slot.id)
+                                pool.recordUsage(serviceId, picked.slot.id, request.text.length, decoded.totalTokens)
+                                deliver(processed)
+                            }
+                        } catch (e: MimoSpeech.Failure) {
+                            if (e.usageReported || e.reportedTokens > 0L) {
+                                pool.recordUsage(serviceId, picked.slot.id, request.text.length, e.reportedTokens)
+                            }
+                            fail(e.code, e.message ?: "MiMo 合成失败")
+                            break
+                        } finally {
+                            pool.endInFlight(serviceId, picked.slot.id, request.text.length)
+                        }
+                        if (!switchToNextKey) break
+                    }
+                    return@launch
+                }
                 var secret = if (cfg.auth == "none") null else credential(descriptor)
                 var refreshed = false
                 while (!done.get() && !closed) {
@@ -225,7 +422,7 @@ internal class OnlineEngineAdapter(
                             return@use
                         }
                         if (!response.isSuccessful) {
-                            if (!done.get() && (!request.voiceCheck || response.code == 401) && accountCurrent(descriptor)) report(descriptor, response.code)
+                            if (!done.get() && (!request.voiceCheck || response.code == 401) && !descriptor.draftPreview && accountCurrent(descriptor)) report(descriptor, response.code)
                             fail(response.code, httpStatus(response.code))
                             return@use
                         }
@@ -271,13 +468,18 @@ internal class OnlineEngineAdapter(
                     if (!retryAuth) break
                     checkActive()
                     secret = renew(descriptor, requireNotNull(secret))
-                    if (secret == null && accountCurrent(descriptor)) report(descriptor, 401)
+                    if (secret == null && !descriptor.draftPreview && accountCurrent(descriptor)) report(descriptor, 401)
                     refreshed = true
                 }
             } catch (e: StreamFailure) { fail(e.code, e.message ?: "在线音频合成失败") }
-            catch (e: MimoSpeech.Failure) { fail(e.code, e.message ?: "MiMo 合成失败") }
+            catch (e: MimoSpeech.Failure) {
+                if (e.usageReported || e.reportedTokens > 0L) {
+                    usageRecord(descriptor, request.text.length, e.reportedTokens)
+                }
+                fail(e.code, e.message ?: "MiMo 合成失败")
+            }
             catch (e: BaiduSpeech.Failure) {
-                if (!done.get() && (!request.voiceCheck || e.status == 401) && accountCurrent(descriptor)) report(descriptor, e.status)
+                if (!done.get() && (!request.voiceCheck || e.status == 401) && !descriptor.draftPreview && accountCurrent(descriptor)) report(descriptor, e.status)
                 fail(e.status, e.message ?: "百度合成失败")
             } catch (e: ResourceLimitException) { fail(SynthesisError.RESOURCE_LIMIT, "在线音频超过资源上限") }
             catch (e: OutOfMemoryError) { fail(SynthesisError.RESOURCE_LIMIT, "在线音频内存不足") }

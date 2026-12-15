@@ -13,7 +13,12 @@ import java.io.ByteArrayOutputStream
 import java.util.Base64
 
 internal object MimoSpeech {
-    class Failure(val code: Int, message: String) : Exception(message)
+    class Failure(
+        val code: Int,
+        message: String,
+        val reportedTokens: Long = 0L,
+        val usageReported: Boolean = false,
+    ) : Exception(message)
     data class DecodedAudio(val pcm: ByteArray, val totalTokens: Long = 0L)
     private const val JSON_LIMIT = 24L * 1024 * 1024
 
@@ -62,23 +67,41 @@ internal object MimoSpeech {
             JsonInput.checkDepth(text)
             val root = JSONObject(text)
             if (root.has("error")) throw Failure(SynthesisError.SERVICE_ACCESS, "MiMo 返回业务错误，请检查模型和账号权限")
+            val usageObj = root.optJSONObject("usage")
+            val tokens = usageObj?.optLong("total_tokens", 0L)?.coerceAtLeast(0L) ?: 0L
+            val hasUsage = usageObj != null
             val choices = root.getJSONArray("choices")
-            if (choices.length() == 0) throw Failure(SynthesisError.UNSUPPORTED_AUDIO, "MiMo 未返回音频")
+            if (choices.length() == 0) throw Failure(SynthesisError.UNSUPPORTED_AUDIO, "MiMo 未返回音频", tokens, hasUsage)
             val choice = choices.getJSONObject(0)
             when (choice.optString("finish_reason")) {
                 "stop" -> Unit
-                "length" -> throw Failure(SynthesisError.BAD_REQUEST, "MiMo 音频被截断，请缩短每段文字")
-                "content_filter" -> throw Failure(SynthesisError.SERVICE_ACCESS, "MiMo 拒绝朗读本段内容")
-                else -> throw Failure(SynthesisError.UNSUPPORTED_AUDIO, "MiMo 响应没有正常结束")
+                "length" -> throw Failure(SynthesisError.BAD_REQUEST, "MiMo 音频被截断，请缩短每段文字", tokens, hasUsage)
+                "content_filter" -> throw Failure(SynthesisError.SERVICE_ACCESS, "MiMo 拒绝朗读本段内容", tokens, hasUsage)
+                else -> throw Failure(SynthesisError.UNSUPPORTED_AUDIO, "MiMo 响应没有正常结束", tokens, hasUsage)
             }
-            val encoded = choice.getJSONObject("message").getJSONObject("audio").getString("data")
-            if (encoded.isEmpty()) throw Failure(SynthesisError.UNSUPPORTED_AUDIO, "MiMo 返回空音频")
+            val message = choice.optJSONObject("message")
+                ?: throw Failure(SynthesisError.UNSUPPORTED_AUDIO, "MiMo 响应缺少消息主体", tokens, hasUsage)
+            val audio = message.optJSONObject("audio")
+            if (audio == null) {
+                val hasText = message.optString("content").isNotBlank()
+                if (hasText || message.has("content")) {
+                    val usageHint = if (hasUsage) "已记录本次用量（$tokens Token）" else "上游未返回用量，请核对控制台账单"
+                    throw Failure(
+                        SynthesisError.MODEL_MISMATCH,
+                        "当前模型仅返回文本而未返回语音（$usageHint）；请在在线服务设置更换预置音色 TTS 模型",
+                        reportedTokens = tokens,
+                        usageReported = hasUsage,
+                    )
+                }
+                throw Failure(SynthesisError.UNSUPPORTED_AUDIO, "MiMo 响应缺少有效音频字段", tokens, hasUsage)
+            }
+            val encoded = audio.optString("data")
+            if (encoded.isEmpty()) throw Failure(SynthesisError.UNSUPPORTED_AUDIO, "MiMo 返回空音频", tokens, hasUsage)
             // Check the encoded length before allocating the decoded audio.
             AudioBudget.check(0, encoded.length.toLong(), ((AudioBudget.COMPRESSED + 2) / 3) * 4, "MiMo Base64 音频")
             checkActive()
             val wav = Base64.getDecoder().decode(encoded)
             AudioBudget.check(0, wav.size.toLong(), AudioBudget.COMPRESSED, "MiMo 音频")
-            val tokens = root.optJSONObject("usage")?.optLong("total_tokens", 0L)?.coerceAtLeast(0L) ?: 0L
             return DecodedAudio(OnlineWav.decode(wav, volume, checkActive), tokens)
         } catch (e: Failure) { throw e }
         catch (e: ResourceLimitException) { throw e }

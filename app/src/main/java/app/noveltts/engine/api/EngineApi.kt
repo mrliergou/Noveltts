@@ -56,6 +56,7 @@ object SynthesisError {
     const val BUSY = -10
     const val NO_AUDIO = -11
     const val SERVICE_ACCESS = -12
+    const val MODEL_MISMATCH = -13
 }
 
 internal fun synthesisTimeoutMillis(textLength: Int, configuredMillis: Long): Long {

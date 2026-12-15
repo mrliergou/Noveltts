@@ -155,4 +155,87 @@ class OnlineUsageGuardTest {
             OnlineBudgetGuard.invalidate(svc.id)
         }
     }
+
+    @Test fun multiKeySchedulerSupportsRoundRobinFailoverFixedAndPerKeyCooldown() {
+        val scheduler = ServiceKeyScheduler()
+        val slots = listOf(
+            ServiceKeySlot("ka", "Key A", enabled = true),
+            ServiceKeySlot("kb", "Key B", enabled = true),
+            ServiceKeySlot("kc", "Key C", enabled = true),
+        )
+        val rrService = officialService.copy(id = "svc-sched-rr", keyStrategy = KeySelectionStrategy.ROUND_ROBIN, keySlots = slots)
+        fun pick(svc: OnlineService, now: Long = 10_000L, excluded: Set<String> = emptySet()) = scheduler.select(
+            service = svc,
+            excludedKeyIds = excluded,
+            stampReader = { "stamp-$it" },
+            secretReader = { "secret-$it" },
+            budgetChecker = { _, _ -> null },
+            nowMillis = now,
+        )
+
+        // Round-robin A -> B -> C -> A
+        assertEquals("ka", (pick(rrService) as KeySelectionResult.Selected).slot.id)
+        assertEquals("kb", (pick(rrService) as KeySelectionResult.Selected).slot.id)
+        assertEquals("kc", (pick(rrService) as KeySelectionResult.Selected).slot.id)
+        assertEquals("ka", (pick(rrService) as KeySelectionResult.Selected).slot.id)
+
+        // Single-key 429 cooldown only affects Key B; C and A stay healthy!
+        scheduler.reportRateLimited(rrService.id, "kb", retryAfterSec = 10L, nowMillis = 10_000L)
+        assertEquals("kc", (pick(rrService, now = 11_000L) as KeySelectionResult.Selected).slot.id)
+        assertEquals("ka", (pick(rrService, now = 11_000L) as KeySelectionResult.Selected).slot.id)
+        assertEquals("kc", (pick(rrService, now = 11_000L) as KeySelectionResult.Selected).slot.id)
+
+        // All keys rate-limited -> service pauses cleanly with wait time
+        scheduler.reportRateLimited(rrService.id, "ka", retryAfterSec = 8L, nowMillis = 11_000L)
+        scheduler.reportRateLimited(rrService.id, "kc", retryAfterSec = 6L, nowMillis = 11_000L)
+        val allLimited = pick(rrService, now = 12_000L) as KeySelectionResult.Blocked
+        assertEquals(429, allLimited.code)
+        assertTrue(allLimited.reason.contains("限流"))
+
+        // Failover always prefers slot 0 once cooldown expires
+        val foService = rrService.copy(id = "svc-sched-fo", keyStrategy = KeySelectionStrategy.FAILOVER)
+        scheduler.reportRateLimited(foService.id, "ka", retryAfterSec = 5L, nowMillis = 20_000L)
+        assertEquals("kb", (pick(foService, now = 21_000L) as KeySelectionResult.Selected).slot.id)
+        assertEquals("ka", (pick(foService, now = 26_000L) as KeySelectionResult.Selected).slot.id)
+
+        // Fixed strategy never switches away from the fixed key
+        val fixedService = rrService.copy(id = "svc-sched-fix", keyStrategy = KeySelectionStrategy.FIXED, fixedKeyId = "kb")
+        scheduler.reportAuthFailed(fixedService.id, "kb", "stamp-kb")
+        val blockedFixed = pick(fixedService, now = 30_000L) as KeySelectionResult.Blocked
+        assertEquals(401, blockedFixed.code)
+    }
+
+    @Test fun dualUsageStoreTracksPerKeyAndPreservesServiceTotalAndInFlightChars() {
+        val dir = Files.createTempDirectory("noveltts-dual-usage-").toFile()
+        try {
+            val store = OnlineUsageStore(dir)
+            store.record("svc-dual", 100, 200, keyId = "ka", todayDate = "2026-12-13")
+            store.record("svc-dual", 150, 300, keyId = "kb", todayDate = "2026-12-13")
+            val total = store.today("svc-dual", todayDate = "2026-12-13")
+            assertEquals(250L, total.chars)
+            assertEquals(500L, total.tokens)
+            assertEquals(100L, total.forKey("ka").chars)
+            assertEquals(150L, total.forKey("kb").chars)
+
+            // Resetting single key preserves service total
+            store.resetToday("svc-dual", keyId = "ka", todayDate = "2026-12-13")
+            val afterSingleReset = store.today("svc-dual", todayDate = "2026-12-13")
+            assertEquals(250L, afterSingleReset.chars)
+            assertEquals(0L, afterSingleReset.forKey("ka").chars)
+            assertEquals(150L, afterSingleReset.forKey("kb").chars)
+
+            // In-memory inFlightChars blocks concurrent overshoot and releases cleanly
+            val svc = officialService.copy(id = "svc-inflight", dailyCharLimit = 300, dailyTokenLimit = 0, minBalance = null)
+            OnlineBudgetGuard.beginInFlight(svc.id, "ka", 120)
+            try {
+                assertNotNull(OnlineBudgetGuard.checkServiceTotalCaps(svc, ServiceDailyUsage(chars = 200)))
+            } finally {
+                OnlineBudgetGuard.endInFlight(svc.id, "ka", 120)
+            }
+            assertEquals(0L, OnlineBudgetGuard.inFlightCharsForService(svc.id))
+            assertNull(OnlineBudgetGuard.checkServiceTotalCaps(svc, ServiceDailyUsage(chars = 200)))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

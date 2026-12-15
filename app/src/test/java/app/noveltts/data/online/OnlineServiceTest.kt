@@ -42,7 +42,16 @@ class OnlineServiceTest {
             fails { service.copy(endpoint = it).validate() }
         }
         listOf("//other.test/voices", "/../voices", "/voices?key=secret").forEach { fails { service.copy(catalogPath = it).validate() } }
-        listOf("mimo-v2.5-tts-voiceclone", "mimo-v2.5-tts-voicedesign").forEach { fails { service.copy(model = it).validate() } }
+        // Model validation checks syntax only (no name-based lockouts for future models or providers).
+        listOf("", "bad model with space", "bad/model").forEach { fails { service.copy(model = it).validate() } }
+        listOf("mimo-v2.5-tts-voiceclone", "mimo-v2-flash", "gemini-2.5-flash-preview-tts", "chirp3-hd", "my-relay-alias").forEach {
+            assertEquals(it, service.copy(model = it).validate().model)
+        }
+        assertEquals(ModelTier.RECOMMENDED, OnlineModelAdvisor.advise("mimo-v2.5-tts", endpoint = MimoDefaults.ENDPOINT).tier)
+        assertEquals(ModelTier.RECOMMENDED, OnlineModelAdvisor.advise("gemini-2.5-flash-preview-tts").tier)
+        assertEquals(ModelTier.NEUTRAL, OnlineModelAdvisor.advise("my-relay-alias").tier)
+        assertEquals(ModelTier.CAUTION, OnlineModelAdvisor.advise("dall-e-3").tier)
+        assertEquals(ModelTier.CAUTION, OnlineModelAdvisor.advise("mimo-v2.5-tts-voiceclone").tier)
     }
 
     @Test fun discoveryPreservesEditsDisabledVoicesAndStableIds() {
@@ -176,5 +185,25 @@ class OnlineServiceTest {
         store.restore(listOf(service), RuleImportStrategy.REPLACE_ALL, store.fingerprint(), true)
         assertEquals(service.id, store.load().single().id)
         assertEquals("broken", dir.listFiles()!!.single { it.name.contains("before-recovery") }.readText())
+    }
+
+    @Test fun multiKeyPoolRoundTripsWithoutSecretsAndLegacyDefaultsToSingleSlot() {
+        val multi = service.copy(
+            keyStrategy = KeySelectionStrategy.FAILOVER,
+            fixedKeyId = "k-b",
+            keySlots = listOf(
+                ServiceKeySlot("default", "主账号", enabled = true, dailyCharLimit = 50_000),
+                ServiceKeySlot("k-b", "备用账号", enabled = true, dailyTokenLimit = 200_000, minBalance = 2.5),
+            ),
+        )
+        val json = OnlineServiceJson.encode(listOf(multi))
+        assertEquals(listOf(multi), OnlineServiceJson.decode(json))
+        assertFalse(json.contains("apiKey"))
+        assertFalse(json.contains("secret"))
+        val legacy = OnlineServiceJson.decode(OnlineServiceJson.encode(listOf(service))).single()
+        assertEquals(1, legacy.effectiveKeySlots.size)
+        assertEquals(ServiceKeySlot.DEFAULT_ID, legacy.effectiveKeySlots.single().id)
+        fails { service.copy(fixedKeyId = "missing").validate() }
+        fails { service.copy(keySlots = List(ServiceKeySlot.MAX_KEYS + 1) { ServiceKeySlot("k$it") }).validate() }
     }
 }

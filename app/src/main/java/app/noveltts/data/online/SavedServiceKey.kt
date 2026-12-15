@@ -3,10 +3,19 @@ package app.noveltts.data.online
 import app.noveltts.data.voicepack.OnlinePack
 import app.noveltts.domain.sha256Hex
 
-internal data class SavedKeyIdentity(val serviceId: String, val revision: String, val origin: String, val auth: String) {
+internal data class SavedKeyIdentity(
+    val serviceId: String,
+    val revision: String,
+    val origin: String,
+    val auth: String,
+    val keyId: String = ServiceKeySlot.DEFAULT_ID,
+) {
     companion object {
-        fun from(service: OnlineService, revision: String = service.revision): SavedKeyIdentity =
-            service.connection().let { SavedKeyIdentity(service.id, revision, it.origin, it.auth) }
+        fun from(
+            service: OnlineService,
+            revision: String = service.revision,
+            keyId: String = ServiceKeySlot.DEFAULT_ID,
+        ): SavedKeyIdentity = service.connection().let { SavedKeyIdentity(service.id, revision, it.origin, it.auth, keyId) }
     }
 }
 
@@ -32,9 +41,12 @@ internal class SavedServiceKeyAccess(
 ) {
     fun inspect(identity: SavedKeyIdentity): SavedKeyInfo = try {
         val current = service(identity.serviceId)
-        if (current == null || current.provider != OnlinePack.MIMO || SavedKeyIdentity.from(current) != identity)
+        val hasSlot = current != null && current.effectiveKeySlots.any { it.id == identity.keyId }
+        if (current == null || !hasSlot || current.provider != OnlinePack.MIMO ||
+            SavedKeyIdentity.from(current, keyId = identity.keyId) != identity
+        ) {
             SavedKeyInfo(SavedKeyStatus.STALE)
-        else ciphertext(identity)?.let { encrypted ->
+        } else ciphertext(identity)?.let { encrypted ->
             SavedKeyInfo(SavedKeyStatus.SAVED, encrypted.sha256Hex())
         } ?: SavedKeyInfo(SavedKeyStatus.MISSING)
     } catch (_: Exception) { SavedKeyInfo(SavedKeyStatus.UNAVAILABLE) }

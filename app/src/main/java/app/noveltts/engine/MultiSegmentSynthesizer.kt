@@ -440,12 +440,12 @@ class MultiSegmentSynthesizer(
                     if (stopped(job)) return false
                     job.playback?.onPlaybackComplete(index)
                     // 默认模式沿用旧时机：播放结束且未取消才写缓存。预取模式在合成完就写过了。
-                    if (!job.lookahead && !prepared.voice.requiresAccount) storeInCache(job, prepared.request, prepared.file)
+                    if (!job.lookahead && isCacheable(prepared.voice)) storeInCache(job, prepared.request, prepared.file)
                 }
                 is Prepared.Growing -> {
                     if (!streamGrowing(job, index, prepared)) return false
                     job.playback?.onPlaybackComplete(index)
-                    if (!prepared.voice.requiresAccount) storeInCache(job, prepared.request, prepared.attempt.file)
+                    if (isCacheable(prepared.voice)) storeInCache(job, prepared.request, prepared.attempt.file)
                 }
             }
         } finally {
@@ -497,7 +497,7 @@ class MultiSegmentSynthesizer(
                 if (outcome.ok) {
                     // 预取模式下合成完就写缓存：暂停、跳段后回来能直接命中，也不占用段间的时间。
                     // 写失败只是少一次命中，不影响本次朗读。
-                    if (job.lookahead && !voice.requiresAccount) storeInCache(job, request, outcome.file)
+                    if (job.lookahead && isCacheable(voice)) storeInCache(job, request, outcome.file)
                     DiagnosticsLog.info(
                         Category.SPEECH,
                         "请求 ${job.requestId} · ${planned.segment.id} 就绪（候选 ${candidateIndex + 1}/${candidates.size}，第 ${attempt} 次尝试，${outcome.bytes} 字节）",
@@ -666,9 +666,11 @@ class MultiSegmentSynthesizer(
      * 查缓存：命中就拿住读 lease（回放结束才释放，期间不会被淘汰）。
      * 文件被系统清理或截断时删掉这条缓存并返回 null，调用方照常走合成/重试路径。
      */
+    private fun isCacheable(voice: VoiceDescriptor): Boolean = !voice.requiresAccount && !voice.draftPreview
+
     private fun cachedFor(job: Job, planned: PlannedSegment): Prepared.Cached? {
         val cache = this.cache ?: return null
-        if (!job.cacheEnabled || planned.voice.requiresAccount) return null
+        if (!job.cacheEnabled || !isCacheable(planned.voice)) return null
         val key = cacheKeyOf(buildRequest(job, planned, planned.voice), job)
         val lease = cache.acquireRead(key) ?: return null
         val length = lease.file.length()

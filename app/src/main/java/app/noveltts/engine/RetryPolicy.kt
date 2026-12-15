@@ -56,6 +56,7 @@ fun isTransient(code: Int): Boolean = when (code) {
 fun isFatal(code: Int): Boolean = when (code) {
     SynthesisError.LICENSE_REQUIRED,
     SynthesisError.BAD_REQUEST,
+    SynthesisError.MODEL_MISMATCH,
     SynthesisError.RESOURCE_LIMIT,
     SynthesisError.BUSY,
     SynthesisError.CANCELLED,

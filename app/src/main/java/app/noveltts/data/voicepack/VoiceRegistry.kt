@@ -2,6 +2,8 @@ package app.noveltts.data.voicepack
 
 import android.content.Context
 import app.noveltts.domain.VoiceId
+import app.noveltts.data.online.OnlineService
+import app.noveltts.data.online.ServiceVoice
 
 /**
  * 把已安装语音包转换为稳定、可用于 Android Voice 的系统音色名。
@@ -75,6 +77,7 @@ class VoiceRegistry(
                         licenseRequired = licenseRequired,
                         usable = usable,
                         modelDirectory = modelDir,
+                        modelMissing = !modelReady,
                         licenseFile = packLicense,
                         unusableReason = reason,
                         contentRevision = pack.contentRevision,
@@ -94,29 +97,10 @@ class VoiceRegistry(
             serviceResult.getOrDefault(emptyList()).map { "service:${it.id}" }
         serviceResult.getOrDefault(emptyList()).forEach { service ->
             val connection = service.connection()
-            val stamp = accounts.stamp(service.id, connection)
+            val stamp = accounts.servicePoolStamp(service)
             service.voices.forEach { voice ->
                 val status = OnlineVoiceAccess.status(service.id, service.revision, stamp, voice.id)
-                val reason = when {
-                    !service.enabled -> "在线服务已停用"
-                    !voice.enabled -> "音色预设已停用"
-                    stamp == null -> "请在在线服务页填写 API Key"
-                    status == 401 -> "Key 已失效，请重新连接"
-                    status == 403 -> "服务拒绝此音色或账号，请检查权限"
-                    status == OnlineVoiceAccess.PROBE_FAILED -> "音色测试未通过，可重新测试"
-                    else -> null
-                }
-                add(
-                    VoiceDescriptor(
-                        systemName(service.id, service.provider, voice.id), service.id, service.name,
-                        service.provider, voice.id, voice.remoteId, "${voice.name} · ${service.name}", voice.locale,
-                        voice.gender, true, 24000, voice.speed, voice.pitch, voice.volume,
-                        "MiMo 预置音色；支持风格指令与本地语速调节", false, reason == null, null,
-                        unusableReason = reason, contentRevision = service.revision, userEnabled = service.enabled && voice.enabled,
-                        connection = connection, accountStamp = stamp, providerVoiceId = voice.remoteId,
-                        onlineStatus = status, serviceId = service.id, speechInstruction = voice.instruction,
-                    ),
-                )
+                add(service.voiceDescriptor(voice, stamp, status, connection))
             }
         }
     }.let { voices ->
@@ -136,4 +120,27 @@ class VoiceRegistry(
         fun systemName(packId: String, engineCode: String, voiceCode: String): String =
             VoiceId.create(packId, engineCode, voiceCode)
     }
+}
+
+internal fun OnlineService.voiceDescriptor(
+    voice: ServiceVoice, stamp: String?, status: Int?, connection: OnlineConnection = connection(),
+): VoiceDescriptor {
+    val reason = when {
+        !enabled -> "在线服务已停用"
+        !voice.enabled -> HIDDEN_VOICE_REASON
+        stamp == null -> "请在在线服务页填写 API Key"
+        status == 401 -> "Key 已失效，请重新连接"
+        status == 403 -> "服务拒绝此音色或账号，请检查权限"
+        status == OnlineVoiceAccess.PROBE_FAILED -> "音色测试未通过，可重新测试"
+        else -> null
+    }
+    return VoiceDescriptor(
+        VoiceRegistry.systemName(id, provider, voice.id), id, name,
+        provider, voice.id, voice.remoteId, "${voice.name} · $name", voice.locale,
+        voice.gender, true, 24000, voice.speed, voice.pitch, voice.volume,
+        "MiMo 预置音色；支持风格指令与本地语速调节", false, reason == null, null,
+        unusableReason = reason, contentRevision = revision, favorite = voice.favorite, userEnabled = voice.enabled,
+        connection = connection, accountStamp = stamp, providerVoiceId = voice.remoteId,
+        onlineStatus = status, serviceId = id, speechInstruction = voice.instruction,
+    )
 }

@@ -8,7 +8,7 @@ internal object OnlineVoiceAccess {
     private val results = LinkedHashMap<Key, Int>(128, 0.75f, true)
 
     @Synchronized fun record(v: VoiceDescriptor, status: Int): Boolean {
-        if (status !in setOf(200, 401, 403, PROBE_FAILED)) return false
+        if (v.draftPreview || status !in setOf(200, 401, 403, PROBE_FAILED)) return false
         val key = Key(v.packId, v.contentRevision, v.accountStamp, if (status == 401) "" else v.voiceCode)
         if (results.put(key, status) == status) return false
         if (results.size > 5000) results.remove(results.keys.first())
