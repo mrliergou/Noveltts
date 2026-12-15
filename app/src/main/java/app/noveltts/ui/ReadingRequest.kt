@@ -21,6 +21,7 @@ data class ReadingRequest(
     val replacementGroups: List<RuleGroup> = listOf(RuleGroup.DEFAULT),
     val voices: List<VoiceDescriptor> = emptyList(),
     val book: app.noveltts.domain.BookRoleProfile? = null,
+    val cues: app.noveltts.domain.CueProfile? = null,
     val booksLoadError: String? = null,
     val punctuationFilter: Boolean = true,
     val unattributedPolicy: UnattributedPolicy = UnattributedPolicy.DEFAULT,
@@ -40,6 +41,7 @@ data class ReadingRequest(
         builtInRoles = builtInRoles, roles = roleSet, replacements = replacementSet,
         filterPurePunctuation = punctuationFilter, voices = voices, maxSegmentChars = maxSegmentChars,
         unattributedPolicy = unattributedPolicy, book = book,
+        cueWords = cues?.words ?: app.noveltts.domain.CueWords.DEFAULT,
     )
     val narratorVoiceId: String get() = builtInRoles.narrator.voiceId
     val dialogueVoiceId: String get() = builtInRoles.dialogue.voiceId
@@ -60,6 +62,7 @@ internal fun MainUiState.readingRequest() = ReadingRequest(
     replacementGroups = replacementGroups,
     voices = voices,
     book = bookLibrary.activeBook,
+    cues = bookLibrary.cues?.active,
     booksLoadError = booksLoadError,
     punctuationFilter = punctuationFilter,
     unattributedPolicy = unattributedPolicy,

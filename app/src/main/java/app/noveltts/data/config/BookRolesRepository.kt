@@ -6,12 +6,21 @@ import app.noveltts.data.voicepack.PackInput
 import app.noveltts.domain.BookCharacter
 import app.noveltts.domain.BookLibrary
 import app.noveltts.domain.BookRoleProfile
+import app.noveltts.domain.CueProfile
+import app.noveltts.domain.CueProfiles
+import app.noveltts.domain.CueWords
+import app.noveltts.domain.DialogueSessionMemory
 import app.noveltts.domain.GenderHintSet
 import app.noveltts.domain.sha256Hex
 import java.io.File
 import java.nio.file.Files
 import java.util.UUID
 import java.util.zip.CRC32
+
+data class AddIgnoredNameResult(
+    val library: BookLibrary,
+    val removedCandidate: Boolean,
+)
 
 /** Main-process repositories share the configuration lock; the rule worker receives snapshots only. */
 class BookRolesRepository(private val directory: File) {
@@ -52,12 +61,47 @@ class BookRolesRepository(private val directory: File) {
         if (assigned == book) current else replace(current, assigned)
     }
 
+    /**
+     * 确保内置「默认规则」存在且仅有一份，同时严格遵守兼容性边界：
+     * - 全新安装（文件不存在）：自动创建并选中内置默认规则，开箱即可直接听书；
+     * - 既有配置（文件已存在）：缺失内置项时补齐，原选中项与显式「仅使用全局角色」(`""`) 均保持不动，满 100 套旧方案亦不丢失；
+     * - 文件损坏时 `load()` 直接抛错进入恢复流程，绝不覆盖损坏配置。
+     */
+    fun ensureDefaultProfile(
+        usableIds: Set<String> = emptySet(),
+        voiceGenders: Map<String, Int> = emptyMap(),
+        genderHints: GenderHintSet = GenderHintSet(),
+    ): BookLibrary = synchronized(CONFIGURATION_LOCK) {
+        if (!file.exists()) {
+            val fresh = BookLibrary(
+                books = listOf(BookRoleProfile.builtInDefault()),
+                activeBookId = BookRoleProfile.DEFAULT_ID,
+            )
+            return@synchronized write(fresh, backupCurrent = false)
+        }
+        val current = load()
+        val ensured = if (current.books.none { it.isBuiltIn }) {
+            write(current.copy(books = listOf(BookRoleProfile.builtInDefault()) + current.books))
+        } else {
+            current
+        }
+        val active = ensured.activeBook ?: return@synchronized ensured
+        val assigned = active.assignPending(usableIds, voiceGenders, genderHints)
+        if (assigned == active) ensured else replace(ensured, assigned)
+    }
+
     fun create(book: BookRoleProfile, select: Boolean = false): BookLibrary = synchronized(CONFIGURATION_LOCK) {
         val current = load()
         check(current.books.none { it.id == book.id }) { "书籍已保存，请刷新后编辑" }
         require(book.characters.isEmpty()) { "新书籍请先保存方案，再添加人物" }
         write(current.copy(books = current.books + book.copy(name = book.name.trim(), revision = revision()),
             activeBookId = if (select) book.id else current.activeBookId))
+    }
+
+    fun saveCues(expected: CueProfiles, updated: CueProfiles): BookLibrary = synchronized(CONFIGURATION_LOCK) {
+        val current = load()
+        check((current.cues ?: CueProfiles()) == expected) { "识别方案已变化，请刷新后重试" }
+        write(current.copy(cues = updated)).also { if (expected.active != updated.active) DialogueSessionMemory.clearAll() }
     }
 
     fun select(
@@ -136,7 +180,7 @@ class BookRolesRepository(private val directory: File) {
     }
     fun ignoreCandidate(expected: BookRoleProfile, name: String): BookLibrary = synchronized(CONFIGURATION_LOCK) {
         val current = load()
-        val book = current.books.firstOrNull { it.id == expected.id } ?: error("书籍已删除")
+        val book = current.books.firstOrNull { it.id == expected.id } ?: error("配音规则已删除")
         val cleaned = name.trim()
         require(cleaned.isNotEmpty()) { "忽略称呼不能为空" }
         val updated = book.copy(
@@ -146,9 +190,23 @@ class BookRolesRepository(private val directory: File) {
         replace(current, updated)
     }
 
+    /** 手动添加忽略称呼：严格校验空白/控制字符/长度/重复/人物冲突/上限，命中待确认项时同事务移出候选。 */
+    fun addIgnoredName(expected: BookRoleProfile, rawName: String): AddIgnoredNameResult = synchronized(CONFIGURATION_LOCK) {
+        val current = load()
+        val book = current.books.firstOrNull { it.id == expected.id } ?: error("配音规则已删除")
+        val cleaned = rawName.trim()
+        validateManualIgnoredName(cleaned, book)?.let { throw IllegalArgumentException(it) }
+        val removedCandidate = book.candidates.any { it.name == cleaned }
+        val updated = book.copy(
+            candidates = book.candidates.filterNot { it.name == cleaned },
+            ignoredNames = book.ignoredNames + cleaned,
+        )
+        AddIgnoredNameResult(replace(current, updated), removedCandidate)
+    }
+
     fun removeIgnoredName(expected: BookRoleProfile, name: String): BookLibrary = synchronized(CONFIGURATION_LOCK) {
         val current = load()
-        val book = current.books.firstOrNull { it.id == expected.id } ?: error("书籍已删除")
+        val book = current.books.firstOrNull { it.id == expected.id } ?: error("配音规则已删除")
         replace(current, book.copy(ignoredNames = book.ignoredNames.filterNot { it == name }))
     }
     fun resetIgnored(expected: BookRoleProfile): BookLibrary = edit(expected) { it.copy(ignoredNames = emptyList()) }
@@ -161,15 +219,16 @@ class BookRolesRepository(private val directory: File) {
         voiceGenders: Map<String, Int> = emptyMap(),
         genderHints: GenderHintSet = GenderHintSet(),
         excludedNames: Set<String> = emptySet(),
+        cues: CueProfile? = null,
     ): BookLibrary? {
         if (expected?.discoverCharacters != true) return null
         val known = expected.characters.flatMap { it.names }.toSet() + excludedNames
-        val found = app.noveltts.domain.CharacterDiscovery.find(text, known)
+        val found = app.noveltts.domain.CharacterDiscovery.find(text, known, cues?.words ?: CueWords.DEFAULT)
         if (found.isEmpty()) return null
         return synchronized(CONFIGURATION_LOCK) {
             val current = load()
             val book = current.activeBook
-            if (book == null || book.id != expected.id || book.revision != expected.revision || !book.discoverCharacters) return@synchronized null
+            if (current.cues?.active != cues || book == null || book.id != expected.id || book.revision != expected.revision || !book.discoverCharacters) return@synchronized null
             val owned = book.characters.flatMap { it.names }.toSet() + book.ignoredNames + excludedNames
             val fresh = found.filterNot { it.name in owned }
             if (fresh.isEmpty()) return@synchronized current
@@ -187,7 +246,7 @@ class BookRolesRepository(private val directory: File) {
                 val adoptedNames = HashSet<String>()
                 fresh.forEach { candidate ->
                     val staged = candidates[candidate.name] ?: candidate
-                    val qualifies = app.noveltts.domain.CharacterDiscovery.isFastTrackName(staged.name) ||
+                    val qualifies = app.noveltts.domain.CharacterDiscovery.isFastTrackName(staged.name, cues?.words ?: CueWords.DEFAULT) ||
                         staged.evidence.size >= AUTO_ADOPT_MIN_EVIDENCE
                     if (qualifies && existingCharacters.size < BookLibraryJson.MAX_CHARACTERS && adoptedNames.add(staged.name)) {
                         existingCharacters += BookCharacter(name = staged.name, voiceMode = app.noveltts.domain.BookVoiceMode.POOL)
@@ -212,8 +271,9 @@ class BookRolesRepository(private val directory: File) {
         voiceGenders: Map<String, Int> = emptyMap(),
         genderHints: GenderHintSet = GenderHintSet(),
         excludedNames: Set<String> = emptySet(),
+        cues: CueProfile? = null,
     ): BookLibrary? = try {
-        recordCandidates(expected, text, usableIds, voiceGenders, genderHints, excludedNames)
+        recordCandidates(expected, text, usableIds, voiceGenders, genderHints, excludedNames, cues)
     } catch (_: Exception) {
         app.noveltts.engine.DiagnosticsLog.warn(app.noveltts.engine.Category.STORAGE, "本次人物候选未保存，请在书籍页刷新配置")
         null
@@ -229,9 +289,15 @@ class BookRolesRepository(private val directory: File) {
 
     fun delete(expected: BookRoleProfile): BookLibrary = synchronized(CONFIGURATION_LOCK) {
         val current = load()
-        checked(current, expected)
-        write(current.copy(books = current.books.filterNot { it.id == expected.id },
-            activeBookId = current.activeBookId.takeUnless { it == expected.id }.orEmpty()))
+        val target = checked(current, expected)
+        require(!target.isBuiltIn) { "内置「默认规则」不可删除" }
+        val remaining = current.books.filterNot { it.id == expected.id }
+        val nextActive = if (current.activeBookId == expected.id) {
+            remaining.firstOrNull { it.isBuiltIn }?.id.orEmpty()
+        } else {
+            current.activeBookId
+        }
+        write(current.copy(books = remaining, activeBookId = nextActive))
     }
 
     /** Used within the enclosing application restore journal; old backups omit this store entirely. */
@@ -301,6 +367,39 @@ class BookRolesRepository(private val directory: File) {
         private val bookCache = HashMap<String, CachedBooks>()
         private fun revision() = UUID.randomUUID().toString()
 
+        fun validateManualIgnoredName(rawName: String, book: BookRoleProfile): String? {
+            val cleaned = rawName.trim()
+            if (cleaned.isEmpty()) return "请输入要忽略的称呼"
+            if (cleaned.any { it.isISOControl() }) return "称呼不能包含换行或控制字符"
+            if (cleaned.length > 60) return "称呼不能超过 60 个字符"
+            if (book.ignoredNames.size >= BookLibraryJson.MAX_IGNORED_NAMES) {
+                return "忽略池已达 ${BookLibraryJson.MAX_IGNORED_NAMES} 条上限，请先清理后再添加"
+            }
+            if (cleaned in book.ignoredNames) return "「$cleaned」已在忽略池中"
+            val existingNames = book.characters.flatMap { it.names }.toSet()
+            if (cleaned in existingNames) return "「$cleaned」与现有人物或别名冲突，请先修改或删除该人物"
+            return null
+        }
+
+        private fun mergeCues(local: CueProfiles?, incoming: CueProfiles?, strategy: RuleImportStrategy): CueProfiles? {
+            if (incoming == null) return local
+            if (strategy == RuleImportStrategy.REPLACE_ALL) return incoming
+            val current = local ?: CueProfiles()
+            val merged = current.items.associateByTo(linkedMapOf()) { it.id }
+            incoming.items.forEach { profile ->
+                if (strategy == RuleImportStrategy.OVERWRITE || profile.id !in merged) merged[profile.id] = profile
+            }
+            // Different devices can independently create a same-named scheme. Keep both identifiable.
+            val names = mutableSetOf<String>()
+            val items = merged.values.map { profile ->
+                var name = profile.name
+                var number = 2
+                while (!names.add(name)) name = "${profile.name.take(27)} (${number++})"
+                profile.copy(name = name)
+            }
+            return CueProfiles(items, current.activeId)
+        }
+
         /** Conflicts are whole books by stable ID; same titles may belong to different books. */
         fun merge(current: BookLibrary, incoming: BookLibrary, strategy: RuleImportStrategy): BookLibrary {
             val books = when (strategy) {
@@ -310,7 +409,8 @@ class BookRolesRepository(private val directory: File) {
                     incoming.books.filter { book -> current.books.none { it.id == book.id } }
             }
             // Import never silently selects a different book for an external reader.
-            return current.copy(books = books, activeBookId = current.activeBookId.takeIf { id -> books.any { it.id == id } }.orEmpty())
+            return current.copy(books = books, activeBookId = current.activeBookId.takeIf { id -> books.any { it.id == id } }.orEmpty(),
+                cues = mergeCues(current.cues, incoming.cues, strategy))
                 .also(BookLibraryJson::validate)
         }
     }

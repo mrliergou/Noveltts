@@ -16,6 +16,53 @@ class SpeakerAttributionTest {
     private val xushan = auto("许山")
     private val both = listOf(yixin, xushan)
 
+    @Test
+    fun editableSpeechMannerPossessiveTitlesAndCrowdOverlaysApplyWithoutGuessingListeners() {
+        val profile = CueProfile(
+            "custom",
+            CueWords.of(
+                CueGroup.SPEECH_VERBS to CueGroupPatch(added = listOf("打字道", "请求道", "叫喊道"), removed = listOf("曰")),
+                CueGroup.MANNER_MODIFIERS to CueGroupPatch(added = listOf("敲键盘", "没好气")),
+                CueGroup.SELF_POSSESSIVES to CueGroupPatch(added = listOf("识海")),
+                CueGroup.TITLES to CueGroupPatch(added = listOf("执事")),
+                CueGroup.CROWD_CUES to CueGroupPatch(added = listOf("公屏")),
+            ),
+        )
+        val single = listOf(auto("易心"))
+        fun run(text: String, cues: CueProfile = profile) = TextPipeline.build(
+            text, defaultVoices, single, emptyList(), true, unattributedPolicy = UnattributedPolicy.DEFAULT,
+            cueWords = cues.words,
+        )
+        assertEquals("易心", run("易心敲键盘打字道：“好。”").segments.single { it.isDialogue }.roleName)
+        assertEquals("易心", run("易心没好气请求道：“快点。”").segments.single { it.isDialogue }.roleName)
+        assertEquals("易心", run("易心的识海中涌动：“好。”").segments.single { it.isDialogue }.roleName)
+        // Removed built-in verb '曰' no longer triggers HIGH-confidence speech verb match.
+        val removedVerb = run("易心曰：“好。”").segments.single { it.isDialogue }
+        assertTrue(removedVerb.attribution?.confidence != Confidence.HIGH)
+        // Custom title appositive resolves 执事易心 -> 易心 without conflict.
+        val withTitle = TextPipeline.build(
+            "执事易心说道：“开始吧。”", defaultVoices, listOf(auto("易心"), auto("执事")), emptyList(), true,
+            unattributedPolicy = UnattributedPolicy.DEFAULT, cueWords = profile.words,
+        )
+        assertEquals("易心", withTitle.segments.single { it.isDialogue }.roleName)
+        // Custom crowd cue resets carryover in INHERIT mode.
+        val crowdReset = TextPipeline.build(
+            "易心说道：“开始。”\n公屏瞬间刷屏。\n“太强了！”", defaultVoices, single, emptyList(), true,
+            unattributedPolicy = UnattributedPolicy.INHERIT, cueWords = profile.words,
+        )
+        assertNull(crowdReset.segments.last { it.isDialogue }.roleName)
+        // Negation and listener conflicts still blocked cleanly.
+        val ambiguous = TextPipeline.build("许山打断易心打字道：“好。”", defaultVoices, both, emptyList(), true,
+            unattributedPolicy = UnattributedPolicy.DEFAULT, cueWords = profile.words)
+        assertNull(ambiguous.segments.single { it.isDialogue }.roleName)
+        assertNull(run("易心没有打字道：“好。”").segments.single { it.isDialogue }.roleName)
+        val split = SpeakerAttributor(
+            listOf(Regex("易心")), UnattributedPolicy.INHERIT, roleIds = listOf("易心"), cueWords = profile.words,
+        )
+        assertEquals(0, split.paragraph(listOf(SpeechUnit("易心敲键盘打字道：", false), SpeechUnit("好。", true))).last()?.roleIndex)
+        assertNull(split.paragraph(listOf(SpeechUnit("易心没有打字道：", false), SpeechUnit("好。", true))).last()?.takeIf { it.roleIndex == 0 })
+    }
+
     private fun build(text: String, roles: List<RoleRule> = both, policy: UnattributedPolicy = UnattributedPolicy.INHERIT) =
         TextPipeline.build(text, defaultVoices, roles, emptyList(), true, unattributedPolicy = policy)
 
@@ -180,6 +227,8 @@ class SpeakerAttributionTest {
         DialogueSessionMemory.clearAll()
         val rolesSet = RuleSet(items = roles)
         val digest = DialogueSessionMemory.rolesDigest(rolesSet)
+        val customCueProfile = CueProfile("test", CueWords.of(CueGroup.SPEECH_VERBS to CueGroupPatch(added = listOf("打字道"))))
+        assertTrue(digest != DialogueSessionMemory.rolesDigest(rolesSet, customCueProfile))
         val p1 = TextPipeline.build(
             "常磐丁香一愣，望着赤红急匆匆的背影，叹了口气。",
             defaultVoices, roles, emptyList(), true,
@@ -256,5 +305,56 @@ class SpeakerAttributionTest {
         // Unknown actor intro resets carryover (走进一位少年 -> bare quote must not inherit 方源)
         val guardUnknownIntro = "方源站在窗边。\n就在这时，房门被轻轻推开，走进一位少年。\n“哥哥，你怎么站在窗边淋雨？”"
         assertEquals(listOf("dialogue"), quoteVoices(build(guardUnknownIntro, roles)))
+    }
+
+    @Test
+    fun pronounWordBoundariesTraditionalPluralsIntraParagraphAndPriorityGuardsFixI024() {
+        val zhou = auto("周明").copy(voicePreference = VoicePreference.MALE)
+        val lin = auto("林月").copy(voicePreference = VoicePreference.FEMALE)
+        val shen = auto("沈青") // UNSPECIFIED
+        val cast = listOf(zhou, lin, shen)
+
+        // 1. I-024: compound words & traditional plurals must NOT trigger single-speaker pronoun attribution or pollute subsequent bare quotes
+        assertEquals(
+            listOf("周明", "dialogue", "dialogue", "dialogue"),
+            quoteVoices(build("周明说道：“快来。”\n他人说道：“等等。”\n“你听错了。”\n“我没听错。”", cast)),
+        )
+        assertEquals(listOf("周明", "dialogue"), quoteVoices(build("周明说道：“快来。”\n他們回答：“好。”", cast)))
+        assertEquals(listOf("林月", "dialogue"), quoteVoices(build("林月说道：“快来。”\n她們回答：“好。”", cast)))
+        assertEquals(listOf("周明", "dialogue"), quoteVoices(build("周明说道：“快来。”\n他日再见。“等等。”", cast)))
+        assertEquals(listOf("周明", "dialogue"), quoteVoices(build("周明说道：“快来。”\n他乡遇故知。“好巧。”", cast)))
+        // True pronoun prefixes remain protected
+        assertEquals(listOf("周明", "周明"), quoteVoices(build("周明说道：“快来。”\n他仍然低声道：“等等。”", cast)))
+        assertEquals(listOf("周明", "周明"), quoteVoices(build("周明说道：“快来。”\n他认为：“有道理。”", cast)))
+        // Joint speech 他和她 must not pick a single character
+        assertEquals(listOf("周明", "林月", "dialogue"), quoteVoices(build("周明说道：“走。”\n林月答道：“走。”\n他和她异口同声道：“出发！”", cast)))
+
+        // 2. Same-paragraph prior sentence sole named subject aligns with newline and streamed forms
+        assertEquals(listOf("林月"), quoteVoices(build("林月推开门。她轻声说：“进来吧。”", cast)))
+        assertEquals(listOf("林月"), quoteVoices(build("林月推开门。\n她轻声说：“进来吧。”", cast)))
+
+        // 3. Foreground UNSPECIFIED actor is never hijacked by an older same-gender pointer
+        assertEquals(
+            listOf("周明", "dialogue"),
+            quoteVoices(build("周明说道：“我先走了。”\n沈青独自站在窗前。\n他低声说：“这里很冷。”", cast)),
+        )
+
+        // 4. Two-person known male/female dialogue still leverages grammatical gender disambiguation
+        assertEquals(
+            listOf("周明", "周明"),
+            quoteVoices(build("周明说道：“你来了。”\n林月点了点头。\n他低声说道：“坐吧。”", cast)),
+        )
+
+        // 5. Single UNSPECIFIED character cannot absorb consecutive opposite pronouns (他 then 她)
+        assertEquals(
+            listOf("沈青", "沈青", "dialogue"),
+            quoteVoices(build("沈青说道：“你好。”\n他轻声问：“在吗？”\n她低声回答：“在的。”", listOf(shen))),
+        )
+
+        // 6. Conflicting front/back pronouns abstain
+        assertEquals(
+            listOf("周明", "林月", "dialogue"),
+            quoteVoices(build("周明说道：“快来。”\n林月说道：“我到了。”\n他低声说：“等等。”她答道。", cast)),
+        )
     }
 }

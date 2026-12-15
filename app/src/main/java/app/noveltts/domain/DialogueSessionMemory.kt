@@ -15,10 +15,13 @@ data class DialogueCarryover(
     val lastActorRoleId: String? = null,
     val lastMaleRoleId: String? = null,
     val lastFemaleRoleId: String? = null,
+    val lastPronounRoleId: String? = null,
+    val lastPronounChar: Char? = null,
 ) : Serializable {
     val isEmpty: Boolean
         get() = lastRoleId == null && otherRoleId == null && narrationActorRoleId == null &&
-            lastActorRoleId == null && lastMaleRoleId == null && lastFemaleRoleId == null
+            lastActorRoleId == null && lastMaleRoleId == null && lastFemaleRoleId == null &&
+            lastPronounRoleId == null
 }
 
 /**
@@ -86,11 +89,12 @@ object DialogueSessionMemory {
         entries.clear()
     }
 
-    fun rolesDigest(roles: RuleSet<RoleRule>): String {
+    fun rolesDigest(roles: RuleSet<RoleRule>, cues: CueProfile? = null): String {
         val groupsPart = roles.groups.joinToString("|") { "${it.id}:${it.enabled}" }
         val itemsPart = roles.items.joinToString("|") {
             "${it.id}:${it.enabled}:${it.groupId}:${it.matchScope}:${it.matchMode}:${it.pattern}:${it.voiceIds.joinToString(",")}"
         }
-        return "$groupsPart#$itemsPart".sha256Hex().take(16)
+        val cuePart = cues?.let { "#${it.id}#${it.words.fingerprint()}" }.orEmpty()
+        return "$groupsPart#$itemsPart$cuePart".sha256Hex().take(16)
     }
 }

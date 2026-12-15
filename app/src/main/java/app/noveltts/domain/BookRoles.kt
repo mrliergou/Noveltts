@@ -28,6 +28,9 @@ data class BookRoleProfile(
     val ignoredNames: List<String> = emptyList(),
     val autoAdoptCharacters: Boolean = false,
 ) {
+    /** 仅凭稳定内部标识识别系统内置「默认规则」，与用户同名自定义规则互不冲突。 */
+    val isBuiltIn: Boolean get() = id == DEFAULT_ID
+
     fun roleId(characterId: String): String = "book:$id:$characterId"
 
     fun globalRoleId(characterId: String): String = "shared:$id:$characterId"
@@ -102,12 +105,24 @@ data class BookRoleProfile(
         }
         return RuleSet(listOf(RuleGroup(groupId, name, order = Int.MIN_VALUE)) + global.groups, local + global.items)
     }
+
+    companion object {
+        const val DEFAULT_ID = "default-profile"
+        const val DEFAULT_NAME = "默认规则"
+
+        fun builtInDefault(): BookRoleProfile = BookRoleProfile(
+            id = DEFAULT_ID,
+            name = DEFAULT_NAME,
+        )
+    }
 }
 
 data class BookLibrary(
     val books: List<BookRoleProfile> = emptyList(),
     val activeBookId: String = "",
     val revision: String = "empty",
+    /** Absent in legacy libraries. Restoring those must preserve local cue profiles. */
+    val cues: CueProfiles? = null,
 ) {
     val activeBook: BookRoleProfile? get() = books.firstOrNull { it.id == activeBookId }
 }

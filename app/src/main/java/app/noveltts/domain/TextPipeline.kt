@@ -30,6 +30,7 @@ object TextPipeline {
         unattributedPolicy: UnattributedPolicy = UnattributedPolicy.DEFAULT,
         preferredRoleIds: List<String> = emptyList(),
         carryover: DialogueCarryover? = null,
+        cueWords: CueWords = CueWords.DEFAULT,
     ): TextPipelineResult {
         if (text.length > 1_000_000) throw PipelineLimitException("输入文本超过上限（1000000 字符）")
         return requireNotNull(RuleRuntime.execute(RuleWork(
@@ -44,6 +45,7 @@ object TextPipeline {
             policy = unattributedPolicy,
             preferredRoleIds = preferredRoleIds,
             carryover = carryover,
+            cueWords = cueWords,
         )).pipeline)
     }
 
@@ -54,6 +56,7 @@ object TextPipeline {
         preferredRoleIds: List<String> = emptyList(),
         compiledReplacements: CompiledReplacements? = null,
         carryover: DialogueCarryover? = null,
+        cueWords: CueWords = CueWords.DEFAULT,
     ): TextPipelineResult {
         val compiled = compiledReplacements ?: CompiledReplacements(null, activeReplacements(replacements, replacementGroups))
         val budget = ReplacementBudget(compiled = compiled)
@@ -89,10 +92,11 @@ object TextPipeline {
             roleIds = autoRoles.map { it.id },
             initialCarryover = carryover,
             roleGenders = roleGenders,
+            cueWords = cueWords,
         )
         val segments = mutableListOf<PipelineSegment>()
 
-        val paragraphs = SpeakerAttributor.paragraphs(transformed, SpeechCues.QUOTE_PAIRS)
+        val paragraphs = SpeakerAttributor.paragraphs(transformed, SpeechCues.QUOTE_PAIRS, cueWords)
         val units = paragraphs.flatten()
         val decisions = paragraphs.flatMap(attributor::paragraph)
         val context = NarrationContext(units)

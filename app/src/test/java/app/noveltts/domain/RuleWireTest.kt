@@ -25,6 +25,13 @@ class RuleWireTest {
         assertEquals(work, roundTrip(work))
         val preferred = work.copy(preferredRoleIds = listOf("a", "b").subList(0, 1))
         assertEquals(preferred, roundTrip(preferred))
+        val customCues = work.copy(
+            cueWords = CueWords.of(
+                CueGroup.SPEECH_VERBS to CueGroupPatch(added = listOf("打字道"), removed = listOf("曰")),
+                CueGroup.SELF_POSSESSIVES to CueGroupPatch(added = listOf("识海")),
+            ),
+        )
+        assertEquals(customCues, roundTrip(customCues))
         val result = RuleRuntime.local(work)
         assertEquals(result, roundTrip(result))
         val validation = work.copy(validation = "replacements", replacements = listOf(

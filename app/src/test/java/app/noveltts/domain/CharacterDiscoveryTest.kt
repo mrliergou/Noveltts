@@ -40,6 +40,21 @@ class CharacterDiscoveryTest {
         assertEquals(listOf("舅父", "沈嬷嬷"), CharacterDiscovery.find(input).map { it.name })
     }
 
+    @Test fun customSpeechMannerTitlesAndCrowdCuesAreSharedWithCandidateDiscovery() {
+        val words = CueWords.of(
+            CueGroup.SPEECH_VERBS to CueGroupPatch(added = listOf("打字道", "请求道")),
+            CueGroup.MANNER_MODIFIERS to CueGroupPatch(added = listOf("敲键盘", "没好气")),
+            CueGroup.TITLES to CueGroupPatch(added = listOf("执事")),
+            CueGroup.CROWD_CUES to CueGroupPatch(added = listOf("公屏")),
+        )
+        assertEquals(listOf("张三"), CharacterDiscovery.find("张三敲键盘打字道：“出发。”", words = words).map { it.name })
+        assertEquals(listOf("张三"), CharacterDiscovery.find("张三没好气请求道：“快点。”", words = words).map { it.name })
+        assertTrue(CharacterDiscovery.find("张三没有打字道：“出发。”", words = words).isEmpty())
+        assertEquals(listOf("陆野"), CharacterDiscovery.find("执事陆野说道：“集合。”", words = words).map { it.name })
+        assertTrue(CharacterDiscovery.isFastTrackName("张三执事", words))
+        assertTrue(CharacterDiscovery.find("公屏说道：“刷起来。”", words = words).isEmpty())
+    }
+
     @Test fun namedReactionCanLeadDirectSpeechAcrossOneComma() {
         val input = "舅母神情一松，笑起来：“坐下吧。”\n张三语气不变，又道：“等等。”"
         assertEquals(listOf("舅母", "张三"), CharacterDiscovery.find(input).map { it.name })

@@ -130,14 +130,18 @@ class SpeakerAttributor(
     private val roleIds: List<String> = emptyList(),
     initialCarryover: DialogueCarryover? = null,
     private val roleGenders: List<VoicePreference> = emptyList(),
+    cueWords: CueWords = CueWords.DEFAULT,
 ) {
-    private val evidence = SpeakerEvidence(regexes, preferredRoles)
+    private val cues = CueMatcher.forWords(cueWords)
+    private val evidence = SpeakerEvidence(regexes, preferredRoles, cues)
     private var last = NONE
     private var other = NONE
     private var narrationActor = NONE
     private var lastActor = NONE
     private var lastMale = NONE
     private var lastFemale = NONE
+    private var lastPronounActor = NONE
+    private var lastPronounChar: Char? = null
     private var narrationGap = 0
     private var previousParagraphHadDialogue = false
     private var consecutiveBareTurns = 0
@@ -151,6 +155,8 @@ class SpeakerAttributor(
             lastActor = initialCarryover.lastActorRoleId?.let(idToIndex::get) ?: (if (narrationActor != NONE) narrationActor else last)
             lastMale = initialCarryover.lastMaleRoleId?.let(idToIndex::get) ?: NONE
             lastFemale = initialCarryover.lastFemaleRoleId?.let(idToIndex::get) ?: NONE
+            lastPronounActor = initialCarryover.lastPronounRoleId?.let(idToIndex::get) ?: NONE
+            lastPronounChar = if (lastPronounActor != NONE) initialCarryover.lastPronounChar else null
             narrationGap = initialCarryover.narrationGap.coerceAtLeast(0)
             consecutiveBareTurns = initialCarryover.consecutiveBareTurns.coerceAtLeast(0)
             previousParagraphHadDialogue = last != NONE && narrationGap == 0
@@ -169,6 +175,8 @@ class SpeakerAttributor(
             lastActorRoleId = roleIds.getOrNull(lastActor),
             lastMaleRoleId = roleIds.getOrNull(lastMale),
             lastFemaleRoleId = roleIds.getOrNull(lastFemale),
+            lastPronounRoleId = roleIds.getOrNull(lastPronounActor),
+            lastPronounChar = if (lastPronounActor != NONE) lastPronounChar else null,
         )
         return carryover.takeUnless { it.isEmpty }
     }
@@ -177,7 +185,7 @@ class SpeakerAttributor(
     fun paragraph(units: List<SpeechUnit>): List<SpeakerDecision?> {
         if (units.none { it.isDialogue }) {
             val raw = units.joinToString("") { it.text }
-            if (policy != UnattributedPolicy.INHERIT || SpeechCues.isChapterOrSceneBreak(raw) || SpeechCues.hasCrowdCue(raw)) {
+            if (policy != UnattributedPolicy.INHERIT || SpeechCues.isChapterOrSceneBreak(raw) || SpeechCues.hasCrowdCue(raw, cues)) {
                 reset()
             } else {
                 narrationGap++
@@ -188,12 +196,14 @@ class SpeakerAttributor(
                         reset()
                         return List(units.size) { null }
                     }
-                    narrationGap <= MAX_NARRATION_GAP -> evidence.pronounCue(raw)?.let { resolvePronoun(it, emptySet()) }
+                    narrationGap <= MAX_NARRATION_GAP -> evidence.pronounCue(raw)?.let { cue ->
+                        resolvePronoun(cue, emptySet())?.also { recordPronounResolution(it, cue.pronoun) }
+                    }
                     else -> null
                 }
                 if (actor != null) {
                     narrationActor = actor
-                    recordActor(actor)
+                    if (namedActor != null) recordActor(actor, explicit = true) else recordActor(actor, explicit = false)
                     if (narrationGap >= MAX_NARRATION_GAP) {
                         last = NONE
                         other = NONE
@@ -222,7 +232,7 @@ class SpeakerAttributor(
             when {
                 decision.roleIndex != NONE -> {
                     remember(decision.roleIndex)
-                    recordActor(decision.roleIndex)
+                    recordActor(decision.roleIndex, explicit = decision.attribution.confidence == Confidence.HIGH)
                     if (before != null || after != null) {
                         consecutiveBareTurns = 0
                     } else {
@@ -301,21 +311,25 @@ class SpeakerAttributor(
                 }
             }
         }
-        // Double-guarded pronoun coreference (他/她) when no known character spoke in adjacent narration.
+        // Guarded pronoun coreference (他/她) when no known character spoke in adjacent narration.
         if (policy == UnattributedPolicy.INHERIT && speakers.isEmpty() && (before != null || after != null)) {
-            if (previous != null && !back.conflict) {
-                evidence.pronounCue(previous)?.let { cue ->
-                    resolvePronoun(cue, barred)?.let { resolved ->
-                        val kind = if (lead.lastOrNull() in LEAD_IN_ENDINGS) AttributionKind.LEAD_IN else AttributionKind.NEARBY
-                        return decision(resolved, kind, Confidence.MEDIUM, previous)
-                    }
+            val frontCue = if (previous != null && !back.conflict) evidence.pronounCue(previous) else null
+            val backCue = if (following != null && !front.conflict) evidence.pronounCue(following) else null
+            if (frontCue != null && backCue != null && frontCue.pronoun != backCue.pronoun) {
+                return SpeakerDecision(NONE, Attribution.UNKNOWN)
+            }
+            val intraParagraphActor = lead?.let(::priorSentenceActor) ?: NONE
+            if (frontCue != null && previous != null) {
+                resolvePronoun(frontCue, barred, intraParagraphActor)?.let { resolved ->
+                    recordPronounResolution(resolved, frontCue.pronoun)
+                    val kind = if (lead.lastOrNull() in LEAD_IN_ENDINGS) AttributionKind.LEAD_IN else AttributionKind.NEARBY
+                    return decision(resolved, kind, Confidence.MEDIUM, previous)
                 }
             }
-            if (following != null && !front.conflict) {
-                evidence.pronounCue(following)?.let { cue ->
-                    resolvePronoun(cue, barred)?.let { resolved ->
-                        return decision(resolved, AttributionKind.TRAILING, Confidence.MEDIUM, following)
-                    }
+            if (backCue != null && following != null) {
+                resolvePronoun(backCue, barred, intraParagraphActor)?.let { resolved ->
+                    recordPronounResolution(resolved, backCue.pronoun)
+                    return decision(resolved, AttributionKind.TRAILING, Confidence.MEDIUM, following)
                 }
             }
         }
@@ -336,24 +350,89 @@ class SpeakerAttributor(
     private fun decision(role: Int, kind: AttributionKind, confidence: Confidence, text: String) =
         SpeakerDecision(role, Attribution(kind, confidence, text.take(Attribution.EVIDENCE_CHARS)))
 
-    private fun resolvePronoun(cue: SpeakerEvidence.PronounCue, barred: Set<Int>): Int? {
-        val blocked = barred + cue.excludedOwners
-        return when (cue.pronoun) {
-            '他' -> when {
-                lastMale != NONE && lastMale !in blocked -> lastMale
-                lastActor != NONE && lastActor !in blocked && roleGenders.getOrNull(lastActor) != VoicePreference.FEMALE -> lastActor
-                else -> null
-            }
-            '她' -> when {
-                lastFemale != NONE && lastFemale !in blocked -> lastFemale
-                lastActor != NONE && lastActor !in blocked && roleGenders.getOrNull(lastActor) != VoicePreference.MALE -> lastActor
-                else -> null
-            }
-            else -> null
+    private fun priorSentenceActor(lead: String): Int {
+        val trimmed = lead.trimEnd()
+        val end = trimmed.trimEnd { it in SENTENCE_ENDS }
+        val prevStop = end.indexOfLast { it in SENTENCE_ENDS }
+        if (prevStop <= 0) return NONE
+        val beforeLast = end.substring(0, prevStop + 1).trim()
+        val prior = lastSentence(beforeLast)
+        if (prior.isBlank() || SpeechCues.isChapterOrSceneBreak(prior) ||
+            SpeechCues.hasCrowdCue(prior, cues) || SpeechCues.hasUnknownActorIntro(prior)
+        ) return NONE
+        return evidence.narrationActor(prior) ?: NONE
+    }
+
+    private fun isUnspecifiedGender(roleIndex: Int): Boolean {
+        val pref = roleGenders.getOrNull(roleIndex)
+        return pref == null || pref == VoicePreference.UNSPECIFIED || pref == VoicePreference.ANY
+    }
+
+    private fun conflictsWithPreviousPronoun(roleIndex: Int, pronoun: Char): Boolean =
+        isUnspecifiedGender(roleIndex) && lastPronounActor == roleIndex && lastPronounChar != null && lastPronounChar != pronoun
+
+    private fun recordPronounResolution(roleIndex: Int, pronoun: Char) {
+        if (isUnspecifiedGender(roleIndex)) {
+            lastPronounActor = roleIndex
+            lastPronounChar = pronoun
         }
     }
 
-    private fun recordActor(roleIndex: Int) {
+    private fun resolvePronoun(
+        cue: SpeakerEvidence.PronounCue,
+        barred: Set<Int>,
+        immediateActor: Int = NONE,
+    ): Int? {
+        val blocked = barred + cue.excludedOwners
+        val expectedGender = when (cue.pronoun) {
+            '他' -> VoicePreference.MALE
+            '她' -> VoicePreference.FEMALE
+            else -> return null
+        }
+        val oppositeGender = if (expectedGender == VoicePreference.MALE) VoicePreference.FEMALE else VoicePreference.MALE
+        val lastSameGender = if (expectedGender == VoicePreference.MALE) lastMale else lastFemale
+        val fg = if (immediateActor != NONE) immediateActor else narrationActor
+
+        // 1. Respect an immediate foreground actor before consulting older gender pointers.
+        if (fg != NONE && fg !in blocked) {
+            val fgGender = roleGenders.getOrNull(fg)
+            when {
+                fgGender == expectedGender -> return fg
+                fgGender == oppositeGender -> {
+                    // Explicit gender contradiction with foreground actor -> allow unique opposite-gender partner.
+                    if (lastSameGender != NONE && lastSameGender != fg && lastSameGender !in blocked) return lastSameGender
+                    return null
+                }
+                else -> {
+                    // Foreground actor has unspecified gender: do NOT let an older same-gender candidate hijack it.
+                    if (lastSameGender != NONE && lastSameGender != fg && lastSameGender !in blocked) return null
+                    if (conflictsWithPreviousPronoun(fg, cue.pronoun)) return null
+                    return fg
+                }
+            }
+        }
+
+        // 2. No foreground narration actor: prefer unique gender-matched recent speaker unless an unspecified lastActor competes.
+        if (lastSameGender != NONE && lastSameGender !in blocked) {
+            if (lastActor != NONE && lastActor != lastSameGender && lastActor !in blocked && isUnspecifiedGender(lastActor)) {
+                return null
+            }
+            return lastSameGender
+        }
+
+        // 3. Fallback to recent unspecified actor if gender doesn't contradict and doesn't flip pronouns.
+        if (lastActor != NONE && lastActor !in blocked && roleGenders.getOrNull(lastActor) != oppositeGender) {
+            if (conflictsWithPreviousPronoun(lastActor, cue.pronoun)) return null
+            return lastActor
+        }
+        return null
+    }
+
+    private fun recordActor(roleIndex: Int, explicit: Boolean = true) {
+        if (explicit && roleIndex != lastActor) {
+            lastPronounActor = NONE
+            lastPronounChar = null
+        }
         lastActor = roleIndex
         when (roleGenders.getOrNull(roleIndex)) {
             VoicePreference.MALE -> lastMale = roleIndex
@@ -374,6 +453,8 @@ class SpeakerAttributor(
         lastActor = NONE
         lastMale = NONE
         lastFemale = NONE
+        lastPronounActor = NONE
+        lastPronounChar = null
         narrationGap = 0
         previousParagraphHadDialogue = false
         consecutiveBareTurns = 0
@@ -388,10 +469,12 @@ class SpeakerAttributor(
         private val LEAD_IN_ENDINGS = setOf('：', ':', '，', ',')
 
         /** 把正文切成段落，每段再切成旁白 / 引语单元；引号不跨段，未闭合的引语到段尾为止，句内强调短引号保持旁白。 */
-        fun paragraphs(text: String, quotePairs: Map<Char, Char>): List<List<SpeechUnit>> =
-            text.split('\n').map { units(it, quotePairs) }.filter { it.isNotEmpty() }
+        fun paragraphs(text: String, quotePairs: Map<Char, Char>, cueWords: CueWords = CueWords.DEFAULT): List<List<SpeechUnit>> {
+            val cues = CueMatcher.forWords(cueWords)
+            return text.split('\n').map { units(it, quotePairs, cues) }.filter { it.isNotEmpty() }
+        }
 
-        private fun units(paragraph: String, quotePairs: Map<Char, Char>): List<SpeechUnit> {
+        private fun units(paragraph: String, quotePairs: Map<Char, Char>, cues: CueMatcher): List<SpeechUnit> {
             val units = mutableListOf<SpeechUnit>()
             var cursor = 0
             var quoteStart = -1
@@ -403,7 +486,7 @@ class SpeakerAttributor(
                     val close = quotePairs[char]
                     if (close != null) {
                         val closeIndex = paragraph.indexOf(close, index + 1)
-                        if (closeIndex > index && SpeechCues.isInlineQuote(paragraph, index, closeIndex)) {
+                        if (closeIndex > index && SpeechCues.isInlineQuote(paragraph, index, closeIndex, cues)) {
                             index = closeIndex + 1
                             continue
                         }

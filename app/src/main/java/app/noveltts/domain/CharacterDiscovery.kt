@@ -7,7 +7,7 @@ object CharacterDiscovery {
     private val trailingStops = setOf('。', '！', '？', '!', '?', '；', ';', '，', ',', '：', ':', '\n', '\r')
     private val hanOnly = Regex("^[\\p{IsHan}]{2,4}$")
 
-    private val leadingLaughSuffix = Regex("笑起来[：:]$")
+
     private val leadingPrefix = Regex("^(?:但是|可是|不过|然而|于是|只是|其实|因此|所以|然后|果然|随后|接着|此时|这时|那时|此刻|闻言|见状|见此|听罢|听完|但|而)")
 
     /** Four-character idioms and progressive forms that commonly precede speech verbs. */
@@ -41,7 +41,7 @@ object CharacterDiscovery {
      * Common 2-3 char emotion, manner, posture, discourse, and action words that sit right before
      * speech verbs (e.g. 陆野无奈道、赤红干咳道、敬礼道、结巴道、主动道) and are never names.
      */
-    private val mannerWords = setOf(
+    internal val DEFAULT_MANNER_WORDS = setOf(
         "解释", "承认", "反问", "追问", "询问", "质问", "盘问", "回答", "回应", "回复", "补充", "继续", "接着",
         "连忙", "急忙", "赶忙", "赶紧", "立刻", "立即", "马上", "顿时", "忽然", "突然", "随即", "旋即", "随后", "然后",
         "最后", "终于", "果然", "竟然", "居然", "显然", "明显", "直接", "干脆", "索性", "只好", "只能", "忍不住",
@@ -160,6 +160,8 @@ object CharacterDiscovery {
         '人', '们', '声', '地', '得', '着', '了', '过', '的', '也', '则',
         '道', '说', '问', '答', '喊', '叫', '吼', '骂', '叹', '笑', '嘴', '眼', '眉', '脸',
     )
+    private val addedSpeechNegation = Regex("(?:没有|沒有|没|沒|并未|並未|未曾|从未|從未|不曾|不肯|不愿|不願|不再|不敢|拒绝|拒絕)\\s*$")
+    private val addedSpeechReport = Regex("(?:想起|回忆|回憶|忆起|憶起|记得|記得|听说|聽說)")
 
     /**
      * Positive Tier-S check (Option A): common Chinese surname+name, named title (e.g. 山梨博士),
@@ -168,17 +170,19 @@ object CharacterDiscovery {
      */
     private val fastTrackPrefixes = setOf('阿', '小', '老')
 
-    fun isFastTrackName(name: String): Boolean {
-        if (!eligible(name) || name in SpeechCues.OCCUPATION_TITLES) return false
+    fun isFastTrackName(name: String, words: CueWords = CueWords.DEFAULT): Boolean {
+        val cues = CueMatcher.forWords(words)
+        if (!eligible(name, cues) || name in cues.occupationTitles) return false
         if (name in kinshipFastTrack) return true
         if (SpeechCues.COMPOUND_SURNAMES.any { name.startsWith(it) && name.length in (it.length + 1)..(it.length + 2) }) return true
-        if (SpeechCues.TITLE_SUFFIXES.any { name.endsWith(it) && name.length > it.length }) return true
+        if (cues.titleSuffixes.any { name.endsWith(it) && name.length > it.length }) return true
         if (name.length in 2..3 && name[0] in fastTrackPrefixes && name !in genericPrefixWords) return true
         if (name.length in 2..3 && name[0] in SpeechCues.SINGLE_SURNAMES) return true
         return false
     }
 
-    fun find(text: String, knownNames: Set<String> = emptySet()): List<BookCharacterCandidate> {
+    fun find(text: String, knownNames: Set<String> = emptySet(), words: CueWords = CueWords.DEFAULT): List<BookCharacterCandidate> {
+        val cues = CueMatcher.forWords(words)
         val input = text.take(100_000)
         val sortedKnown = knownNames.filter { it.length >= 2 }.sortedByDescending(String::length)
         val found = linkedMapOf<String, MutableSet<String>>()
@@ -196,7 +200,7 @@ object CharacterDiscovery {
                     val lineEnd = input.indexOf('\n', index).let { if (it < 0) input.length else it }
                     val closeIndex = input.indexOf(close, index + 1)
                     if (closeIndex in (index + 1) until lineEnd &&
-                        SpeechCues.isInlineQuote(input.substring(lineStart, lineEnd), index - lineStart, closeIndex - lineStart)
+                        SpeechCues.isInlineQuote(input.substring(lineStart, lineEnd), index - lineStart, closeIndex - lineStart, cues)
                     ) {
                         index = closeIndex + 1
                         continue
@@ -214,8 +218,8 @@ object CharacterDiscovery {
                     val after = input.substring(index + 1, minOf(input.length, index + 81))
                         .takeWhile { it != '\n' && it != '\r' }
                         .trimStart()
-                    val front = extractLeading(before, sortedKnown)
-                    val back = extractTrailing(after, sortedKnown)
+                    val front = extractLeading(before, sortedKnown, cues)
+                    val back = extractTrailing(after, sortedKnown, cues)
                     val conflict = front != null && back != null && front != back
                     val name = if (conflict) null else (front ?: back)
                     if (name != null && (name in found || found.size < 100)) {
@@ -235,91 +239,94 @@ object CharacterDiscovery {
         return found.map { (name, evidence) -> BookCharacterCandidate(name, evidence.toList()) }
     }
 
-    private fun extractLeading(before: String, knownNames: List<String>): String? {
+    private fun extractLeading(before: String, knownNames: List<String>, cues: CueMatcher): String? {
         if (before.isEmpty()) return null
         val clauses = before.split('，', ',').map(String::trim).filter(String::isNotEmpty)
         if (clauses.isEmpty()) return null
         val last = clauses.last()
-        val body = stripLeadingSpeechTail(last) ?: return null
-        if (isAnchoredToKnown(body, knownNames)) return null
-        val direct = stripLeadingModifiers(body)
-        if (direct.isNotEmpty()) return normalizeCandidate(direct, knownNames)
+        val body = stripLeadingSpeechTail(last, cues) ?: return null
+        if (isAnchoredToKnown(body, knownNames, cues)) return null
+        val direct = stripLeadingModifiers(body, cues)
+        if (direct.isNotEmpty()) return normalizeCandidate(direct, knownNames, cues)
         // Only backtrack across one comma when the final speech clause itself is subject-less.
         if (clauses.size < 2) return null
         val previous = leadingPrefix.replaceFirst(clauses[clauses.lastIndex - 1], "")
         if (previous.length > 16 || barredReactionCues.containsMatchIn(previous)) return null
-        if (isAnchoredToKnown(previous, knownNames)) return null
+        if (isAnchoredToKnown(previous, knownNames, cues)) return null
         val subject = reactionPredicate.find(previous)?.groupValues?.get(1) ?: return null
-        return normalizeCandidate(subject, knownNames)
+        return normalizeCandidate(subject, knownNames, cues)
     }
 
-    private fun extractTrailing(after: String, knownNames: List<String>): String? {
+    private fun extractTrailing(after: String, knownNames: List<String>, cues: CueMatcher): String? {
         if (after.isEmpty()) return null
         val firstClause = after.takeWhile { it !in trailingStops }.trim()
         if (firstClause.isEmpty()) return null
-        val match = SpeechCues.SPEECH_END.find(firstClause) ?: return null
-        val body = firstClause.substring(0, match.range.first).trim()
-        if (isAnchoredToKnown(body, knownNames)) return null
-        val candidate = stripLeadingModifiers(body)
-        return normalizeCandidate(candidate, knownNames)
+        val body = stripSpeechTail(firstClause, cues) ?: return null
+        if (isAnchoredToKnown(body, knownNames, cues)) return null
+        val candidate = stripLeadingModifiers(body, cues)
+        return normalizeCandidate(candidate, knownNames, cues)
     }
 
-    private fun stripLeadingSpeechTail(clause: String): String? {
-        leadingLaughSuffix.find(clause)?.let { return clause.substring(0, it.range.first).trim() }
-        val withoutColon = clause.trimEnd('：', ':').trim()
-        val match = SpeechCues.SPEECH_END.find(withoutColon) ?: return null
-        return withoutColon.substring(0, match.range.first).trim()
+    private fun stripLeadingSpeechTail(clause: String, cues: CueMatcher): String? {
+        return stripSpeechTail(clause.trimEnd('：', ':').trim(), cues)
+    }
+
+    private fun stripSpeechTail(clause: String, cues: CueMatcher): String? {
+        val start = cues.speechStart(clause) ?: return null
+        val body = clause.substring(0, start).trim()
+        if (addedSpeechNegation.containsMatchIn(body) || addedSpeechReport.containsMatchIn(body)) return null
+        return body
     }
 
     /**
      * Known-Entity Anchoring: if the clause subject already starts with a configured book/global character
      * (e.g. 陆野硬气道 -> 陆野, 小胖子很无奈道 -> 小胖子, 杜鹃老师道 -> 杜鹃), never invent a split character.
      */
-    private fun isAnchoredToKnown(rawBody: String, knownNames: List<String>): Boolean {
+    private fun isAnchoredToKnown(rawBody: String, knownNames: List<String>, cues: CueMatcher): Boolean {
         if (knownNames.isEmpty()) return false
-        var clean = leadingPrefix.replaceFirst(rawBody.trim(), "").trim()
+        val clean = leadingPrefix.replaceFirst(rawBody.trim(), "").trim()
         // Strip leading occupation appositive before checking known proper names (e.g. 教职工陆野 -> 陆野).
-        for (title in SpeechCues.LEADING_APPOSITIVES) {
+        for (title in cues.leadingTitles) {
             if (clean.startsWith(title) && clean.length > title.length) {
                 val rest = clean.substring(title.length)
-                if (knownNames.any { rest == it || (rest.startsWith(it) && isModifierTail(rest.substring(it.length))) }) {
+                if (knownNames.any { rest == it || (rest.startsWith(it) && isModifierTail(rest.substring(it.length), cues)) }) {
                     return true
                 }
             }
         }
         return knownNames.any { known ->
-            clean == known || (clean.startsWith(known) && isModifierTail(clean.substring(known.length)))
+            clean == known || (clean.startsWith(known) && isModifierTail(clean.substring(known.length), cues))
         }
     }
 
-    private fun isModifierTail(tail: String): Boolean {
+    private fun isModifierTail(tail: String, cues: CueMatcher): Boolean {
         if (tail.isEmpty()) return true
-        if (tail in SpeechCues.TITLE_SUFFIXES) return true
+        if (cues.isTitle(tail)) return true
         if (tail.length > 8) return false
         return !anchorTailBlockers.containsMatchIn(tail)
     }
 
-    private fun normalizeCandidate(raw: String, knownNames: List<String>): String? {
+    private fun normalizeCandidate(raw: String, knownNames: List<String>, cues: CueMatcher): String? {
         var name = raw.trim()
         if (name.isEmpty()) return null
         // Appositive stripping: 教职工陆野 -> 陆野.
-        for (title in SpeechCues.LEADING_APPOSITIVES) {
+        for (title in cues.leadingTitles) {
             if (name.startsWith(title) && name.length in (title.length + 2)..(title.length + 3)) {
                 val proper = name.substring(title.length)
                 if (proper in knownNames) return null
-                if (eligible(proper)) {
+                if (eligible(proper, cues)) {
                     name = proper
                     break
                 }
             }
         }
-        if (knownNames.any { name == it || (name.startsWith(it) && isModifierTail(name.substring(it.length))) }) {
+        if (knownNames.any { name == it || (name.startsWith(it) && isModifierTail(name.substring(it.length), cues)) }) {
             return null
         }
-        return name.takeIf(::eligible)
+        return name.takeIf { eligible(it, cues) }
     }
 
-    private fun stripLeadingModifiers(raw: String): String {
+    private fun stripLeadingModifiers(raw: String, cues: CueMatcher): String {
         var current = leadingPrefix.replaceFirst(raw.trim(), "").trim()
         repeat(5) {
             if (current.isEmpty()) return ""
@@ -343,14 +350,14 @@ object CharacterDiscovery {
                 current = current.substring(0, xLeX.range.first).trim()
                 return@repeat
             }
-            // Strip genuine ABB manner reduplications (e.g. 经理乐呵呵 -> 经理) BEFORE mannerWords (呵呵).
+            // Strip genuine ABB manner reduplications (e.g. 经理乐呵呵 -> 经理) BEFORE manner words (呵呵).
             val abb = abbSuffix.find(current)
             if (abb != null && (abb.range.first == 0 || abb.range.first >= 2)) {
                 current = current.substring(0, abb.range.first).trim()
                 return@repeat
             }
-            // Strip known 2-3 char manner/emotion words (with optional 地).
-            val strippedManner = stripKnownMannerSuffix(current)
+            // Strip built-in + user-added manner/emotion words uniformly (with optional 地).
+            val strippedManner = cues.stripMannerSuffix(current)
             if (strippedManner != null) {
                 current = strippedManner
                 return@repeat
@@ -372,24 +379,11 @@ object CharacterDiscovery {
         return current
     }
 
-    private fun stripKnownMannerSuffix(text: String): String? {
-        val hasDi = text.endsWith('地')
-        val core = if (hasDi) text.dropLast(1) else text
-        for (len in 3 downTo 2) {
-            if (core.length < len) continue
-            val cut = core.length - len
-            if (cut != 0 && cut < 2) continue
-            if (core.substring(cut) in mannerWords) {
-                return core.substring(0, cut).trim()
-            }
-        }
-        return null
-    }
-
-    private fun eligible(name: String): Boolean =
+    private fun eligible(name: String, cues: CueMatcher): Boolean =
         hanOnly.matches(name) &&
             name !in pronounOrCrowd &&
-            name !in mannerWords &&
+            !cues.isCrowdWord(name) &&
+            !cues.isMannerWord(name) &&
             name !in extraNonNames &&
             !numeralClassifierPattern.containsMatchIn(name) &&
             nonNamePrefixes.none { name.startsWith(it) } &&

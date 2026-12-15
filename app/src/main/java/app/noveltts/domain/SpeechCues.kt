@@ -1,15 +1,16 @@
 package app.noveltts.domain
 
 /**
- * Shared Chinese dialogue & speech-cue grammar used by both speaker attribution
+ * Shared Chinese dialogue & speech-cue built-in foundation used by both speaker attribution
  * (known roles) and character discovery (unknown speakers).
+ * User-editable cue profiles layer lightweight deltas on top of these authoritative defaults.
  */
 internal object SpeechCues {
     val QUOTE_PAIRS = mapOf('“' to '”', '「' to '」', '『' to '』', '"' to '"')
 
-    /** Longest compound speech verbs first so matching/stripping never leaves a verb fragment. */
-    val SPEECH_END = Regex(
-        "(?:解释道|解釋道|承认道|承認道|反问道|反問道|追问道|追問道|询问道|詢問道|质问道|質問道|盘问道|盤問道|" +
+    /** Authoritative built-in Chinese speech verbs (simplified & traditional). */
+    val DEFAULT_SPEECH_VERBS: List<String> = (
+        "解释道|解釋道|承认道|承認道|反问道|反問道|追问道|追問道|询问道|詢問道|质问道|質問道|盘问道|盤問道|" +
             "喝问道|喝問道|惊问道|驚問道|笑问道|笑問道|轻问道|輕問道|低问道|低問道|" +
             "回答道|回应道|回應道|回复道|回覆道|笑答道|轻答道|輕答道|补充道|補充道|提醒道|警告道|" +
             "安慰道|宽慰道|寬慰道|劝说道|勸說道|劝告道|勸告道|感叹道|感嘆道|惊叹道|驚嘆道|惊呼道|驚呼道|" +
@@ -33,7 +34,28 @@ internal object SpeechCues {
             "解释|解釋|承认|承認|反问|反問|追问|追問|询问|詢問|回答|回应|回應|补充|補充|提醒|警告|" +
             "安慰|宽慰|寬慰|感叹|感嘆|赞叹|讚嘆|惊叹|驚嘆|惊呼|驚呼|呼唤|呼喚|嘀咕|嘟囔|喃喃|" +
             "提议|提議|建议|建議|吩咐|嘱咐|囑咐|汇报|彙報|调侃|調侃|打趣|吐槽|催促|阻止|开口|開口|出声|出聲|" +
-            "说|說|问|問|答|喊|吼|喝|骂|罵|哼|道|曰)(?:着|著)?$"
+            "说|說|问|問|答|喊|吼|喝|骂|罵|哼|道|曰"
+        ).split('|').distinct()
+
+    /** Authoritative built-in carrier modifiers used before speech verbs and addressee relations. */
+    val DEFAULT_MANNER_MODIFIERS: List<String> = (
+        "又|也|才|便|就|则|則|却|卻|仍|还|還|忙|急忙|连忙|連忙|随即|隨即|接着|接著|继续|繼續|" +
+            "缓缓|緩緩|轻轻|輕輕|低声|低聲|小声|小聲|大声|大聲|高声|高聲|沉声|沉聲|冷冷|厉声|厲聲|" +
+            "诚恳|誠懇|平静|平靜|认真|認真|无奈|無奈|痛快|沉思|笑着|笑著|笑|叹息|嘆息|开口|開口|" +
+            "转头|轉頭|转身|轉身|回头|回頭|忍不住|不禁|不由|微笑|轻笑|冷笑|苦笑|干笑|诧异|惊讶|硬气|" +
+            "好奇|犹豫|淡然|激动|得意|主动|结巴|乐呵呵|笑眯眯|地|着|著"
+        ).split('|').distinct()
+
+    /** Authoritative built-in self mind/body/voice possessive nouns (e.g. 方源的心中 / 山梨博士的眉头 / 阿金的笑声). */
+    val DEFAULT_SELF_POSSESSIVES: List<String> = listOf(
+        "心中", "心里", "心头", "心底", "脑海", "内心",
+        "声音", "嗓音", "话音", "笑声", "叹息声", "冷哼声", "语气", "口吻",
+        "嘴角", "脸上", "面上", "神色", "神情", "表情", "眼中", "眼里", "目光", "眼神", "眉头", "嘴里", "口中",
+    )
+
+    /** Authoritative built-in crowd / scene cues that reset speaker carryover. */
+    val DEFAULT_CROWD_CUES: List<String> = listOf(
+        "弹幕", "众人", "议论纷纷", "七嘴八舌", "大家纷纷", "人群中", "四周响起", "全场一片",
     )
 
     /** Generic occupations / role titles: allowed to graduate at >= 2 hits, and yield to adjacent proper names. */
@@ -63,6 +85,9 @@ internal object SpeechCues {
         "司机", "掌柜", "管家", "长老", "掌门", "宗主", "族长",
     )
 
+    /** Combined unique built-in title/occupation reference list for user inspection & overlay customization. */
+    val DEFAULT_TITLES: List<String> = (OCCUPATION_TITLES + TITLE_SUFFIXES + LEADING_APPOSITIVES).distinct()
+
     /** Canonical Chinese compound surnames shared by CharacterDiscovery and GenderHintBuiltin. */
     val COMPOUND_SURNAMES = setOf(
         "欧阳", "太史", "端木", "上官", "司马", "东方", "独孤", "南宫", "万俟", "闻人",
@@ -84,11 +109,7 @@ internal object SpeechCues {
     private val inlineBefore = Regex("(?:叫|称|名为|写着|给|所谓|号称|名叫|自称|人称|俗称|简称|题为|写有|刻着|印着|放着|输入|调侃|位于|还有|创下|叫做|算是|堪称|成为|被称作|密码|这句|那个|这个|一个)$")
     private val inlineAfter = Regex("^(?:的|、|等等|之类|二字|两字|三字|四字|一词|这几个字|几个字|称号|外号|之名|之称|评论|标题|徽章|技能|招式|特性|道具|牌子|字样|标签|ID)")
     private val quoteStopChars = setOf('。', '！', '？', '!', '?', '…', '；', ';')
-    private val selfPossessive = Regex("^的(?:心中|心里|心头|心底|脑海|内心|声音|嗓音|话音|笑声|叹息声|冷哼声|语气|口吻|嘴角|脸上|面上|神色|神情|表情|眼中|眼里|目光|眼神|眉头|嘴里|口中)")
     private val unknownActorIntro = Regex("(?:一位|一名|一个|某个|那名|那位|这名|这位|走进|走来|走出|传来|响起|少年|少女|男子|女子|男人|女人|老者|老人|中年|青年|黑衣|白衣)")
-
-    /** Allow X的 + self mind/body/voice noun (e.g. 方源的心中、山梨博士的眉头) while still blocking X的朋友/父亲. */
-    fun isSelfPossessive(afterMention: String): Boolean = selfPossessive.containsMatchIn(afterMention)
 
     /** Narration introducing an unnamed new person (e.g. 走进一位少年) must reset actor carryover. */
     fun hasUnknownActorIntro(text: String): Boolean = unknownActorIntro.containsMatchIn(text)
@@ -97,7 +118,7 @@ internal object SpeechCues {
      * Conservative inline scare-quote detector: treats a short quote (<= 10 chars, no sentence-ending punctuation,
      * no colon/speech lead-in) as inline narration when framed by explicit noun syntax or embedded mid-clause.
      */
-    fun isInlineQuote(paragraph: String, openIndex: Int, closeIndex: Int): Boolean {
+    fun isInlineQuote(paragraph: String, openIndex: Int, closeIndex: Int, cues: CueMatcher = CueMatcher.DEFAULT): Boolean {
         val content = paragraph.substring(openIndex + 1, closeIndex).trim()
         if (content.isEmpty() || content.length > 10) return false
         if (content.any { it in quoteStopChars }) return false
@@ -106,14 +127,14 @@ internal object SpeechCues {
         val after = paragraph.substring(closeIndex + 1).replace('\u3000', ' ').trimStart()
         // Explicit post-quote noun suffix (e.g. “下饭”的缘故 / “战斗之人”的评论 / “X”二字) is always inline narration.
         if (inlineAfter.containsMatchIn(after)) return true
-        if (before.isNotEmpty() && SPEECH_END.containsMatchIn(before.trimEnd('，', ','))) return false
+        if (before.isNotEmpty() && cues.speechStart(before.trimEnd('，', ',')) != null) return false
         if (inlineBefore.containsMatchIn(before)) return true
         // Mid-clause embedded short term (e.g. 输入密码“樱岛麻衣”，皮卡丘的动态屏保顿时亮起).
         if (before.isNotEmpty() && after.isNotEmpty()) {
             val lastBefore = before.last()
             if (lastBefore !in quoteStopChars && lastBefore !in QUOTE_PAIRS.values) {
                 val firstAfterClause = after.takeWhile { it !in quoteStopChars && it != '，' && it != ',' }
-                if (!SPEECH_END.containsMatchIn(firstAfterClause)) return true
+                if (cues.speechStart(firstAfterClause) == null) return true
             }
         }
         return false
@@ -121,7 +142,6 @@ internal object SpeechCues {
 
     private val chapterHeading = Regex("^(?:第[零一二三四五六七八九十百千万0-9]+[章节回卷集幕]|Chapter\\s+\\d+)", RegexOption.IGNORE_CASE)
     private val sceneSeparator = Regex("^[…\\-—*=#~·\\s]+$")
-    private val crowdCue = Regex("(?:弹幕|众人|议论纷纷|七嘴八舌|大家纷纷|人群中|四周响起|全场一片)")
 
     fun isChapterOrSceneBreak(text: String): Boolean {
         val trimmed = text.trim()
@@ -129,5 +149,5 @@ internal object SpeechCues {
         return chapterHeading.containsMatchIn(trimmed) || sceneSeparator.matches(trimmed)
     }
 
-    fun hasCrowdCue(text: String): Boolean = crowdCue.containsMatchIn(text)
+    fun hasCrowdCue(text: String, cues: CueMatcher = CueMatcher.DEFAULT): Boolean = cues.hasCrowdCue(text)
 }

@@ -15,6 +15,7 @@ internal data class RuleWork(
     val cachedReplacementsKey: String? = null,
     val useCachedReplacements: Boolean = false,
     val carryover: DialogueCarryover? = null,
+    val cueWords: CueWords = CueWords.DEFAULT,
 ) : Serializable
 internal data class RuleReply(val pipeline: TextPipelineResult? = null, val validation: String? = null,
     val error: String? = null, val validations: List<String?> = emptyList(),
@@ -48,7 +49,7 @@ object RuleRuntime {
                 ?: return RuleReply(error = REPLACEMENTS_CACHE_MISS)
             RuleReply(pipeline = TextPipeline.buildLocal(work.text, work.builtIn, work.roles, work.replacements,
                 work.punctuation, work.roleGroups, work.replacementGroups, work.maxSegmentChars, work.policy,
-                work.preferredRoleIds, compiled, work.carryover))
+                work.preferredRoleIds, compiled, work.carryover, work.cueWords))
         }
     }
 
