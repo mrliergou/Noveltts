@@ -21,6 +21,7 @@ data class ForwardRuntimeState(val desiredEnabled: Boolean = false, val running:
 
 /** The UI observes service state and submits one complete draft; it never owns the listener. */
 object ForwardController {
+    internal val legadoImports = LegadoImportLinks { android.os.SystemClock.elapsedRealtime() }
     internal data class Command(val config: ForwardConfig, val persist: Boolean,
         val result: CompletableDeferred<Result<ForwardRuntimeState>> = CompletableDeferred()) {
         val lock = Mutex()

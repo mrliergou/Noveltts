@@ -45,13 +45,16 @@ internal interface ForwardSynthesisBackend {
  * - GET  /health  健康检查（不需要 token）
  * - GET  /voices  音色列表
  * - GET|POST /tts 合成，返回 audio/wav
+ * - GET /legado 导出配置，GET /legado/import 仅供本机一次性导入
  */
 internal class TtsHttpHandler(
     private val backend: ForwardSynthesisBackend,
+    private val imports: LegadoImportLinks? = null,
     private val config: () -> ForwardConfig,
 ) {
 
-    fun handle(input: InputStream, output: OutputStream, context: ForwardRequestContext = ForwardRequestContext()) {
+    fun handle(input: InputStream, output: OutputStream, context: ForwardRequestContext = ForwardRequestContext(),
+        loopbackPeer: Boolean = false) {
         val requestInput = context.guardInput(input)
         try {
             val snapshot = config()
@@ -80,9 +83,16 @@ internal class TtsHttpHandler(
                     requireAuthorized(token, headers, query)
                     handleTts(output, request.method, requestInput, headers, query, context)
                 }
-                "/legado" -> {
-                    requireAuthorized(token, headers, query)
+                "/legado", "/legado/import" -> {
                     requireMethod(request.method, "GET")
+                    if (target.path == "/legado/import") {
+                        // Host is supplied by the caller. Use the actual socket peer even on a LAN listener.
+                        if (!loopbackPeer) throw ForwardHttpException(403, "local_only", "仅允许本机导入")
+                        if (imports?.redeem(query["ticket"], snapshot) != true)
+                            throw ForwardHttpException(401, "invalid_ticket", "导入链接已失效，请从 NovelTTS 重新导入")
+                    } else {
+                        requireAuthorized(token, headers, query)
+                    }
                     writeResponse(output, 200, "application/json; charset=utf-8",
                         LegadoIntegration.configJson(snapshot).toByteArray(Charsets.UTF_8),
                         listOf("Cache-Control" to "no-store"))
@@ -225,6 +235,7 @@ internal class TtsHttpHandler(
         200 -> "OK"
         400 -> "Bad Request"
         401 -> "Unauthorized"
+        403 -> "Forbidden"
         404 -> "Not Found"
         405 -> "Method Not Allowed"
         411 -> "Length Required"

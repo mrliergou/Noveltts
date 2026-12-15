@@ -4,6 +4,8 @@ import app.noveltts.data.voicepack.VoiceDescriptor
 import app.noveltts.engine.api.PcmAudio
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.net.URI
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -378,6 +380,67 @@ class ForwardServerTest {
         assertEquals("unknown_voice", response.json().getString("error"))
     }
 
+    @Test
+    fun readerLaunchRedeemsOnceOnLoopbackAndReturnsWorkingHttpTts() {
+        val config = ForwardConfig(true, "0.0.0.0", 8099, "example-only")
+        val links = LegadoImportLinks { 100L }
+        val launch = URI(links.issue(config))
+        assertEquals("legado", launch.scheme)
+        assertEquals("import", launch.host)
+        assertEquals("/httpTTS", launch.path)
+        assertFalse(launch.toString().contains(config.token))
+        val source = URI(ForwardProtocol.parseQuery(launch.rawQuery).getValue("src"))
+        assertEquals("127.0.0.1", source.host)
+        assertEquals(config.port, source.port)
+        val path = source.rawPath + "?" + source.rawQuery
+        fun fetch(local: Boolean, method: String = "GET", target: String = path) =
+            request(method, target, listener = config, imports = links, loopbackPeer = local)
+
+        assertEquals(403, fetch(false).status)
+        assertEquals(405, fetch(true, "POST").status)
+        assertEquals(401, fetch(true, target = "/legado/import").status)
+        assertEquals(401, fetch(true, target = "/legado").status)
+        val response = fetch(true)
+        assertEquals(200, response.status)
+        assertEquals("no-store", response.headers["cache-control"])
+        assertEquals(401, fetch(true).status)
+        val entry = JSONArray(String(response.body, Charsets.UTF_8)).getJSONObject(0)
+        val template = entry.getString("url")
+        assertEquals("http://127.0.0.1:8099/tts", template.substringBefore(','))
+        val text = "“你好”\n第二行 \"quoted\""
+        val options = JSONObject(template.substringAfter(',')
+            .replace("{{JSON.stringify(String(speakText))}}", JSONObject.quote(text))
+            .replace("{{Math.max(0.25,Math.min(4,speakSpeed/10))}}", "1.2"))
+        val headers = JSONObject(entry.getString("header"))
+        val backend = FakeBackend()
+        val audio = request(options.getString("method"), "/tts",
+            headers = mapOf("X-Token" to headers.getString("X-Token"),
+                "Content-Type" to options.getJSONObject("headers").getString("Content-Type")),
+            body = options.getJSONObject("body").toString().toByteArray(), listener = config, backend = backend)
+        assertEquals(200, audio.status)
+        assertEquals(entry.getString("contentType"), audio.headers["content-type"])
+        assertEquals(text, backend.lastText)
+        assertEquals(1.2f, backend.lastRate, 0.001f)
+    }
+
+    @Test
+    fun readerLinksExpireAreReplacedAndCannotFollowChangedParameters() {
+        var now = 10L
+        val links = LegadoImportLinks { now }
+        val config = ForwardConfig(true, token = "example-only")
+        fun issue() = URI(links.issue(config)).query.substringAfter("ticket=")
+        val old = issue()
+        val current = issue()
+        assertFalse(links.redeem(old, config))
+        assertFalse(links.redeem(current, config.copy(port = 8888)))
+        assertFalse(links.redeem(current, config.copy(token = "other")))
+        now += 60_000L
+        assertFalse(links.redeem(current, config))
+        val stopped = issue()
+        links.invalidate()
+        assertFalse(links.redeem(stopped, config))
+    }
+
     // ---------- 测试辅助 ----------
 
     private fun request(
@@ -388,6 +451,9 @@ class ForwardServerTest {
         token: String = "",
         backend: ForwardSynthesisBackend = FakeBackend(),
         autoContentLength: Boolean = true,
+        listener: ForwardConfig = ForwardConfig(enabled = true, port = 8080, token = token),
+        imports: LegadoImportLinks? = null,
+        loopbackPeer: Boolean = false,
     ): TestHttpResponse {
         val raw = ByteArrayOutputStream()
         val head = buildString {
@@ -407,8 +473,8 @@ class ForwardServerTest {
         raw.write(head.toByteArray(Charsets.US_ASCII))
         if (body.isNotEmpty()) raw.write(body)
         val output = ByteArrayOutputStream()
-        TtsHttpHandler(backend) { ForwardConfig(enabled = true, port = 8080, token = token) }
-            .handle(ByteArrayInputStream(raw.toByteArray()), output)
+        TtsHttpHandler(backend, imports) { listener }
+            .handle(ByteArrayInputStream(raw.toByteArray()), output, loopbackPeer = loopbackPeer)
         return parseResponse(output.toByteArray())
     }
 

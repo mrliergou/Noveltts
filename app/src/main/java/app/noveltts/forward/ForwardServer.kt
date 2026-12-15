@@ -39,8 +39,19 @@ data class ForwardConfig(
     }
 }
 
+/** HTTP 转发当前/最近合成活动快照，供前台服务动态更新通知。 */
+internal data class ForwardActivitySnapshot(
+    val speaker: String = "",
+    val voiceName: String = "",
+    val sentence: String = "",
+    val lastActiveAtMs: Long = 0L,
+)
+
 /** The foreground service owns this listener; activity destruction does not stop it. */
-class ForwardServer(context: Context) {
+class ForwardServer(
+    context: Context,
+    private val onActivityChanged: (() -> Unit)? = null,
+) {
     private val app = context.applicationContext
     private val settings = SettingsStore(app)
     private val lock = Any()
@@ -50,6 +61,10 @@ class ForwardServer(context: Context) {
     private var requestDeadlines: ScheduledThreadPoolExecutor? = null
     private val clients = ConcurrentHashMap<Socket, ForwardRequestContext>()
     private var engineBackend: EngineForwardBackend? = null
+    @Volatile private var lastSpeaker: String = ""
+    @Volatile private var lastVoiceName: String = ""
+    @Volatile private var lastSentence: String = ""
+    @Volatile private var lastActiveAtMs: Long = 0L
     @Volatile var runningConfig: ForwardConfig? = null
         private set
     @Volatile var lastError: String? = null
@@ -57,12 +72,30 @@ class ForwardServer(context: Context) {
     val isRunning: Boolean get() = socket?.let { it.isBound && !it.isClosed } == true && acceptThread?.isAlive == true
     val activeRequests: Int get() = queue?.activeCount ?: 0
     val queuedRequests: Int get() = queue?.pendingCount ?: 0
+    internal fun activitySnapshot(): ForwardActivitySnapshot = ForwardActivitySnapshot(
+        speaker = lastSpeaker,
+        voiceName = lastVoiceName,
+        sentence = lastSentence,
+        lastActiveAtMs = lastActiveAtMs,
+    )
+    private fun reportSynthesisProgress(speaker: String, voiceName: String, sentence: String) {
+        lastSpeaker = speaker
+        lastVoiceName = voiceName
+        lastSentence = sentence
+        lastActiveAtMs = System.currentTimeMillis()
+        onActivityChanged?.invoke()
+    }
+    private fun reportSynthesisFinished() {
+        lastActiveAtMs = System.currentTimeMillis()
+        onActivityChanged?.invoke()
+    }
 
     fun start(config: ForwardConfig): Boolean = synchronized(lock) {
         lastError = config.validationError()
         if (lastError != null) return@synchronized false
         if (!config.enabled) { stopLocked(); return@synchronized false }
         if (isRunning && runningConfig?.host == config.host && runningConfig?.port == config.port) {
+            if (config != runningConfig) ForwardController.legadoImports.invalidate()
             runningConfig = config
             return@synchronized true
         }
@@ -76,8 +109,13 @@ class ForwardServer(context: Context) {
             }.apply { removeOnCancelPolicy = true }
             requestDeadlines = deadlines
             val bound = prepared
-            val backend = engineBackend ?: EngineForwardBackend(app, settings).also { engineBackend = it }
-            val handler = TtsHttpHandler(backend, { runningConfig ?: config })
+            val backend = engineBackend ?: EngineForwardBackend(
+                context = app,
+                settings = settings,
+                onSegmentActive = ::reportSynthesisProgress,
+                onRequestFinished = ::reportSynthesisFinished,
+            ).also { engineBackend = it }
+            val handler = TtsHttpHandler(backend, ForwardController.legadoImports) { runningConfig ?: config }
             socket = bound
             queue = pool
             runningConfig = config
@@ -100,6 +138,7 @@ class ForwardServer(context: Context) {
         backend?.shutdown()
     }
     private fun stopLocked() {
+        ForwardController.legadoImports.invalidate()
         socket?.close()
         socket = null
         acceptThread = null
@@ -160,7 +199,8 @@ class ForwardServer(context: Context) {
                     watchForwardConnection(input, context) { client.isClosed }
                 }, "noveltts-http-disconnect").apply { isDaemon = true; start() }
             }
-            handler.handle(input, BufferedOutputStream(client.getOutputStream()), context)
+            handler.handle(input, BufferedOutputStream(client.getOutputStream()), context,
+                loopbackPeer = client.inetAddress.isLoopbackAddress)
         } catch (error: Exception) {
             if (error !is SocketTimeoutException) DiagnosticsLog.warn(Category.ENGINE,
                 "HTTP 请求 ${context.id} 连接结束", error.javaClass.simpleName)
@@ -169,6 +209,7 @@ class ForwardServer(context: Context) {
             clients.remove(client)
             runCatching { client.close() }
             DiagnosticsLog.info(Category.ENGINE, "HTTP 请求 ${context.id} 已结束", "耗时 ${(System.nanoTime() - start) / 1_000_000} ms")
+            onActivityChanged?.invoke()
         }
     }
 }
@@ -188,7 +229,12 @@ internal fun watchForwardConnection(input: InputStream, context: ForwardRequestC
 }
 
 /** Same rules, segmentation, retries and cache as system/app synthesis, without local playback. */
-internal class EngineForwardBackend(context: Context, private val settings: SettingsStore) : ForwardSynthesisBackend {
+internal class EngineForwardBackend(
+    context: Context,
+    private val settings: SettingsStore,
+    private val onSegmentActive: (speaker: String, voiceName: String, sentence: String) -> Unit = { _, _, _ -> },
+    private val onRequestFinished: () -> Unit = {},
+) : ForwardSynthesisBackend {
     private val dependencies = EntryDependencies.create(context.applicationContext, settings)
     private val rules get() = dependencies.rules
     private val books get() = dependencies.books
@@ -214,9 +260,11 @@ internal class EngineForwardBackend(context: Context, private val settings: Sett
                 throw ForwardHttpException(400, "unknown_voice", "请求音色不存在或不可用")
             val (loadedRoles, activeBook, snapshot) = try {
                 val rolesSet = rules.loadRoles()
-                val book = books.prepare(available.filter { it.usable }.mapTo(HashSet()) { it.systemName },
-                    available.associate { it.systemName to it.gender }, rules.loadGenderHints()).activeBook
-                val digest = app.noveltts.domain.DialogueSessionMemory.rolesDigest(rolesSet)
+                val library = books.prepare(available.filter { it.usable }.mapTo(HashSet()) { it.systemName },
+                    available.associate { it.systemName to it.gender }, rules.loadGenderHints())
+                val book = library.activeBook
+                val cues = library.cues?.active
+                val digest = app.noveltts.domain.DialogueSessionMemory.rolesDigest(rolesSet, cues)
                 val carryover = if (config.unattributedPolicy == app.noveltts.domain.UnattributedPolicy.INHERIT) {
                     app.noveltts.domain.DialogueSessionMemory.peek(
                         scope = "http",
@@ -227,7 +275,7 @@ internal class EngineForwardBackend(context: Context, private val settings: Sett
                 } else null
                 Triple(digest, book, SynthesisPlanBuilder.Snapshot(text,
                     config.builtInRoles.withVoices(requested ?: config.narratorVoice, config.dialogueVoice), rolesSet, rules.loadReplacements(), config.punctuationFilter,
-                    available, config.maxSegmentChars, config.unattributedPolicy, book, carryover))
+                    available, config.maxSegmentChars, config.unattributedPolicy, book, carryover, cues))
             }
             catch (_: Exception) { throw ForwardHttpException(503, "rules_unavailable", "规则无法读取，请在应用内恢复配置") }
             Triple(snapshot, config, loadedRoles)
@@ -239,19 +287,47 @@ internal class EngineForwardBackend(context: Context, private val settings: Sett
         val collector = ForwardPcmCollector()
         DiagnosticsLog.info(Category.SPEECH, "HTTP 请求 ${context.id} 开始合成",
             "${plan.segments.size} 段 · ${DiagnosticsLog.textHint(text)} · prepare=${(System.nanoTime() - prepareStarted) / 1_000_000}ms · rate=$rate pitch=$pitch volume=$volume")
+        val firstPlanned = plan.segments.first()
+        fun segmentSpeaker(planned: app.noveltts.engine.PlannedSegment): String =
+            planned.segment.roleName?.takeIf { it.isNotBlank() }
+                ?: if (planned.segment.isDialogue) "默认对话" else "旁白"
+        onSegmentActive(segmentSpeaker(firstPlanned), firstPlanned.voice.displayName, firstPlanned.segment.text)
         val handle = synchronized(synth) {
             dependencies.configureSynthesizer(config)
-            synth.synthesize(plan.segments, rate, pitch, volume, collector, options = config.options,
-                requestId = context.id, maxBatchChars = config.maxSegmentChars)
+            synth.synthesize(
+                plan.segments,
+                rate,
+                pitch,
+                volume,
+                collector,
+                options = config.options,
+                requestId = context.id,
+                onProgress = { index, _, _ ->
+                    plan.segments.getOrNull(index)?.let {
+                        onSegmentActive(segmentSpeaker(it), it.voice.displayName, it.segment.text)
+                    }
+                },
+                onPlayback = object : app.noveltts.engine.SegmentPlaybackListener {
+                    override fun onVoiceSelected(index: Int, voice: VoiceDescriptor, fallbackReason: String?) {
+                        plan.segments.getOrNull(index)?.let {
+                            onSegmentActive(segmentSpeaker(it), voice.displayName, it.segment.text)
+                        }
+                    }
+                    override fun onPlaybackStart(index: Int) = Unit
+                    override fun onPlaybackComplete(index: Int) = Unit
+                },
+                maxBatchChars = config.maxSegmentChars,
+            )
         }
         context.attach(handle)
         return try { collector.await(context).also {
             context.ensureActive()
+            onRequestFinished()
             val updatedBook = if (snapshot.book?.discoverCharacters == true) {
                 val usable = voices().filter { it.usable }.associate { it.systemName to it.gender }
                 val hints = runCatching { rules.loadGenderHints() }.getOrDefault(app.noveltts.domain.GenderHintSet())
                 val globalNames = runCatching { app.noveltts.domain.RoleAliases.activeGlobalNames(rules.loadRoles()) }.getOrDefault(emptySet())
-                books.recordCompletedCandidates(snapshot.book, snapshot.text, usable.keys, usable, hints, globalNames)?.activeBook
+                books.recordCompletedCandidates(snapshot.book, snapshot.text, usable.keys, usable, hints, globalNames, snapshot.cues)?.activeBook
             } else null
             val effectiveBook = updatedBook?.takeIf { it.id == snapshot.book?.id } ?: snapshot.book
             if (config.unattributedPolicy == app.noveltts.domain.UnattributedPolicy.INHERIT) {
