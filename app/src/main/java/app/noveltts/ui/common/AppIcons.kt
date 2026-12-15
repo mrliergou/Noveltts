@@ -24,7 +24,6 @@ import androidx.compose.ui.unit.dp
  *
  * 当前界面契约见 `docs/ARCHITECTURE.md` 的「界面与播放交互契约」：整套图标保持同一笔画风格，
  * 不使用 emoji、Unicode 字符或临时手绘 SVG；不引入额外图标依赖。
- * 通用语义（菜单/关闭）由 [MenuCloseIcon] 承担，因为它需要状态动画。
  */
 enum class AppIcon {
     TEXT,        // 工作台 / 文本
@@ -66,6 +65,8 @@ enum class AppIcon {
     VOICE,       // 音色 / 朗读行为
     MUSIC,       // 背景音乐
     WIFI,        // 合成网络
+    STAR,        // 未收藏
+    STAR_FILLED, // 已收藏
 }
 
 /**
@@ -551,7 +552,25 @@ private fun DrawScope.drawGlyph(icon: AppIcon, c: Color) {
             )
             dot(c, 12f, 18.6f, radius = 1.2f)
         }
+
+        AppIcon.STAR -> path(c, starPath())
+
+        AppIcon.STAR_FILLED -> fill(c, starPath())
     }
+}
+
+private fun starPath(): Path = Path().apply {
+    moveTo(12f, 3.6f)
+    lineTo(14.5f, 8.7f)
+    lineTo(20.1f, 9.5f)
+    lineTo(16.05f, 13.45f)
+    lineTo(17.0f, 19.0f)
+    lineTo(12f, 16.35f)
+    lineTo(7.0f, 19.0f)
+    lineTo(7.95f, 13.45f)
+    lineTo(3.9f, 9.5f)
+    lineTo(9.5f, 8.7f)
+    close()
 }
 
 private fun DrawScope.strokeStyle(): Stroke = Stroke(width = 1.8f, cap = StrokeCap.Round, join = StrokeJoin.Round)

@@ -30,34 +30,58 @@ class ThemeTest {
     }
 
     @Test
-    fun presetPalettesMeetContrastAndPreserveWarningAndErrorSemantics() {
+    fun presetPalettesMeetContrastIncludingPureBlackAndPreserveSemantics() {
         fun contrast(first: Color, second: Color): Double {
             val a = first.luminance().toDouble()
             val b = second.luminance().toDouble()
             return (max(a, b) + 0.05) / (min(a, b) + 0.05)
         }
         val failures = mutableListOf<String>()
-        for (color in ThemeColor.entries.filter { it != ThemeColor.SYSTEM }) for (dark in listOf(false, true)) {
-            val scheme = presetColorScheme(color, dark)
-            val base = if (dark) DarkColors else LightColors
-            assertEquals(base.tertiary, scheme.tertiary)
-            assertEquals(base.error, scheme.error)
-            assertSame(scheme, presetColorScheme(color, dark))
-            val pairs = with(scheme) {
-                mapOf(
-                    "primary" to (onPrimary to primary),
-                    "primaryContainer" to (onPrimaryContainer to primaryContainer),
-                    "body" to (onSurface to surface),
-                    "background" to (onBackground to background),
-                    "muted" to (onSurfaceVariant to surfaceVariant),
-                    "error" to (onError to error),
-                )
-            }
-            for ((role, pair) in pairs) {
-                val ratio = contrast(pair.first, pair.second)
-                if (ratio < 4.5) failures += "$color dark=$dark $role contrast=$ratio"
+        val modes = listOf(
+            false to false,
+            true to false,
+            true to true,
+        )
+        for (color in ThemeColor.entries.filter { it != ThemeColor.SYSTEM }) {
+            for ((dark, pureBlack) in modes) {
+                val scheme = presetColorScheme(color, dark, pureBlack = pureBlack)
+                val base = if (dark) DarkColors else LightColors
+                assertEquals(base.tertiary, scheme.tertiary)
+                assertEquals(base.error, scheme.error)
+                assertSame(scheme, presetColorScheme(color, dark, pureBlack = pureBlack))
+                if (dark && pureBlack) {
+                    assertEquals(Color.Black, scheme.background)
+                    assertTrue(scheme.surface.luminance() > 0f)
+                }
+                val pairs = with(scheme) {
+                    mapOf(
+                        "primary" to (onPrimary to primary),
+                        "primaryContainer" to (onPrimaryContainer to primaryContainer),
+                        "body" to (onSurface to surface),
+                        "background" to (onBackground to background),
+                        "muted" to (onSurfaceVariant to surfaceVariant),
+                        "mutedOnSurface" to (onSurfaceVariant to surface),
+                        "warningOnSurface" to (tertiary to surface),
+                        "warningOnBackground" to (tertiary to background),
+                        "error" to (onError to error),
+                    )
+                }
+                for ((role, pair) in pairs) {
+                    val ratio = contrast(pair.first, pair.second)
+                    if (ratio < 4.5) failures += "$color dark=$dark pureBlack=$pureBlack $role contrast=$ratio"
+                }
             }
         }
         assertTrue(failures.joinToString("\n"), failures.isEmpty())
+    }
+
+    @Test
+    fun readingTypographyEnablesTabularNumeralsAndComfortableLineHeight() {
+        assertEquals("tnum", NovelTtsTypography.labelLarge.fontFeatureSettings)
+        assertEquals("tnum", NovelTtsTypography.labelMedium.fontFeatureSettings)
+        assertEquals("tnum", NovelTtsTypography.labelSmall.fontFeatureSettings)
+        assertEquals("tnum", NovelTtsTypography.bodyMedium.tabularNumbers().fontFeatureSettings)
+        assertTrue(NovelTtsTypography.bodyLarge.lineHeight.value >= NovelTtsTypography.bodyLarge.fontSize.value * 1.55f)
+        assertTrue(NovelTtsTypography.bodyMedium.lineHeight.value >= NovelTtsTypography.bodyMedium.fontSize.value * 1.55f)
     }
 }

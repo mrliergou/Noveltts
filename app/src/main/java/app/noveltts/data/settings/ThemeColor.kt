@@ -2,12 +2,12 @@ package app.noveltts.data.settings
 
 /** A portable appearance preference; system wallpaper colors themselves are never stored. */
 enum class ThemeColor(val label: String) {
-    TEAL("青绿"),
-    BLUE("海蓝"),
-    INDIGO("靛蓝"),
-    ROSE("玫瑰"),
-    AMBER("琥珀"),
-    SLATE("石墨"),
+    TEAL("书墨青"),
+    BLUE("霁蓝"),
+    INDIGO("紫檀靛"),
+    ROSE("绯梅"),
+    AMBER("暖陶"),
+    SLATE("松烟墨"),
     SYSTEM("系统壁纸"),
     ;
 

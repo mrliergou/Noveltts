@@ -1,5 +1,6 @@
 package app.noveltts.ui.theme
 
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
@@ -7,124 +8,141 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.ui.graphics.Color
 
-// ---- 浅色调色板 -------------------------------------------------------------
+// ---- 浅色纸墨调色板 ---------------------------------------------------------
+// 温润宣纸白画布 + 纯净暖白分组面 + 炭墨文字，辅以低饱和「书墨青」默认主色。
 
-private val InkLight = Color(0xFF202D33)
-private val MutedLight = Color(0xFF606F73)
-private val TealLight = Color(0xFF007770)
-private val TealDeepLight = Color(0xFF005B57)
-private val AccentLight = Color(0xFFB04E22)
-private val BackgroundLight = Color(0xFFF4F7F5)
-private val PaleGreenLight = Color(0xFFEBF6F1)
-private val OutlineLight = Color(0xFFDDE7E2)
+private val InkLight = Color(0xFF1C1B19)
+private val MutedLight = Color(0xFF5B574F)
+private val BookJadeLight = Color(0xFF1F5E5B)
+private val BookJadeSecondaryLight = Color(0xFF3D6E6B)
+private val AccentLight = Color(0xFFA64B1F)
+private val BackgroundLight = Color(0xFFF7F5F0)
+private val SurfaceVariantLight = Color(0xFFEFECE4)
+private val OutlineLight = Color(0xFFD5CFC3)
+private val OutlineVariantLight = Color(0xFFE6E1D6)
 private val ErrorLight = Color(0xFFB3261E)
 
-// ---- 深色调色板 -------------------------------------------------------------
-// 背景压到近黑，表面略亮一档以保留卡片层次；主色提亮保证填充按钮上的深色文字可读。
+// ---- 深色暖夜调色板 ---------------------------------------------------------
+// 深暖墨底 + 轻微抬升暖炭分组面 + 羊皮暖白文字，减少夜间听书眩光。
 
-private val InkNight = Color(0xFFE6EFEC)
-private val MutedNight = Color(0xFF9FB1AE)
-private val TealNight = Color(0xFF46B8AC)
-private val TealDeepNight = Color(0xFF5BD3C6)
-private val AccentNight = Color(0xFFF0A87C)
-private val BackgroundNight = Color(0xFF0F1516)
-private val SurfaceNight = Color(0xFF151D1E)
-private val PaleGreenNight = Color(0xFF1D2829)
-private val OutlineNight = Color(0xFF2B3839)
+private val InkNight = Color(0xFFECE9E2)
+private val MutedNight = Color(0xFFA39E95)
+private val BookJadeNight = Color(0xFF73C2BA)
+private val BookJadeSecondaryNight = Color(0xFF5FA9A2)
+private val AccentNight = Color(0xFFEAA476)
+private val BackgroundNight = Color(0xFF111110)
+private val SurfaceNight = Color(0xFF1C1B1A)
+private val SurfaceVariantNight = Color(0xFF262523)
+private val OutlineNight = Color(0xFF3A3733)
+private val OutlineVariantNight = Color(0xFF2C2A27)
 private val ErrorNight = Color(0xFFFFB4A9)
 
 val LightColors = lightColorScheme(
-    primary = TealDeepLight,
+    primary = BookJadeLight,
     onPrimary = Color.White,
-    primaryContainer = Color(0xFFD2EFEA),
-    onPrimaryContainer = Color(0xFF00201E),
-    secondary = TealLight,
+    primaryContainer = Color(0xFFD7ECE8),
+    onPrimaryContainer = Color(0xFF0F2D2B),
+    secondary = BookJadeSecondaryLight,
     onSecondary = Color.White,
-    secondaryContainer = Color(0xFFD6ECE6),
-    onSecondaryContainer = Color(0xFF0C2B28),
+    secondaryContainer = Color(0xFFE0ECE9),
+    onSecondaryContainer = Color(0xFF163331),
     tertiary = AccentLight,
     onTertiary = Color.White,
-    tertiaryContainer = Color(0xFFFFDBC9),
-    onTertiaryContainer = Color(0xFF391200),
+    tertiaryContainer = Color(0xFFF9DEC9),
+    onTertiaryContainer = Color(0xFF3A1604),
     background = BackgroundLight,
     onBackground = InkLight,
     surface = Color.White,
     onSurface = InkLight,
-    surfaceVariant = PaleGreenLight,
+    surfaceVariant = SurfaceVariantLight,
     onSurfaceVariant = MutedLight,
     surfaceContainerLowest = Color.White,
-    surfaceContainerLow = Color(0xFFF7FAF8),
-    surfaceContainer = Color(0xFFEEF5F2),
-    surfaceContainerHigh = Color(0xFFE7F0EC),
-    surfaceContainerHighest = Color(0xFFDFEBE6),
+    surfaceContainerLow = Color(0xFFFAF8F4),
+    surfaceContainer = Color(0xFFF2EFE8),
+    surfaceContainerHigh = Color(0xFFEAE6DD),
+    surfaceContainerHighest = Color(0xFFE2DDD2),
     outline = OutlineLight,
-    outlineVariant = Color(0xFFE3ECE8),
+    outlineVariant = OutlineVariantLight,
     error = ErrorLight,
     onError = Color.White,
     errorContainer = Color(0xFFF9DEDC),
     onErrorContainer = Color(0xFF410E0B),
-    surfaceTint = TealDeepLight,
+    surfaceTint = BookJadeLight,
     inverseSurface = SurfaceNight,
     inverseOnSurface = InkNight,
-    inversePrimary = TealDeepNight,
-    primaryFixed = Color(0xFFD2EFEA),
-    primaryFixedDim = TealDeepNight,
-    onPrimaryFixed = Color(0xFF00201E),
-    onPrimaryFixedVariant = Color(0xFF144E49),
-    secondaryFixed = Color(0xFFD6ECE6),
-    secondaryFixedDim = TealNight,
-    onSecondaryFixed = Color(0xFF0C2B28),
-    onSecondaryFixedVariant = Color(0xFF1B3C39),
+    inversePrimary = BookJadeNight,
+    primaryFixed = Color(0xFFD7ECE8),
+    primaryFixedDim = BookJadeNight,
+    onPrimaryFixed = Color(0xFF0F2D2B),
+    onPrimaryFixedVariant = Color(0xFF1C4441),
+    secondaryFixed = Color(0xFFE0ECE9),
+    secondaryFixedDim = BookJadeSecondaryNight,
+    onSecondaryFixed = Color(0xFF163331),
+    onSecondaryFixedVariant = Color(0xFF233A38),
 )
 
 val DarkColors = darkColorScheme(
-    primary = TealDeepNight,
-    onPrimary = Color(0xFF04211E),
-    primaryContainer = Color(0xFF144E49),
-    onPrimaryContainer = Color(0xFFBCECE5),
-    secondary = TealNight,
-    onSecondary = Color(0xFF04211E),
-    secondaryContainer = Color(0xFF1B3C39),
-    onSecondaryContainer = Color(0xFFC4E7E2),
+    primary = BookJadeNight,
+    onPrimary = Color(0xFF0B2220),
+    primaryContainer = Color(0xFF1C4441),
+    onPrimaryContainer = Color(0xFFC7ECE7),
+    secondary = BookJadeSecondaryNight,
+    onSecondary = Color(0xFF0B2220),
+    secondaryContainer = Color(0xFF233A38),
+    onSecondaryContainer = Color(0xFFC7E5E1),
     tertiary = AccentNight,
-    onTertiary = Color(0xFF2A1206),
-    tertiaryContainer = Color(0xFF5B270C),
-    onTertiaryContainer = Color(0xFFFFDBC9),
+    onTertiary = Color(0xFF2C1305),
+    tertiaryContainer = Color(0xFF5A2A10),
+    onTertiaryContainer = Color(0xFFF9DEC9),
     background = BackgroundNight,
     onBackground = InkNight,
     surface = SurfaceNight,
     onSurface = InkNight,
-    surfaceVariant = PaleGreenNight,
+    surfaceVariant = SurfaceVariantNight,
     onSurfaceVariant = MutedNight,
-    surfaceContainerLowest = Color(0xFF0B1011),
-    surfaceContainerLow = Color(0xFF131B1C),
-    surfaceContainer = Color(0xFF182223),
-    surfaceContainerHigh = Color(0xFF1F2B2C),
-    surfaceContainerHighest = Color(0xFF263435),
+    surfaceContainerLowest = Color(0xFF0C0C0B),
+    surfaceContainerLow = Color(0xFF161615),
+    surfaceContainer = Color(0xFF1C1B1A),
+    surfaceContainerHigh = Color(0xFF242321),
+    surfaceContainerHighest = Color(0xFF2E2C29),
     outline = OutlineNight,
-    outlineVariant = Color(0xFF233031),
+    outlineVariant = OutlineVariantNight,
     error = ErrorNight,
     onError = Color(0xFF3A0906),
     errorContainer = Color(0xFF601410),
     onErrorContainer = Color(0xFFF9DEDC),
-    surfaceTint = TealDeepNight,
-    inverseSurface = Color(0xFFEEF5F2),
+    surfaceTint = BookJadeNight,
+    inverseSurface = Color(0xFFF2EFE8),
     inverseOnSurface = InkLight,
-    inversePrimary = TealDeepLight,
-    primaryFixed = Color(0xFFD2EFEA),
-    primaryFixedDim = TealDeepNight,
-    onPrimaryFixed = Color(0xFF00201E),
-    onPrimaryFixedVariant = Color(0xFF144E49),
-    secondaryFixed = Color(0xFFD6ECE6),
-    secondaryFixedDim = TealNight,
-    onSecondaryFixed = Color(0xFF0C2B28),
-    onSecondaryFixedVariant = Color(0xFF1B3C39),
+    inversePrimary = BookJadeLight,
+    primaryFixed = Color(0xFFD7ECE8),
+    primaryFixedDim = BookJadeNight,
+    onPrimaryFixed = Color(0xFF0F2D2B),
+    onPrimaryFixedVariant = Color(0xFF1C4441),
+    secondaryFixed = Color(0xFFE0ECE9),
+    secondaryFixedDim = BookJadeSecondaryNight,
+    onSecondaryFixed = Color(0xFF163331),
+    onSecondaryFixedVariant = Color(0xFF233A38),
 )
 
+/** 纯黑 OLED 深色覆盖：将画布压至 #000000，保留分组面的极低明度层次。 */
+internal fun ColorScheme.asPureBlackDark(): ColorScheme = copy(
+    background = Color.Black,
+    surface = Color(0xFF121211),
+    surfaceVariant = Color(0xFF1D1C1B),
+    surfaceContainerLowest = Color.Black,
+    surfaceContainerLow = Color(0xFF0D0D0C),
+    surfaceContainer = Color(0xFF141413),
+    surfaceContainerHigh = Color(0xFF1E1D1C),
+    surfaceContainerHighest = Color(0xFF282725),
+    outline = Color(0xFF33312E),
+    outlineVariant = Color(0xFF232220),
+)
+
+val PureBlackDarkColors: ColorScheme = DarkColors.asPureBlackDark()
+
 // ---- 语义色 -----------------------------------------------------------------
-// 这些名字在 UI 里用了 213 处；改为跟随 MaterialTheme 的 composable getter 后，
-// 调用点保持 `color = Ink` 不变，深浅主题切换时自动取到对应值。
-// 只能在 @Composable 作用域读取（普通函数里请直接用 MaterialTheme.colorScheme）。
+// 保持既有调用点 `color = Ink / Muted / Teal / Accent` 无损跟随 MaterialTheme。
 
 /** 主文字色。 */
 val Ink: Color @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme.onSurface
@@ -132,8 +150,8 @@ val Ink: Color @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme
 /** 次要文字/图标色。 */
 val Muted: Color @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme.onSurfaceVariant
 
-/** 主题辅助色（默认青绿，用于图表、信息级日志）。 */
+/** 主题辅助色（默认书墨青，用于图表、信息级日志）。 */
 val Teal: Color @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme.secondary
 
-/** 强调色（告警、错误提示文字）。 */
+/** 强调色（告警、重要提示文字；不随个人主题色改变语义）。 */
 val Accent: Color @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme.tertiary
