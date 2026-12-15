@@ -62,7 +62,8 @@ data class BackupRestorePreview(
     val bookFingerprint: String? = null,
     val serviceFingerprint: String? = null,
 ) {
-    val isEmpty: Boolean get() = roles.entries.isEmpty() && replacements.entries.isEmpty() && backup.bookLibrary?.books.isNullOrEmpty() && backup.onlineServices.isNullOrEmpty() && backup.genderHints?.rules.isNullOrEmpty()
+    val isEmpty: Boolean get() = roles.entries.isEmpty() && replacements.entries.isEmpty() && backup.bookLibrary?.books.isNullOrEmpty() &&
+        backup.bookLibrary?.cues?.items.isNullOrEmpty() && backup.onlineServices.isNullOrEmpty() && backup.genderHints?.rules.isNullOrEmpty()
 }
 
 /**
@@ -116,6 +117,7 @@ object BackupManager {
         "systemVoice" to SettingType.STRING,
         "themeMode" to SettingType.STRING,
         "themeColor" to SettingType.STRING,
+        "pureBlackDark" to SettingType.BOOLEAN,
         "unattributedDialogue" to SettingType.STRING,
         "maxRetryCount" to SettingType.INT,
         "requestTimeoutSec" to SettingType.INT,
@@ -124,6 +126,8 @@ object BackupManager {
         "cacheEnabled" to SettingType.BOOLEAN,
         "cacheMaxMb" to SettingType.INT,
         "bgmEnabled" to SettingType.BOOLEAN,
+        "bgmStopWithForward" to SettingType.BOOLEAN,
+        "bgmRememberPosition" to SettingType.BOOLEAN,
         "bgmVolume" to SettingType.INT,
         "bgmPlayMode" to SettingType.STRING,
         "chapterSfxEnabled" to SettingType.BOOLEAN,

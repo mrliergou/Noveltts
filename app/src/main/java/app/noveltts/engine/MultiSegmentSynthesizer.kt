@@ -162,7 +162,7 @@ class MultiSegmentSynthesizer(
     ) {
         this.chapterSfxEnabled = enabled
         this.chapterSfxPreset = preset
-        this.chapterSfxVolume = volumePercent.coerceIn(0, 100)
+        this.chapterSfxVolume = volumePercent.coerceIn(0, 200)
         this.chapterSfxCustomFile = customFile
     }
 

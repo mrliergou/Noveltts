@@ -183,10 +183,19 @@ class BackupManagerTest {
         assertEquals(SettingsStore.DEFAULT_THEME_MODE, BackupSettings.normalize(mapOf("themeMode" to "future"))["themeMode"])
         assertEquals(UnattributedPolicy.DEFAULT.name, BackupSettings.normalize(mapOf("unattributedDialogue" to "future"))["unattributedDialogue"])
 
-        val saved = mapOf("themeMode" to "DARK", "themeColor" to "ROSE", "keepAwake" to true,
-            "bgmPlayMode" to "SHUFFLE", "packSpeedMultiplier" to 1.25f, "onlineServiceSpeedMultiplier" to 0.85f)
+        val saved = mapOf("themeMode" to "DARK", "themeColor" to "ROSE", "pureBlackDark" to true, "keepAwake" to true,
+            "bgmStopWithForward" to false, "bgmRememberPosition" to true,
+            "bgmPlayMode" to "SHUFFLE", "chapterSfxVolume" to 180,
+            "packSpeedMultiplier" to 1.25f, "onlineServiceSpeedMultiplier" to 0.85f)
+        assertTrue(SettingsStore.DEFAULT_BGM_STOP_WITH_FORWARD)
+        assertFalse(SettingsStore.DEFAULT_BGM_REMEMBER_POSITION)
+        assertFalse("bgmRememberPosition" in BackupSettings.normalize(mapOf("bgmEnabled" to true)))
+        assertFalse("bgmStopWithForward" in BackupSettings.normalize(mapOf("bgmEnabled" to true)))
         val exportedSaved = BackupManager.exportJson(RuleSet(), RuleSet(), saved)
         assertEquals(saved, BackupSettings.normalize(BackupManager.parse(exportedSaved).settings))
+        // Missing pureBlackDark in older backups must stay absent so local preference is not overwritten.
+        val withoutPureBlack = JSONObject(exportedSaved).apply { getJSONObject("settings").remove("pureBlackDark") }
+        assertFalse("pureBlackDark" in BackupManager.parse(withoutPureBlack.toString()).settings)
         // Legacy bgmLoop/bgmDuck in old backups must be safely ignored without failing parse.
         val withLegacyBgm = JSONObject(exportedSaved).apply {
             getJSONObject("settings").put("bgmLoop", true).put("bgmDuck", true)
@@ -280,4 +289,18 @@ class BackupManagerTest {
         badRoot.getJSONArray("books").getJSONObject(0).put("name", 12)
         assertTrue(runCatching { BookLibraryJson.decode(badRoot.toString()) }.isFailure)
     }
-}
+
+    @Test
+    fun onlineVoiceFavoritesRoundTripBackupsAndLegacyConfig() {
+        val service = app.noveltts.data.online.OnlineService(id = "service-backup").copy(
+            voices = listOf(app.noveltts.data.online.ServiceVoice("voice", "remote", "Voice", favorite = true)),
+        )
+        val backup = BackupManager.parse(BackupManager.exportJson(
+            RuleSet(emptyList(), emptyList()), RuleSet(emptyList(), emptyList()), emptyMap(),
+            onlineServices = listOf(service),
+        ))
+        assertEquals(service, backup.onlineServices?.single())
+        val legacy = JSONObject(app.noveltts.data.online.OnlineServiceJson.encode(listOf(service)))
+        legacy.getJSONArray("services").getJSONObject(0).getJSONArray("voices").getJSONObject(0).remove("favorite")
+        assertFalse(app.noveltts.data.online.OnlineServiceJson.decode(legacy.toString()).single().voices.single().favorite)
+    }}

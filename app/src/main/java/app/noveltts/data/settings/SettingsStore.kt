@@ -112,10 +112,20 @@ class SettingsStore(context: Context) {
             preferences.edit().putString(KEY_THEME_COLOR, ThemeColor.fromStorage(value).name).apply()
         }
 
+    /** 深色生效时将画布压至纯黑（OLED 暗光护眼），默认关闭。 */
+    var pureBlackDark: Boolean
+        get() = synchronized(CONFIGURATION_LOCK) {
+            preferences.getBoolean(KEY_PURE_BLACK_DARK, DEFAULT_PURE_BLACK_DARK)
+        }
+        set(value) = synchronized(CONFIGURATION_LOCK) {
+            preferences.edit().putBoolean(KEY_PURE_BLACK_DARK, value).apply()
+        }
+
     fun resetAppearance() = synchronized(CONFIGURATION_LOCK) {
         preferences.edit()
             .putString(KEY_THEME_MODE, DEFAULT_THEME_MODE)
             .putString(KEY_THEME_COLOR, ThemeColor.DEFAULT.name)
+            .putBoolean(KEY_PURE_BLACK_DARK, DEFAULT_PURE_BLACK_DARK)
             .apply()
     }
 
@@ -227,6 +237,22 @@ class SettingsStore(context: Context) {
         }
 
     // ---- 阶段 7：背景音乐 ----------------------------------------------------
+
+    var bgmRememberPosition: Boolean
+        get() = synchronized(CONFIGURATION_LOCK) {
+            preferences.getBoolean(KEY_BGM_REMEMBER_POSITION, DEFAULT_BGM_REMEMBER_POSITION)
+        }
+        set(value) = synchronized(CONFIGURATION_LOCK) {
+            preferences.edit().putBoolean(KEY_BGM_REMEMBER_POSITION, value).apply()
+        }
+
+    var bgmStopWithForward: Boolean
+        get() = synchronized(CONFIGURATION_LOCK) {
+            preferences.getBoolean(KEY_BGM_STOP_WITH_FORWARD, DEFAULT_BGM_STOP_WITH_FORWARD)
+        }
+        set(value) = synchronized(CONFIGURATION_LOCK) {
+            preferences.edit().putBoolean(KEY_BGM_STOP_WITH_FORWARD, value).apply()
+        }
 
     var bgmEnabled: Boolean
         get() = synchronized(CONFIGURATION_LOCK) {
@@ -430,6 +456,7 @@ class SettingsStore(context: Context) {
         const val THEME_MODE_SYSTEM = "SYSTEM"
         val THEME_MODES = setOf(THEME_MODE_LIGHT, THEME_MODE_DARK, THEME_MODE_SYSTEM)
         const val DEFAULT_THEME_MODE = THEME_MODE_SYSTEM
+        const val DEFAULT_PURE_BLACK_DARK = false
 
         const val DEFAULT_MAX_RETRY_COUNT = 1
         const val DEFAULT_REQUEST_TIMEOUT_SEC = 60
@@ -438,6 +465,8 @@ class SettingsStore(context: Context) {
         const val DEFAULT_CACHE_ENABLED = true
         const val DEFAULT_CACHE_MAX_MB = 100
         const val DEFAULT_BGM_ENABLED = false
+        const val DEFAULT_BGM_STOP_WITH_FORWARD = true
+        const val DEFAULT_BGM_REMEMBER_POSITION = false
         const val DEFAULT_BGM_VOLUME = 20
         const val DEFAULT_BGM_PLAY_MODE = "SEQUENTIAL"
         const val DEFAULT_CHAPTER_SFX_ENABLED = false
@@ -456,7 +485,7 @@ class SettingsStore(context: Context) {
         val SILENCE_RANGE = 0..2000
         val CACHE_MAX_MB_RANGE = 10..1024
         val BGM_VOLUME_RANGE = 0..100
-        val CHAPTER_SFX_VOLUME_RANGE = 0..100
+        val CHAPTER_SFX_VOLUME_RANGE = 0..200
         val FORWARD_PORT_RANGE = 1024..65535
 
         class BuiltInRoleKeys(val voice: String, val rate: String, val pitch: String, val volume: String)
@@ -491,8 +520,9 @@ class SettingsStore(context: Context) {
         private const val KEY_PUNCTUATION_FILTER = "punctuationFilter"
         private const val KEY_PACK_SPEED_MULTIPLIER = "packSpeedMultiplier"
         private const val KEY_ONLINE_SERVICE_SPEED_MULTIPLIER = "onlineServiceSpeedMultiplier"
-    private const val KEY_THEME_MODE = "themeMode"
-    private const val KEY_THEME_COLOR = "themeColor"
+        private const val KEY_THEME_MODE = "themeMode"
+        private const val KEY_THEME_COLOR = "themeColor"
+        private const val KEY_PURE_BLACK_DARK = "pureBlackDark"
         private const val KEY_UNATTRIBUTED_DIALOGUE = "unattributedDialogue"
         private const val KEY_NARRATOR = "narratorVoice"
         private const val KEY_DIALOGUE = "dialogueVoice"
@@ -506,6 +536,8 @@ class SettingsStore(context: Context) {
         private const val KEY_CACHE_ENABLED = "cacheEnabled"
         private const val KEY_CACHE_MAX_MB = "cacheMaxMb"
         private const val KEY_BGM_ENABLED = "bgmEnabled"
+        private const val KEY_BGM_STOP_WITH_FORWARD = "bgmStopWithForward"
+        private const val KEY_BGM_REMEMBER_POSITION = "bgmRememberPosition"
         private const val KEY_BGM_VOLUME = "bgmVolume"
         private const val KEY_BGM_PLAY_MODE = "bgmPlayMode"
         private const val KEY_BGM_URI = "bgmUri"

@@ -53,9 +53,9 @@ object ChapterSfx {
         }
     }
 
-    /** 加载并按音量缩放 24 kHz 16-bit mono PCM（含末尾 80 ms 静音缓冲）。 */
+    /** 加载并按音量缩放（支持 0–200% 增益并做 16-bit 防溢出限幅）24 kHz 16-bit mono PCM（含末尾 80 ms 静音缓冲）。 */
     fun loadPcm(preset: ChapterSfxPreset, volumePercent: Int, customFile: File? = null): ByteArray {
-        val gain = volumePercent.coerceIn(0, 100) / 100f
+        val gain = volumePercent.coerceIn(0, 200) / 100f
         if (gain <= 0f) return ByteArray(0)
         val raw = when (preset) {
             ChapterSfxPreset.PAGE_TURN -> generatePageTurn()
