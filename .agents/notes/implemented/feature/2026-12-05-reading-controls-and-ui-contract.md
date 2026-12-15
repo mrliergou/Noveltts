@@ -19,7 +19,7 @@ Status: implemented
 
 本篇部分调整[声音筛选、额度与在线参数](../../implemented/feature/2026-12-02-sound-filter-budget-and-online-params.md)的工作台呈现方式，保留来源倍率、后端处理与费用保护决定；文档职责继续遵循[维护治理](../../implemented/process/2026-11-30-handoff-note-governance.md)。
 
-全局三项滑块的提交与微调、设置层级及返回来源由[设置层级与返回路径](2026-12-05-settings-navigation-and-back.md)进一步完善；本篇的播放控制、一次撤销和参数换算决定保持。后续真机证据及其范围归新篇，不把旧批次未测项改写为当时已测。
+全局三项滑块的提交与微调、设置层级及返回来源由[设置层级与返回路径](2026-12-05-settings-navigation-and-back.md)进一步完善；首屏更名「朗读」、去卡片编辑画布、纸墨色板与玻璃播控坞由[Apple 风格视觉语言、页面层级与交互重构](2026-12-12-apple-style-ui-ia-and-interaction-redesign.md)演进。本篇的播放控制状态机、一次清空撤销和参数换算决定保持。后续真机证据及其范围归新篇，不把旧批次未测项改写为当时已测。
 
 ## Alternatives considered
 

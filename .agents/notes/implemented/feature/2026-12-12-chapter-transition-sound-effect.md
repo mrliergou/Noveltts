@@ -23,6 +23,6 @@ Status: implemented
 
 ## Consequences
 
-- **收益**：切章时三入口统一自动播放轻音效，同时在系统 TTS / 应用内朗读场景下有效掩盖新章节首包网络等待；四重守卫保障正文叙述句 0 误触发。
+- **收益**：切章时三入口统一自动播放轻音效，同时在系统 TTS / 应用内朗读场景下有效掩盖新章节首包网络等待；四重守卫保障正文叙述句 0 误触发。后续[真机交互精简与开放式模型选择](2026-12-13-ui-ergonomics-and-open-model-selection.md)在「氛围与音效」中将切章音效置于背景音乐之前，并将音量范围扩展至 `0–200%`（含 16-bit 饱和限幅与 `±5%` 精调）。
 - **代价与边界**：极少数无空格且首字恰为常见动词的标题变体会按“宁漏勿误”原则跳过；若外部阅读器自身已开启翻页音效，用户只需保持本功能默认关闭即可避免双重提示音。
 - **验证**：新增 [ChapterTitleDetectorTest.kt](../../../../app/src/test/java/app/noveltts/domain/ChapterTitleDetectorTest.kt) 与 [ChapterSfxTest.kt](../../../../app/src/test/java/app/noveltts/audio/ChapterSfxTest.kt)，并通过全量 JVM 单测、`compileDebugAndroidTestKotlin`、`assembleDebug` 与 `npm run verify-notes`。

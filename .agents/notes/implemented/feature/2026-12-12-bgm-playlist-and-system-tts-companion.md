@@ -14,6 +14,10 @@ Status: implemented
 
 ## Decision
 
+手动开启[独立播放](2026-12-15-independent-background-music.md)时，独立会话暂时接管歌单，暂停也保留控制权。播放器增加 `PAUSED` 状态。结束后恢复以下自动伴播策略。
+
+「氛围与音效」保留切章开关，按需展开音效调整与试听。背景音乐按伴播状态、添加与试听、歌单播放、单曲微调排列。首页与详情区分自动伴播、单独试听、权限异常、歌单静音和当前曲目静音。单曲 100% 跟随歌单，展开后由 `bgmEffectiveVolume` 换算增益，达到输出上限时显示 0 dB。移除单曲可撤销，清空歌单须确认，文件夹记录一并移出，原文件保留。
+
 全面重构背景音乐子系统，统一数据模型、播放器状态机、进程级协调器与设置页交互：
 
 - **显式状态机与 fd 读取（[BgmPlayer.kt](../../../../app/src/main/java/app/noveltts/audio/BgmPlayer.kt)）**：显式跟踪 `IDLE / PREPARING / PREPARED / STARTED`，严禁在 `PREPARING` 态调用 `start()`；优先通过 `ContentResolver.openAssetFileDescriptor(uri, "r")` 传递文件描述符给 `MediaPlayer`，仅在返回空时回退 `setDataSource(context, uri)`；区分 `SecurityException` 与一般读取/解码失败并上报真实状态。

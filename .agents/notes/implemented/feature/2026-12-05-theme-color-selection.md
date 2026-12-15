@@ -18,7 +18,7 @@ Status: implemented
 
 参照 [FlClash ThemeView](https://github.com/concord-net/FlClash/blob/deba70d80d2af509171f9c6465de9d14719f0399/lib/views/theme.dart) 的模式、主色与实时预览分层，不复制 Flutter 实现。平台支持范围以 [Compose Material 3](https://developer.android.com/develop/ui/compose/designsystems/material3) 为准。继续遵循[日常朗读界面契约](../../implemented/feature/2026-12-05-reading-controls-and-ui-contract.md)，本篇扩展其外观选择，不取代播放决定。
 
-顶栏对话框及设置首页快捷模式入口已由[设置层级与返回路径](2026-12-05-settings-navigation-and-back.md)部分取代：顶栏和设置现在进入同一个外观详情页。本篇的独立配色、即时保存、备份和播放所有权决定保持。
+顶栏对话框及设置首页快捷模式入口已由[设置层级与返回路径](2026-12-05-settings-navigation-and-back.md)部分取代；后续[Apple 风格视觉语言、页面层级与交互重构](2026-12-12-apple-style-ui-ia-and-interaction-redesign.md)进一步升级为纸墨与暖夜色板（默认书墨青）、新增 `pureBlackDark` 纯黑深色开关并恢复顶栏就地主题轻弹层。本篇的独立配色、即时保存、备份和播放所有权决定保持。
 
 ## Alternatives considered
 

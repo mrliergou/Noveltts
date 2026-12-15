@@ -29,8 +29,8 @@ Status: implemented
 
 按 性别、配音偏好、规则、GenderHint、RuleRuntime 检索活跃及 rejected 笔记：
 
-- 与[配音偏好界面](2026-12-08-voice-preference-interface.md)共同构成人物偏好的手动与默认规则闭环，双方保留人工优先、偏好与绑定分离、缺同类继续分配边界。
-- 承接并实施[自动配音提案](../../proposed/feature/2026-12-08-voice-pool-defaults-and-gender-rules.md)中的全局性别提示规则与内置默认词表部分；该提案继续保留上下文 `他/她` 线索、全局自动配音集合、来源编码映射、批量分类与真实用户验证。
+- 与[配音偏好界面](2026-12-08-voice-preference-interface.md)共同构成人物偏好的手动与默认规则闭环，双方保留人工优先、偏好与绑定分离、缺同类继续分配边界；后续[真机交互精简与识别入口收敛](2026-12-13-ui-ergonomics-and-open-model-selection.md)已拆除本篇原 92% 底部抽屉载体，将其并入统一 L2 推送页「高级识别规则」。
+- 承接并实施[自动配音提案](../../proposed/feature/2026-12-08-voice-pool-defaults-and-gender-rules.md)中的全局性别提示规则与内置默认词表部分；该提案继续保留上下文 `他/她` 选声提示、全局自动配音集合、来源编码映射与真实用户验证（跨来源批量分类已由[跨来源统一音色整理架构](../architecture/2026-12-13-unified-voice-curation-across-sources.md)实施）。[中文「他 / 她」代词归属词界修复与优先级收紧](../architecture/2026-12-13-chinese-pronoun-attribution-and-voice-hints.md)仅收紧说话人归属，不改写这里的静态规则优先级。
 - 复用[共同 codec 与备份边界](../architecture/2026-12-01-rule-codec-and-backup-settings.md)与[声音和角色边界](../architecture/2026-12-02-voice-and-role-rule-boundaries.md)，不更改三入口规划顺序与运行期回落语义。
 - [旧分类提案](../../rejected/feature/2026-12-04-gender-aware-voice-pool.md)保持 `rejected`，不恢复缺同类阻塞绑定或重上下文推断。
 

@@ -35,11 +35,14 @@ Status: implemented
 
 ### 4. 纯旁白段主语承接与纯内存短时会话记忆（`DialogueSessionMemory`）
 
-- **纯旁白段主语承接与带双守卫的 `他/她` 性别感知代词消解**：在 `UnattributedPolicy.INHERIT` 下，纯旁白段提取末句唯一显著行动主语供紧随其后的裸引语承接（连续 2 段纯旁白、章标题、弹幕/群像线索或 `走进一位少年` 等未知新人入场线索自动重置）；裸引语连续沿用保持简洁规则（只沿用 `last` + 开头呼语排除，上限 6 轮）。当相邻旁白或纯旁白段无已知具名角色、仅出现单数主语 `他/她` 时，结合角色偏好与 `GenderHintBuiltin` 性别提示在内存 `lastMale`/`lastFemale`/`lastActor` 间消解，并加三重守卫防止误绑：① 排除本句处于宾语位的已知角色（如 `他瞪向方源` 绝不归给 `方源`）；② 前一分句已出现未建表具名主语（如 `贾金生的脸上……他背部一挺`）时直接放弃消解；③ 对侧旁白已触发显式冲突（`!front.conflict` / `!back.conflict`，如 `陌生人说道：“……”他拍了拍桌子`）时禁止代词劫持。不引入 `gap=3` 放宽跨度或无约束向后看 1 段（章节原型消融实测已证实二者在路人喊话、评论区弹幕与新人入场处会引入明显硬错配）。
+- **纯旁白段主语承接与带三重守卫的 `他/她` 性别感知代词消解**：在 `UnattributedPolicy.INHERIT` 下，纯旁白段提取末句唯一显著行动主语供紧随其后的裸引语承接（连续 2 段纯旁白、章标题、弹幕/群像线索或 `走进一位少年` 等未知新人入场线索自动重置）；裸引语连续沿用保持简洁规则（只沿用 `last` + 开头呼语排除，上限 6 轮）。当相邻旁白或纯旁白段无已知具名角色、仅出现单数主语 `他/她` 时，结合角色偏好与 `GenderHintBuiltin` 性别提示在内存 `lastMale`/`lastFemale`/`lastActor` 间消解，并加三重守卫防止误绑：① 排除本句处于宾语位的已知角色（如 `他瞪向方源` 绝不归给 `方源`）；② 前一分句已出现未建表具名主语（如 `贾金生的脸上……他背部一挺`）时直接放弃消解；③ 对侧旁白已触发显式冲突（`!front.conflict` / `!back.conflict`，如 `陌生人说道：“……”他拍了拍桌子`）时禁止代词劫持。不引入 `gap=3` 放宽跨度或无约束向后看 1 段（章节原型消融实测已证实二者在路人喊话、评论区弹幕与新人入场处会引入明显硬错配）。
 - **三入口纯内存短时会话记忆**：新增 [DialogueSessionMemory.kt](../../../../app/src/main/java/app/noveltts/domain/DialogueSessionMemory.kt) 与 `DialogueCarryover`（仅保存角色 ID 指针与计数，约 120 字节，**不落盘、不存任何小说原文**），经 `RuleWork` / `RuleWire` 白名单安全透传 `:rules` 子进程并由 `TextPipelineResult.nextCarryover` 回传。
 - `NovelTtsService`（作用域 `system`）与 `ForwardServer`（作用域 `http`）在 `INHERIT` 策略下读取并仅在交付成功后提交记忆（含同步自动转正后的新 `book.revision`）；90 秒空闲 TTL 自动过期，切书、角色配置变化或系统 TTS `onStop()` 立即清空；试听、工作台预览与草稿测试完全绕过。
 
 ## Existing decisions
+
+- **后续扩展（已实施）**：[基于仓库内置规则的可编辑说话人识别词表](../feature/2026-12-13-editable-speaker-cues.md)在保留本篇既有五类内置词表基座的前提下，以轻量增量叠层（Base + Overlay）开放用户补充、方案切换、一键还原与实时试测。
+- **后续修正（已实施）**：[中文「他 / 她」代词归属词界修复与优先级收紧](2026-12-13-chinese-pronoun-attribution-and-voice-hints.md)已修复 `pronounCue` 复合词/繁体复数/合说漏拦、同段前句主语承接与近邻未指定主语优先级倒置问题，同时保留男女对话性别消解。
 
 - **部分取代并互链**：[按书收集人物候选](../feature/2026-12-01-book-character-candidates.md) — 保留其按书独立开关、成功后记录、版本乐观校验、忽略列表与 `book-roles.json` schema 1 兼容边界；本篇取代其旧的纯黑名单提取与单次直通自动加入逻辑。
 - **部分取代并互链**：[统一三入口旁白并明确书籍与全局角色职责边界](2026-12-02-voice-and-role-rule-boundaries.md) — 保留 `autoAdoptCharacters` 开关职责、声音池重配与回落不改绑约束；本篇将自动加入细化为两阶段分级证据转正。

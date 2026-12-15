@@ -57,10 +57,10 @@
 
 ### Compose 与交互
 
-- 工作台与迷你播放条共用 `ReadingControls`；`stopPreview` 不清除暂停的整篇朗读会话。
+- 朗读页与迷你播放条共用 `ReadingControls`；`stopPreview` 不清除暂停的整篇朗读会话。
 - 全局调节与分来源语速滑块拖动更新局部草稿、松手持久化；「撤销清空」仅留当前页面内存。
-- 详情返回栈由 `PageNavigation` 在 `MainUiState` 统一维护，侧栏动画期间优先拦截返回键关闭。
-- 底部弹层统一使用 `AppModalBottomSheet`；沿用 `AppIconGlyph` 线性图标与 ≥ 48 dp 触控热区。
+- 详情返回栈由 `PageNavigation` 在 `MainUiState` 统一维护（无左侧抽屉）；语音包音色、声音池、忽略池与诊断日志均走单顶栏推送页，普通跨页状态由 `SaveableStateProvider` 与 `rememberSaveable` 保持。在线服务和音色编辑当前由 `OnlineServicesViewModel` 草稿驱动，回归需单独检查页内返回。Key 明文不进入可保存状态。
+- 底部轻弹层统一使用 `AppModalBottomSheet`（保留顶部/水平安全区外置测量不变量）；沿用 `InsetGroupedSection`、`AppIconGlyph` 线性图标与 ≥ 48 dp 触控热区。
 
 ## 文档与决策笔记检查
 
