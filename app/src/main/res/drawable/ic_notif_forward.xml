@@ -1,0 +1,34 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- HTTP 语音转发单色通知图标：双侧声波信号 + 中心实心节点 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M12,10 A2,2 0 1 0 12,14 A2,2 0 1 0 12,10 Z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.9"
+        android:strokeLineCap="round"
+        android:pathData="M8.2,8.2 A5.4,5.4 0 0 0 8.2,15.8" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.9"
+        android:strokeLineCap="round"
+        android:pathData="M15.8,8.2 A5.4,5.4 0 0 1 15.8,15.8" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.9"
+        android:strokeLineCap="round"
+        android:pathData="M5.2,5.6 A9.2,9.2 0 0 0 5.2,18.4" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.9"
+        android:strokeLineCap="round"
+        android:pathData="M18.8,5.6 A9.2,9.2 0 0 1 18.8,18.4" />
+</vector>

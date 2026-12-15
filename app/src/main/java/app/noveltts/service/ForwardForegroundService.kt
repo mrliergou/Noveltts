@@ -8,8 +8,14 @@ import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.os.SystemClock
 import app.noveltts.MainActivity
+import app.noveltts.R
+import app.noveltts.audio.BgmCoordinator
+import app.noveltts.audio.IndependentBgm
 import app.noveltts.data.settings.SettingsStore
 import app.noveltts.engine.DiagnosticsLog
 import app.noveltts.forward.ForwardController
@@ -27,72 +33,162 @@ import kotlinx.coroutines.sync.withLock
 class ForwardForegroundService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val commandsLock = Mutex()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val throttle = NotificationThrottle(minIntervalMs = 380L)
+    private var pendingNotify = false
+    private var lastRendered: FormattedNotification? = null
     private lateinit var server: ForwardServer
+    private var pendingCommands = 0
+    private var lastStartId = 0
+    private var destroyed = false
+    private val music get() = BgmCoordinator.state.value.independent
+    private var foregroundMusic = IndependentBgm.OFF
+
+    private val notifyRunnable = Runnable {
+        pendingNotify = false
+        val runtime = ForwardController.state.value
+        if (destroyed || (!runtime.running && !runtime.applying && !music.active)) return@Runnable
+        val formatted = currentFormattedNotification()
+        if (formatted == lastRendered) return@Runnable
+        val manager = getSystemService(NotificationManager::class.java) ?: return@Runnable
+        lastRendered = formatted
+        throttle.markEmitted(SystemClock.elapsedRealtime())
+        runCatching { manager.notify(NOTIFICATION_ID, buildNotification(formatted)) }
+    }
+
     override fun onCreate() {
         super.onCreate()
         val manager = getSystemService(NotificationManager::class.java)
-        manager.createNotificationChannel(NotificationChannel(CHANNEL, "HTTP 语音转发", NotificationManager.IMPORTANCE_LOW))
-        promote()
+        manager.createNotificationChannel(
+            NotificationChannel(CHANNEL, "HTTP 转发与背景音乐", NotificationManager.IMPORTANCE_LOW).apply {
+                description = "转发监听、语音合成和独立播放状态。"
+                setShowBadge(false)
+            },
+        )
         app.noveltts.data.backup.ConfigurationRecovery.recover(this)
         DiagnosticsLog.attachStore(filesDir)
         DiagnosticsLog.restoreRecent()
-        server = ForwardServer(this)
+        server = ForwardServer(this) { scheduleNotificationUpdate(immediate = false) }
+        scope.launch(Dispatchers.Main) {
+            BgmCoordinator.state.collect { state ->
+                val mode = state.independent
+                if (mode != foregroundMusic) {
+                    syncOwners()
+                } else if (mode.active) {
+                    scheduleNotificationUpdate(immediate = true)
+                }
+            }
+        }
         scope.launch {
             while (true) {
                 delay(1000)
                 commandsLock.withLock {
                     val current = ForwardController.state.value
                     if (current.running && !current.applying) {
-                        ForwardController.publish(current.copy(running = server.isRunning,
-                            error = server.lastError, activeRequests = server.activeRequests, queuedRequests = server.queuedRequests))
-                        if (!server.isRunning) { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf() }
+                        ForwardController.publish(
+                            current.copy(
+                                running = server.isRunning,
+                                error = server.lastError,
+                                activeRequests = server.activeRequests,
+                                queuedRequests = server.queuedRequests,
+                            ),
+                        )
+                        if (!server.isRunning) {
+                            mainHandler.post { syncOwners() }
+                        } else {
+                            scheduleNotificationUpdate(immediate = false)
+                        }
                     }
                 }
             }
         }
     }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
+        val action = intent?.action
+        if (action == ACTION_PLAY_BGM || action == ACTION_PAUSE_BGM || action == ACTION_RESUME_BGM || action == ACTION_END_BGM) {
+            when {
+                action == ACTION_PLAY_BGM -> BgmCoordinator.setIndependent(this, IndependentBgm.PLAYING)
+                !music.active -> Unit
+                action == ACTION_END_BGM -> BgmCoordinator.setIndependent(this, IndependentBgm.OFF)
+                action == ACTION_PAUSE_BGM -> BgmCoordinator.setIndependent(this, IndependentBgm.PAUSED)
+                else -> BgmCoordinator.setIndependent(this, IndependentBgm.PLAYING)
+            }
+            if (music.active || server.isRunning) {
+                promote()
+            } else {
+                // 过期的通知动作也必须先满足 startForegroundService 的启动约定。
+                if (lastRendered == null) promote()
+                syncOwners()
+            }
+            return START_NOT_STICKY
+        }
         promote()
         val commandId = intent?.getStringExtra(EXTRA_COMMAND)
         val command = ForwardController.take(commandId)
-            .also { if (commandId != null && it == null) {
-                if (!server.isRunning) { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(startId) }
-                return START_NOT_STICKY
-            } }
-            ?: ForwardController.Command(ForwardController.configured(this).let {
-                if (intent?.action == ACTION_STOP) it.copy(enabled = false) else it
-            }, persist = intent?.action == ACTION_STOP)
+            .also {
+                if (commandId != null && it == null) {
+                    syncOwners()
+                    return START_NOT_STICKY
+                }
+            }
+            ?: ForwardController.Command(
+                ForwardController.configured(this).let {
+                    if (intent?.action == ACTION_STOP) it.copy(enabled = false) else it
+                },
+                persist = intent?.action == ACTION_STOP,
+            )
+        pendingCommands++
         scope.launch {
             try {
                 commandsLock.withLock {
-                    command.lock.withLock commandLock@ {
-                    if (command.cancelled) {
-                        if (!server.isRunning) { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(startId) }
-                        return@commandLock
-                    }
-                    val previous = server.runningConfig
-                    val result = runCatching {
-                        val config = command.config
-                        config.validationError()?.let { error(it) }
-                        if (config.enabled) check(server.start(config)) { server.lastError ?: "服务未开始监听" }
-                        else server.stop()
-                        if (command.persist) SettingsStore(this@ForwardForegroundService).commitForward(config)
-                        ForwardRuntimeState(config.enabled, server.isRunning, false, host = config.host, port = config.port)
-                    }
-                    if (result.isFailure) {
-                        val message = result.exceptionOrNull()?.message ?: "配置应用失败"
-                        if (previous != null) server.start(previous) else server.stop()
-                        ForwardController.publish(ForwardRuntimeState(command.config.enabled, server.isRunning,
-                            error = message, host = previous?.host.orEmpty(), port = previous?.port ?: 0))
-                    } else ForwardController.publish(result.getOrThrow())
-                    command.result.complete(result)
-                    if (!server.isRunning) {
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                        stopSelf(startId)
-                    } else promote()
+                    command.lock.withLock commandLock@{
+                        if (command.cancelled) {
+                            return@commandLock
+                        }
+                        val previous = server.runningConfig
+                        val wasRunning = server.isRunning
+                        val result = runCatching {
+                            val config = command.config
+                            config.validationError()?.let { error(it) }
+                            if (config.enabled) check(server.start(config)) { server.lastError ?: "服务未开始监听" }
+                            else server.stop()
+                            if (command.persist) SettingsStore(this@ForwardForegroundService).commitForward(config)
+                            ForwardRuntimeState(config.enabled, server.isRunning, false, host = config.host, port = config.port)
+                        }
+                        if (result.isFailure) {
+                            val message = result.exceptionOrNull()?.message ?: "配置应用失败"
+                            if (previous != null) server.start(previous) else server.stop()
+                            ForwardController.publish(
+                                ForwardRuntimeState(
+                                    command.config.enabled,
+                                    server.isRunning,
+                                    error = message,
+                                    host = previous?.host.orEmpty(),
+                                    port = previous?.port ?: 0,
+                                ),
+                            )
+                        } else {
+                            val stopMusic = shouldEndIndependentBgm(
+                                wasRunning = wasRunning,
+                                enabled = command.config.enabled,
+                                persist = command.persist,
+                                linked = SettingsStore(this@ForwardForegroundService).bgmStopWithForward,
+                            )
+                            if (stopMusic) {
+                                BgmCoordinator.setIndependent(this@ForwardForegroundService, IndependentBgm.OFF)
+                            }
+                            ForwardController.publish(result.getOrThrow())
+                        }
+                        command.result.complete(result)
                     }
                 }
             } finally {
+                mainHandler.post {
+                    pendingCommands--
+                    syncOwners()
+                }
                 if (!command.result.isCompleted) {
                     command.result.complete(Result.failure(IllegalStateException("转发服务已停止")))
                 }
@@ -100,32 +196,181 @@ class ForwardForegroundService : Service() {
         }
         return START_NOT_STICKY
     }
+
     override fun onBind(intent: Intent?): IBinder? = null
+
+    // 主线程统一判定，停止监听不能带走仍在独立播放的歌单，反之亦然。
+    private fun syncOwners() {
+        if (destroyed || pendingCommands > 0) return
+        if (server.isRunning || music.active) {
+            promote()
+        } else if (stopSelfResult(lastStartId)) {
+            foregroundMusic = IndependentBgm.OFF
+            cancelPendingNotify()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        }
+    }
+
     override fun onDestroy() {
+        destroyed = true
+        cancelPendingNotify()
         scope.cancel()
+        if (music.active) BgmCoordinator.setIndependent(this, IndependentBgm.OFF)
         if (::server.isInitialized) server.shutdown()
-        ForwardController.publish(ForwardController.state.value.copy(running = false, applying = false,
-            activeRequests = 0, queuedRequests = 0))
+        ForwardController.publish(
+            ForwardController.state.value.copy(
+                running = false,
+                applying = false,
+                activeRequests = 0,
+                queuedRequests = 0,
+            ),
+        )
         super.onDestroy()
     }
-    private fun promote() {
-        val open = PendingIntent.getActivity(this, 2, Intent(this, MainActivity::class.java)
-            .putExtra("open", "external"), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        val stop = PendingIntent.getForegroundService(this, 3, Intent(this, ForwardForegroundService::class.java)
-            .setAction(ACTION_STOP), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        val runtime = ForwardController.state.value
-        val notification = Notification.Builder(this, CHANNEL).setSmallIcon(android.R.drawable.ic_media_play)
-            .setContentTitle("NovelTTS HTTP 转发")
-            .setContentText(if (runtime.running) "监听 ${runtime.host}:${runtime.port}" else "正在应用监听配置")
-            .setContentIntent(open).addAction(Notification.Action.Builder(null, "停止转发", stop).build())
-            .setOngoing(true).setShowWhen(false).build()
-        if (Build.VERSION.SDK_INT >= 34) startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        else startForeground(NOTIFICATION_ID, notification)
+
+    private fun scheduleNotificationUpdate(immediate: Boolean) {
+        mainHandler.post {
+            val runtime = ForwardController.state.value
+            if (destroyed || (!runtime.running && !runtime.applying && !music.active)) return@post
+            val delay = throttle.delayBeforeEmit(SystemClock.elapsedRealtime(), immediate)
+            if (delay <= 0L) {
+                mainHandler.removeCallbacks(notifyRunnable)
+                pendingNotify = false
+                notifyRunnable.run()
+            } else if (!pendingNotify) {
+                pendingNotify = true
+                mainHandler.postDelayed(notifyRunnable, delay)
+            }
+        }
     }
+
+    private fun cancelPendingNotify() {
+        mainHandler.removeCallbacks(notifyRunnable)
+        pendingNotify = false
+        lastRendered = null
+        throttle.reset()
+    }
+
+    private fun currentFormattedNotification(): FormattedNotification {
+        val runtime = ForwardController.state.value
+        val active = if (::server.isInitialized) server.activeRequests else runtime.activeRequests
+        val queued = if (::server.isInitialized) server.queuedRequests else runtime.queuedRequests
+        val activity = if (::server.isInitialized) server.activitySnapshot() else null
+        return NotificationFormatter.formatForward(
+            snapshot = ForwardNotificationSnapshot(
+                host = runtime.host,
+                port = runtime.port,
+                running = runtime.running,
+                applying = runtime.applying,
+                activeRequests = active,
+                queuedRequests = queued,
+                speaker = activity?.speaker.orEmpty(),
+                voiceName = activity?.voiceName.orEmpty(),
+                sentence = activity?.sentence.orEmpty(),
+                music = BgmCoordinator.state.value,
+                lastActiveAtMs = activity?.lastActiveAtMs ?: 0L,
+            ),
+            nowMs = System.currentTimeMillis(),
+        )
+    }
+
+    private fun buildNotification(formatted: FormattedNotification): Notification {
+        val openSettings = PendingIntent.getActivity(
+            this,
+            REQ_OPEN_FORWARD,
+            Intent(this, MainActivity::class.java).putExtra("open", if (music.active) "bgm" else "external"),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val openRoles = PendingIntent.getActivity(
+            this,
+            REQ_OPEN_ROLES,
+            Intent(this, MainActivity::class.java).putExtra("open", "books"),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val stop = PendingIntent.getForegroundService(
+            this,
+            REQ_STOP_FORWARD,
+            Intent(this, ForwardForegroundService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val publicVersion = Notification.Builder(this, CHANNEL)
+            .setSmallIcon(R.drawable.ic_notif_forward)
+            .setContentTitle(formatted.publicTitle)
+            .setContentText(formatted.publicText)
+            .setOngoing(true)
+            .setShowWhen(false)
+            .setOnlyAlertOnce(true)
+            .build()
+
+        val builder = Notification.Builder(this, CHANNEL)
+            .setSmallIcon(R.drawable.ic_notif_forward)
+            .setContentTitle(formatted.title)
+            .setContentText(formatted.text)
+            .setContentIntent(openSettings)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicVersion)
+            .setOngoing(true)
+            .setShowWhen(false)
+            .setOnlyAlertOnce(true)
+        val mode = music
+        if (mode.active) {
+            val paused = mode == IndependentBgm.PAUSED
+            builder.addAction(musicAction(if (paused) "继续音乐" else "暂停音乐", if (paused) ACTION_RESUME_BGM else ACTION_PAUSE_BGM))
+            builder.addAction(musicAction("结束独立播放", ACTION_END_BGM))
+        } else {
+            builder.addAction(Notification.Action.Builder(null, "角色规则", openRoles).build())
+        }
+        if (ForwardController.state.value.running) {
+            builder.addAction(Notification.Action.Builder(null, "停止转发", stop).build())
+        }
+        formatted.subText?.let { builder.setSubText(it) }
+        formatted.bigText?.let { builder.setStyle(Notification.BigTextStyle().bigText(it)) }
+        return builder.build()
+    }
+
+    private fun musicAction(label: String, action: String): Notification.Action {
+        val pending = PendingIntent.getForegroundService(
+            this, REQ_MUSIC, Intent(this, ForwardForegroundService::class.java).setAction(action),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        return Notification.Action.Builder(null, label, pending).build()
+    }
+
+    private fun promote() {
+        foregroundMusic = music
+        val formatted = currentFormattedNotification()
+        lastRendered = formatted
+        throttle.markEmitted(SystemClock.elapsedRealtime())
+        val notification = buildNotification(formatted)
+        if (Build.VERSION.SDK_INT >= 34) {
+            val forwarding = server.isRunning || ForwardController.state.value.applying || !foregroundMusic.active
+            val media = if (foregroundMusic.active) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0
+            val forward = if (forwarding) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0
+            startForeground(NOTIFICATION_ID, notification, media or forward)
+        } else if (Build.VERSION.SDK_INT >= 29 && foregroundMusic.active) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
     companion object {
         const val EXTRA_COMMAND = "command"
+        const val ACTION_PLAY_BGM = "app.noveltts.action.PLAY_BGM"
+        private const val ACTION_PAUSE_BGM = "app.noveltts.action.PAUSE_BGM"
+        private const val ACTION_RESUME_BGM = "app.noveltts.action.RESUME_BGM"
+        private const val ACTION_END_BGM = "app.noveltts.action.END_BGM"
+        private const val REQ_MUSIC = 5
         private const val ACTION_STOP = "app.noveltts.action.STOP_FORWARD"
         private const val CHANNEL = "forward"
         private const val NOTIFICATION_ID = 1002
+        private const val REQ_OPEN_FORWARD = 2
+        private const val REQ_STOP_FORWARD = 3
+        private const val REQ_OPEN_ROLES = 4
     }
 }
+
+/** 只在命令已成功提交时调用。未监听时保存端口不属于关闭转发。 */
+internal fun shouldEndIndependentBgm(wasRunning: Boolean, enabled: Boolean, persist: Boolean, linked: Boolean) =
+    wasRunning && !enabled && persist && linked

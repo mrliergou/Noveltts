@@ -150,6 +150,7 @@ class NovelTtsService : TextToSpeechService() {
         if (generation != stopGeneration.get()) session.stop()
         var lease: AutoCloseable? = null
         var completedBook: app.noveltts.domain.BookRoleProfile? = null
+        var completedCues: app.noveltts.domain.CueProfile? = null
         var completedRolesDigest = ""
         var completedCarryover: app.noveltts.domain.DialogueCarryover? = null
         var completedPolicy = app.noveltts.domain.UnattributedPolicy.DEFAULT
@@ -158,8 +159,9 @@ class NovelTtsService : TextToSpeechService() {
         var firstDelivered = false
         try {
             try {
-                lease = prepareRequest(request, session, generation, requestId) { book, rolesDigest, carryover, policy ->
-                    completedBook = book
+                lease = prepareRequest(request, session, generation, requestId) { snapshot, rolesDigest, carryover, policy ->
+                    completedBook = snapshot.book
+                    completedCues = snapshot.cues
                     completedRolesDigest = rolesDigest
                     completedCarryover = carryover
                     completedPolicy = policy
@@ -201,7 +203,7 @@ class NovelTtsService : TextToSpeechService() {
                     val usable = descriptors().filter { it.usable }.associate { it.systemName to it.gender }
                     val hints = runCatching { rules.loadGenderHints() }.getOrDefault(app.noveltts.domain.GenderHintSet())
                     val globalNames = runCatching { app.noveltts.domain.RoleAliases.activeGlobalNames(rules.loadRoles()) }.getOrDefault(emptySet())
-                    books.recordCompletedCandidates(completedBook, request.charSequenceText?.toString().orEmpty(), usable.keys, usable, hints, globalNames)?.activeBook
+                    books.recordCompletedCandidates(completedBook, request.charSequenceText?.toString().orEmpty(), usable.keys, usable, hints, globalNames, completedCues)?.activeBook
                 } else null
                 val effectiveBook = updatedBook?.takeIf { it.id == completedBook?.id } ?: completedBook
                 if (completedPolicy == app.noveltts.domain.UnattributedPolicy.INHERIT) {
@@ -227,7 +229,7 @@ class NovelTtsService : TextToSpeechService() {
     }
 
     private fun prepareRequest(request: SynthesisRequest, session: SynthesisCallbackPump, generation: Long, requestId: String,
-        onPrepared: (app.noveltts.domain.BookRoleProfile?, String, app.noveltts.domain.DialogueCarryover?, app.noveltts.domain.UnattributedPolicy) -> Unit): AutoCloseable? {
+        onPrepared: (SynthesisPlanBuilder.Snapshot, String, app.noveltts.domain.DialogueCarryover?, app.noveltts.domain.UnattributedPolicy) -> Unit): AutoCloseable? {
         val text = request.charSequenceText?.toString().orEmpty()
         if (text.isBlank()) { session.onComplete(); return null }
         val rate = (request.speechRate / 100f).coerceIn(0.25f, 4f)
@@ -247,9 +249,11 @@ class NovelTtsService : TextToSpeechService() {
                 ?: descriptors.firstOrNull { it.usable }
             val dialogue = descriptors.firstOrNull { it.systemName == config.dialogueVoice && it.usable } ?: narrator
             val loadedRoles = rules.loadRoles()
-            val activeBook = books.prepare(descriptors.filter { it.usable }.mapTo(HashSet()) { it.systemName },
-                descriptors.associate { it.systemName to it.gender }, rules.loadGenderHints()).activeBook
-            val rolesDigest = app.noveltts.domain.DialogueSessionMemory.rolesDigest(loadedRoles)
+            val library = books.prepare(descriptors.filter { it.usable }.mapTo(HashSet()) { it.systemName },
+                descriptors.associate { it.systemName to it.gender }, rules.loadGenderHints())
+            val activeBook = library.activeBook
+            val cues = library.cues?.active
+            val rolesDigest = app.noveltts.domain.DialogueSessionMemory.rolesDigest(loadedRoles, cues)
             val carryover = if (config.unattributedPolicy == app.noveltts.domain.UnattributedPolicy.INHERIT) {
                 app.noveltts.domain.DialogueSessionMemory.peek(
                     scope = "system",
@@ -261,7 +265,7 @@ class NovelTtsService : TextToSpeechService() {
             Triple(SynthesisPlanBuilder.Snapshot(text,
                 config.builtInRoles.withVoices(narrator?.systemName, dialogue?.systemName),
                 loadedRoles, rules.loadReplacements(), config.punctuationFilter, descriptors,
-                config.maxSegmentChars, config.unattributedPolicy, activeBook, carryover), config, rolesDigest)
+                config.maxSegmentChars, config.unattributedPolicy, activeBook, carryover, cues), config, rolesDigest)
         }
         val (snapshot, config, rolesDigest) = prepared
         val plan = snapshot.build()
@@ -285,14 +289,53 @@ class NovelTtsService : TextToSpeechService() {
             )
         }
         app.noveltts.audio.BgmCoordinator.onSystemTtsRequestStart(this, generation)
-        onPrepared(snapshot.book, rolesDigest, plan.pipeline.nextCarryover, config.unattributedPolicy)
+        onPrepared(snapshot, rolesDigest, plan.pipeline.nextCarryover, config.unattributedPolicy)
         dependencies.configureSynthesizer(config)
-        val lease = PlaybackSession.open(this, plan.segments.any { it.voice.isOnline || it.standbyVoice?.isOnline == true }) {
-            session.fail(TextToSpeech.ERROR_SERVICE)
+        val ruleName = snapshot.book?.name.orEmpty()
+        fun isBgmCompanionActive(): Boolean {
+            val bgm = app.noveltts.audio.BgmCoordinator.state.value
+            return settings.bgmEnabled && bgm.isPlaying && !bgm.isPreview
         }
+        fun systemNotification(
+            planned: app.noveltts.engine.PlannedSegment,
+            voiceName: String = planned.voice.displayName,
+            fallbackReason: String? = planned.segment.fallbackReason,
+        ): PlaybackNotificationState = PlaybackNotificationState(
+            source = PlaybackNotificationSource.SYSTEM_TTS,
+            speaker = planned.segment.roleName?.takeIf { it.isNotBlank() }
+                ?: if (planned.segment.isDialogue) "默认对话" else "旁白",
+            voiceName = voiceName,
+            sentence = planned.segment.text,
+            ruleName = ruleName,
+            bgmActive = isBgmCompanionActive(),
+            fallbackReason = fallbackReason,
+        )
+        val lease = PlaybackSession.open(
+            context = this,
+            requiresNetwork = plan.segments.any { it.voice.isOnline || it.standbyVoice?.isOnline == true },
+            controls = PlaybackSession.Controls(onStop = { session.fail(TextToSpeech.ERROR_SERVICE) }),
+            mediaToken = null,
+            initialNotification = systemNotification(plan.segments.first()),
+        )
         try {
             session.attach(synthesizer.synthesize(plan.segments, rate, pitch, volume,
                 session, options = config.options, requestId = requestId,
+                onProgress = { index, _, _ ->
+                    plan.segments.getOrNull(index)?.let { lease.update(systemNotification(it)) }
+                },
+                onPlayback = object : app.noveltts.engine.SegmentPlaybackListener {
+                    override fun onVoiceSelected(
+                        index: Int,
+                        voice: VoiceDescriptor,
+                        fallbackReason: String?,
+                    ) {
+                        plan.segments.getOrNull(index)?.let {
+                            lease.update(systemNotification(it, voice.displayName, fallbackReason))
+                        }
+                    }
+                    override fun onPlaybackStart(index: Int) = Unit
+                    override fun onPlaybackComplete(index: Int) = Unit
+                },
                 lookahead = plan.segments.any { it.voice.isOnline || it.standbyVoice?.isOnline == true },
                 maxBatchChars = config.maxSegmentChars))
         } catch (error: Exception) {

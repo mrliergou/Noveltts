@@ -7,6 +7,7 @@ import android.content.IntentFilter
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.os.Build
@@ -60,6 +61,22 @@ internal class PlaybackAudioPolicy(context: Context, private val pause: () -> Un
                 pause()
             }
         }
+    }
+
+    val sessionToken: MediaSession.Token
+        get() = session.sessionToken
+
+    /** 仅向锁屏/蓝牙同步角色、音色与规则进度，绝不暴露小说正文台词。 */
+    fun updateMetadata(title: String, subtitle: String, album: String = "") {
+        session.setMetadata(
+            MediaMetadata.Builder()
+                .putString(MediaMetadata.METADATA_KEY_TITLE, title.ifBlank { "NovelTTS" })
+                .putString(MediaMetadata.METADATA_KEY_ARTIST, subtitle.ifBlank { "正在朗读" })
+                .apply {
+                    if (album.isNotBlank()) putString(MediaMetadata.METADATA_KEY_ALBUM, album)
+                }
+                .build(),
+        )
     }
 
     fun start(): Boolean {

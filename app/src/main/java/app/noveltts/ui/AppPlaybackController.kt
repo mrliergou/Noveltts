@@ -24,6 +24,9 @@ import app.noveltts.domain.PipelineSegment
 import app.noveltts.engine.RetryPolicy
 import app.noveltts.engine.PlannedSegment
 import app.noveltts.engine.SegmentPlaybackListener
+import app.noveltts.service.NotificationFormatter
+import app.noveltts.service.PlaybackNotificationSource
+import app.noveltts.service.PlaybackNotificationState
 import app.noveltts.service.PlaybackSession
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicBoolean
@@ -54,7 +57,7 @@ internal class AppPlaybackController(
     @Volatile private var playbackHandle: SynthesisHandle? = null
     private var audioTrack: AudioTrack? = null
     private val playbackGeneration = AtomicLong()
-    private var playbackLease: AutoCloseable? = null
+    private var playbackLease: PlaybackSession.Lease? = null
     @Volatile private var readingIndex = 0
     @Volatile private var hasReadingSnapshot = false
     private data class ReadingSession(val state: ReadingRequest, val segments: List<PlannedSegment>, val restoredIndex: Int = 0)
@@ -106,7 +109,7 @@ internal class AppPlaybackController(
                     bookRepository.prepare(it.keys, it, rulesRepository.loadGenderHints())
                 }
                 onBooksLoaded(books)
-                state.copy(book = books.activeBook, booksLoadError = null)
+                state.copy(book = books.activeBook, cues = books.cues?.active, booksLoadError = null)
             } } }
             val result = withContext(Dispatchers.Default) { snapshot.mapCatching { buildPlan(it) } }
             if (generation != playbackGeneration.get()) return@launch
@@ -203,15 +206,75 @@ internal class AppPlaybackController(
         if (playbackState.cacheEnabled) {
             scope.launch(Dispatchers.IO) { synthesizer.evictCacheIfNeeded() }
         }
-        playbackLease = PlaybackSession.open(application, segments.any { it.voice.isOnline || it.standbyVoice?.isOnline == true }) {
-            if (generation == playbackGeneration.get()) stop()
+        val ruleName = playbackState.book?.name.orEmpty()
+        val bgmActive = !isPreview && _uiState.value.bgmEnabled && _uiState.value.bgmTracks.isNotEmpty()
+        fun segmentSpeaker(planned: PlannedSegment): String =
+            planned.segment.roleName?.takeIf { it.isNotBlank() }
+                ?: if (planned.segment.isDialogue) "默认对话" else "旁白"
+        fun buildNotification(
+            planned: PlannedSegment,
+            voice: VoiceDescriptor,
+            globalIndex: Int,
+            fallbackReason: String?,
+            isPreparing: Boolean,
+        ): PlaybackNotificationState = PlaybackNotificationState(
+            source = if (isPreview) PlaybackNotificationSource.APP_PREVIEW else PlaybackNotificationSource.APP_READING,
+            speaker = segmentSpeaker(planned),
+            voiceName = voice.displayName,
+            sentence = planned.segment.text,
+            ruleName = ruleName,
+            segmentIndex = if (isPreview) -1 else globalIndex,
+            totalSegments = total,
+            isPaused = false,
+            isPreparing = isPreparing,
+            bgmActive = bgmActive,
+            fallbackReason = fallbackReason,
+            canSkipPrevious = !isPreview && globalIndex > 0,
+            canSkipNext = !isPreview && globalIndex < total - 1,
+        )
+        fun syncMediaMetadata(notification: PlaybackNotificationState) {
+            if (isPreview) return
+            val label = NotificationFormatter.speakerVoiceLabel(notification.speaker, notification.voiceName)
+            val progress = if (notification.totalSegments > 0 && notification.segmentIndex >= 0) {
+                "第 ${notification.segmentIndex + 1}/${notification.totalSegments} 段"
+            } else {
+                ""
+            }
+            val sub = listOf(notification.ruleName, progress).filter { it.isNotBlank() }.joinToString(" · ")
+            audioPolicy.updateMetadata(
+                title = label.ifBlank { "正在朗读" },
+                subtitle = sub.ifBlank { "NovelTTS" },
+                album = notification.ruleName,
+            )
         }
+        val firstSegment = segments.first()
+        val initialNotification = buildNotification(
+            planned = firstSegment,
+            voice = firstSegment.voice,
+            globalIndex = startIndex,
+            fallbackReason = firstSegment.segment.fallbackReason,
+            isPreparing = true,
+        )
+        playbackLease = PlaybackSession.open(
+            context = application,
+            requiresNetwork = segments.any { it.voice.isOnline || it.standbyVoice?.isOnline == true },
+            controls = PlaybackSession.Controls(
+                onStop = { if (generation == playbackGeneration.get()) stop() },
+                onPause = if (isPreview) null else ({ if (generation == playbackGeneration.get()) pause() }),
+                onResume = if (isPreview) null else ({ if (generation == playbackGeneration.get()) resume() }),
+                onPrevious = if (isPreview) null else ({ if (generation == playbackGeneration.get()) previousSegment() }),
+                onNext = if (isPreview) null else ({ if (generation == playbackGeneration.get()) nextSegment() }),
+            ),
+            mediaToken = if (isPreview) null else audioPolicy.sessionToken,
+            initialNotification = initialNotification,
+        )
         if (!audioPolicy.start()) {
             stopPlayback(updateState = false)
             _uiState.update { it.copy(isSpeaking = false, isPaused = !isPreview,
                 statusMessage = "暂时无法获得音频焦点，请稍后继续朗读") }
             return
         }
+        syncMediaMetadata(initialNotification)
         // 获取音频焦点后再启动背景音乐；单段/音色试听不启动朗读伴播。
         if (!isPreview) BgmCoordinator.setAppReading(application, true)
         val requestId = java.util.UUID.randomUUID().toString().take(8)
@@ -231,30 +294,55 @@ internal class AppPlaybackController(
             },
             onPlayback = object : SegmentPlaybackListener {
                 override fun onVoiceSelected(index: Int, voice: VoiceDescriptor, fallbackReason: String?) {
-                    updatePlaybackState(generation) { _uiState.update { it.copy(playbackVoiceName = voice.displayName,
-                        playbackIsDialogue = segments[index].segment.isDialogue, playbackFallbackReason = fallbackReason) } }
+                    updatePlaybackState(generation) {
+                        val planned = segments[index]
+                        _uiState.update { it.copy(playbackVoiceName = voice.displayName,
+                            playbackIsDialogue = planned.segment.isDialogue, playbackFallbackReason = fallbackReason) }
+                        val notif = buildNotification(planned, voice, startIndex + index, fallbackReason, isPreparing = false)
+                        playbackLease?.update(notif)
+                        syncMediaMetadata(notif)
+                    }
                 }
                 override fun onPlaybackStart(index: Int) {
                     onPlaybackRangeStart(index, index)
                 }
                 override fun onPlaybackRangeStart(firstIndex: Int, lastIndex: Int) {
                     updatePlaybackState(generation) {
-                    if (!isPreview) { readingIndex = startIndex + firstIndex; saveReadingIndex() }
-                    val range = if (firstIndex == lastIndex) "${startIndex + firstIndex + 1}"
-                        else "${startIndex + firstIndex + 1}–${startIndex + lastIndex + 1}"
-                    _uiState.update { it.copy(currentSegmentIndex = startIndex + firstIndex,
-                        statusMessage = if (isPreview) "正在播放试听 · ${it.playbackVoiceName}"
-                            else "正在播放第 $range/$total 段 · ${it.playbackVoiceName}") } }
+                        if (!isPreview) { readingIndex = startIndex + firstIndex; saveReadingIndex() }
+                        val range = if (firstIndex == lastIndex) "${startIndex + firstIndex + 1}"
+                            else "${startIndex + firstIndex + 1}–${startIndex + lastIndex + 1}"
+                        val planned = segments[firstIndex]
+                        _uiState.update { it.copy(currentSegmentIndex = startIndex + firstIndex,
+                            statusMessage = if (isPreview) "正在播放试听 · ${it.playbackVoiceName}"
+                                else "正在播放第 $range/$total 段 · ${it.playbackVoiceName}") }
+                        val currentState = _uiState.value
+                        val voiceName = currentState.playbackVoiceName.ifBlank { planned.voice.displayName }
+                        val notif = buildNotification(
+                            planned = planned,
+                            voice = planned.voice.copy(displayName = voiceName),
+                            globalIndex = startIndex + firstIndex,
+                            fallbackReason = currentState.playbackFallbackReason,
+                            isPreparing = false,
+                        )
+                        playbackLease?.update(notif)
+                        syncMediaMetadata(notif)
+                    }
                 }
                 override fun onPlaybackComplete(index: Int) {
                     runCatching { drainTrack(generation, writtenFrames.get()) }
                     updatePlaybackState(generation) {
-                    if (!isPreview) { readingIndex = (startIndex + index + 1).coerceAtMost(total - 1); saveReadingIndex() }
-                    _uiState.update { it.copy(completedSegments = startIndex + index + 1,
-                        // 下一段还没备好时如实显示在等合成；已备好的话紧接着的 onPlaybackStart 会覆盖它。
-                        statusMessage = if (!isPreview && index < segments.lastIndex)
-                            "正在合成第 ${startIndex + index + 2}/$total 段 · ${segments[index + 1].voice.displayName}"
-                            else it.statusMessage) } }
+                        if (!isPreview) { readingIndex = (startIndex + index + 1).coerceAtMost(total - 1); saveReadingIndex() }
+                        _uiState.update { it.copy(completedSegments = startIndex + index + 1,
+                            // 下一段还没备好时如实显示在等合成；已备好的话紧接着的 onPlaybackStart 会覆盖它。
+                            statusMessage = if (!isPreview && index < segments.lastIndex)
+                                "正在合成第 ${startIndex + index + 2}/$total 段 · ${segments[index + 1].voice.displayName}"
+                                else it.statusMessage) }
+                        if (!isPreview && index < segments.lastIndex) {
+                            val next = segments[index + 1]
+                            val notif = buildNotification(next, next.voice, startIndex + index + 1, next.segment.fallbackReason, isPreparing = true)
+                            playbackLease?.update(notif)
+                        }
+                    }
                 }
             },
             // 整篇朗读时提前备好下一段，段间不再等一次完整的在线合成；试听只有一段，用不上。
@@ -381,7 +469,7 @@ internal class AppPlaybackController(
                 val usableIds = usableBookVoices()
                 val hints = runCatching { rulesRepository.loadGenderHints() }.getOrDefault(app.noveltts.domain.GenderHintSet())
                 val globalNames = runCatching { app.noveltts.domain.RoleAliases.activeGlobalNames(rulesRepository.loadRoles()) }.getOrDefault(emptySet())
-                bookRepository.recordCompletedCandidates(completedReading.book, completedReading.text, usableIds.keys, usableIds, hints, globalNames)
+                bookRepository.recordCompletedCandidates(completedReading.book, completedReading.text, usableIds.keys, usableIds, hints, globalNames, completedReading.cues)
                 rulesRepository.withConfigurationLock {
                     runCatching { bookRepository.load() }.onSuccess { library -> onBooksLoaded(library) }
                 }

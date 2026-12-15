@@ -17,6 +17,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import app.noveltts.audio.BgmCoordinator
+import app.noveltts.audio.IndependentBgm
+import app.noveltts.service.ForwardForegroundService
 import app.noveltts.audio.BgmSafHelper
 import app.noveltts.data.config.BgmPlayMode
 import app.noveltts.data.config.BgmPlaylist
@@ -525,6 +527,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     cacheEnabled = settings.cacheEnabled,
                     cacheMaxMb = settings.cacheMaxMb,
                     bgmEnabled = settings.bgmEnabled,
+                    bgmStopWithForward = settings.bgmStopWithForward,
+                    bgmRememberPosition = settings.bgmRememberPosition,
                     bgmVolume = settings.bgmVolume,
                     bgmPlayMode = BgmPlayMode.fromStorage(settings.bgmPlayMode),
                     bgmTracks = bgmPlaylist.tracks,
@@ -766,6 +770,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) { synthesizer.configureCache(settings.cacheEnabled, settings.cacheMaxMb) }
     }
 
+    fun setBgmRememberPosition(value: Boolean) {
+        saveBoolSetting(
+            value,
+            setter = { settings.bgmRememberPosition = it },
+            render = { state, v -> state.copy(bgmRememberPosition = v) },
+        )
+        syncBgmCoordinator()
+    }
+
+    fun setBgmStopWithForward(value: Boolean) = saveBoolSetting(
+        value,
+        setter = { settings.bgmStopWithForward = it },
+        render = { state, v -> state.copy(bgmStopWithForward = v) },
+    )
+
+    fun setIndependentBgm(enabled: Boolean) {
+        if (!enabled) {
+            BgmCoordinator.setIndependent(getApplication(), IndependentBgm.OFF)
+            return
+        }
+        val app = getApplication<Application>()
+        try {
+            app.startForegroundService(
+                Intent(app, ForwardForegroundService::class.java).setAction(ForwardForegroundService.ACTION_PLAY_BGM),
+            )
+        } catch (error: Exception) {
+            _uiState.update { it.copy(statusMessage = "独立播放启动失败：${error.message ?: "无法启动后台服务"}") }
+        }
+    }
+
     fun setBgmEnabled(enabled: Boolean) {
         saveBoolSetting(
             value = enabled,
@@ -926,7 +960,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val current = _uiState.value
         val updatedTracks = current.bgmTracks.map { if (it.id == trackId) it.copy(volumePercent = clamped) else it }
         _uiState.update { it.copy(bgmTracks = updatedTracks) }
-        BgmCoordinator.syncConfig(getApplication(), current.bgmEnabled, current.bgmVolume, current.bgmPlayMode, updatedTracks)
+        syncBgmCoordinator()
         viewModelScope.launch {
             bgmMutex.withLock {
                 val latest = _uiState.value
@@ -1020,12 +1054,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         BgmCoordinator.clearError()
-        BgmCoordinator.syncConfig(getApplication(), enabledNow, _uiState.value.bgmVolume, _uiState.value.bgmPlayMode, saved.tracks)
+        syncBgmCoordinator()
     }
 
     private fun syncBgmCoordinator() {
         val state = _uiState.value
-        BgmCoordinator.syncConfig(getApplication(), state.bgmEnabled, state.bgmVolume, state.bgmPlayMode, state.bgmTracks)
+        BgmCoordinator.syncConfig(
+            getApplication(), state.bgmEnabled, state.bgmVolume, state.bgmPlayMode,
+            state.bgmTracks, rememberPosition = state.bgmRememberPosition,
+        )
     }
 
     suspend fun applyForwardConfig(config: ForwardConfig): Result<String> {

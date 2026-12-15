@@ -166,6 +166,8 @@ data class MainUiState(
     val cacheEnabled: Boolean = SettingsStore.DEFAULT_CACHE_ENABLED,
     val cacheMaxMb: Int = SettingsStore.DEFAULT_CACHE_MAX_MB,
     val bgmEnabled: Boolean = SettingsStore.DEFAULT_BGM_ENABLED,
+    val bgmStopWithForward: Boolean = SettingsStore.DEFAULT_BGM_STOP_WITH_FORWARD,
+    val bgmRememberPosition: Boolean = SettingsStore.DEFAULT_BGM_REMEMBER_POSITION,
     val bgmVolume: Int = SettingsStore.DEFAULT_BGM_VOLUME,
     val bgmPlayMode: app.noveltts.data.config.BgmPlayMode = app.noveltts.data.config.BgmPlayMode.DEFAULT,
     val bgmTracks: List<app.noveltts.data.config.BgmTrack> = emptyList(),

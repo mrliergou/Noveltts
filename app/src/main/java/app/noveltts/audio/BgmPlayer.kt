@@ -23,11 +23,12 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 internal class BgmPlayer(
     context: Context,
-    private val onStarted: (BgmTrack) -> Unit = {},
-    private val onCompleted: (BgmTrack) -> Unit = {},
-    private val onError: (track: BgmTrack, permissionDenied: Boolean, message: String) -> Unit = { _, _, _ -> },
+    private val onStarted: (Long, BgmTrack) -> Unit,
+    private val onCompleted: (Long) -> Unit,
+    private val onError: (Long, Boolean, String) -> Unit,
 ) {
-    private enum class PlayerState { IDLE, PREPARING, PREPARED, STARTED }
+    private enum class PlayerState { IDLE, PREPARING, PREPARED, STARTED, PAUSED }
+    private enum class Target { PLAY, PAUSE, RELEASE }
 
     private val appContext: Context = context.applicationContext
     private val thread = HandlerThread(THREAD_NAME).apply { start() }
@@ -40,7 +41,26 @@ internal class BgmPlayer(
     private var globalVolumePercent: Int = 30
     private var looping: Boolean = false
 
-    fun play(track: BgmTrack, globalVolumePercent: Int, looping: Boolean) = runOnWorker {
+    private var generation = 0L
+    private var fade = BgmFade()
+    private var target = Target.RELEASE
+    private val fadeStep = object : Runnable {
+        override fun run() = withPlayerErrors {
+            val done = fade.step(up = target == Target.PLAY)
+            applyVolume()
+            if (!done) {
+                handler.postDelayed(this, 16L)
+            } else if (target == Target.PAUSE) {
+                player?.pause()
+                playerState = PlayerState.PAUSED
+            } else if (target == Target.RELEASE) {
+                releasePlayer()
+            }
+        }
+    }
+
+    fun play(track: BgmTrack, globalVolumePercent: Int, looping: Boolean, generation: Long) = runOnWorker {
+        this.generation = generation
         applyPlay(track, globalVolumePercent, looping)
     }
 
@@ -54,12 +74,20 @@ internal class BgmPlayer(
         this.looping = looping
         val active = player ?: return@runOnWorker
         if (playerState == PlayerState.PREPARED || playerState == PlayerState.STARTED) {
-            runCatching { active.isLooping = looping }
+            active.isLooping = looping
         }
     }
 
-    fun stop() = runOnWorker {
-        releasePlayer()
+    fun stop(keepPosition: Boolean = false) = runOnWorker {
+        val next = if (keepPosition) Target.PAUSE else Target.RELEASE
+        if (target == next || target == Target.RELEASE) return@runOnWorker
+        target = next
+        if (playerState == PlayerState.STARTED) {
+            handler.removeCallbacks(fadeStep)
+            fadeStep.run()
+        } else if (!keepPosition || playerState != PlayerState.PAUSED) {
+            releasePlayer()
+        }
     }
 
     fun release() {
@@ -75,44 +103,47 @@ internal class BgmPlayer(
         if (released.get()) return
         handler.post {
             if (released.get()) return@post
-            runCatching { block() }.onFailure { error ->
-                DiagnosticsLog.warn(Category.SPEECH, "背景音乐播放器异常", error.javaClass.simpleName)
-                val failedTrack = currentTrack
-                releasePlayer()
-                if (failedTrack != null) {
-                    onError(failedTrack, error is SecurityException, "背景音乐播放异常：${error.javaClass.simpleName}")
-                }
-            }
+            withPlayerErrors(block)
+        }
+    }
+
+    private fun withPlayerErrors(block: () -> Unit) {
+        try {
+            block()
+        } catch (error: Exception) {
+            DiagnosticsLog.warn(Category.SPEECH, "背景音乐播放器异常", error.javaClass.simpleName)
+            releasePlayer()
+            onError(generation, error is SecurityException, "背景音乐播放异常：${error.javaClass.simpleName}")
         }
     }
 
     private fun applyPlay(track: BgmTrack, globalVolumePercent: Int, looping: Boolean) {
         this.globalVolumePercent = globalVolumePercent.coerceIn(0, 100)
         this.looping = looping
+        // 淡出期间再次点继续，也不能复用已决定释放的播放位置。
+        val reusePosition = target != Target.RELEASE
+        val resuming = target == Target.PAUSE
+        target = Target.PLAY
         val current = player
-        if (current != null && currentTrack?.uri == track.uri) {
+        if (reusePosition && current != null && currentTrack?.uri == track.uri) {
             currentTrack = track
             when (playerState) {
                 PlayerState.PREPARING -> {
                     // 仍在异步准备中：禁止调用 start()，等 OnPreparedListener 回调时自动应用最新音量与循环设置并启动。
                     return
                 }
-                PlayerState.PREPARED -> {
-                    runCatching { current.isLooping = looping }
-                    applyVolume()
-                    runCatching {
-                        current.start()
-                        playerState = PlayerState.STARTED
-                        onStarted(track)
-                    }.onFailure {
-                        releasePlayer()
-                        prepare(track)
-                    }
+                PlayerState.PREPARED, PlayerState.PAUSED -> {
+                    start(current, track)
                     return
                 }
                 PlayerState.STARTED -> {
-                    runCatching { current.isLooping = looping }
+                    current.isLooping = looping
                     applyVolume()
+                    if (resuming) {
+                        handler.removeCallbacks(fadeStep)
+                        fadeStep.run()
+                    }
+                    onStarted(generation, track)
                     return
                 }
                 PlayerState.IDLE -> Unit
@@ -120,6 +151,16 @@ internal class BgmPlayer(
         }
         releasePlayer()
         prepare(track)
+    }
+
+    private fun start(active: MediaPlayer, track: BgmTrack) {
+        active.isLooping = looping
+        fade = BgmFade()
+        applyVolume()
+        active.start()
+        playerState = PlayerState.STARTED
+        handler.post(fadeStep)
+        onStarted(generation, track)
     }
 
     private fun prepare(track: BgmTrack) {
@@ -136,25 +177,17 @@ internal class BgmPlayer(
         created.setOnPreparedListener { prepared ->
             if (player !== prepared) return@setOnPreparedListener
             playerState = PlayerState.PREPARED
-            runCatching { prepared.isLooping = looping }
-            applyVolume()
-            val started = runCatching {
-                prepared.start()
-                playerState = PlayerState.STARTED
-            }.isSuccess
-            val activeTrack = currentTrack ?: track
-            if (started) {
-                onStarted(activeTrack)
-            } else {
-                releasePlayer()
-                onError(activeTrack, false, "背景音乐启动失败：${activeTrack.displayName}")
-            }
+            withPlayerErrors { start(prepared, currentTrack ?: track) }
         }
         created.setOnCompletionListener { completed ->
             if (player !== completed) return@setOnCompletionListener
-            val finishedTrack = currentTrack ?: track
+            handler.removeCallbacks(fadeStep)
+            if (target != Target.PLAY) {
+                releasePlayer()
+                return@setOnCompletionListener
+            }
             playerState = PlayerState.PREPARED
-            onCompleted(finishedTrack)
+            onCompleted(generation)
         }
         created.setOnErrorListener { failed, what, extra ->
             if (player === failed) {
@@ -162,7 +195,7 @@ internal class BgmPlayer(
                 val message = "背景音乐播放失败（${failedTrack.displayName}，code=$what/$extra）"
                 DiagnosticsLog.warn(Category.SPEECH, message)
                 releasePlayer()
-                onError(failedTrack, false, message)
+                onError(generation, false, message)
             }
             true
         }
@@ -173,12 +206,12 @@ internal class BgmPlayer(
             val message = "缺少读取权限，无法播放「${track.displayName}」，请重新授权文件或文件夹"
             DiagnosticsLog.warn(Category.SPEECH, message, error.javaClass.simpleName)
             releasePlayer()
-            onError(track, true, message)
+            onError(generation, true, message)
         } catch (error: Exception) {
             val message = "背景音乐无法读取（${track.displayName}）"
             DiagnosticsLog.warn(Category.SPEECH, message, error.javaClass.simpleName)
             releasePlayer()
-            onError(track, false, message)
+            onError(generation, false, message)
         }
     }
 
@@ -199,13 +232,14 @@ internal class BgmPlayer(
 
     private fun applyVolume() {
         val active = player ?: return
-        if (playerState != PlayerState.PREPARED && playerState != PlayerState.STARTED) return
+        if (playerState == PlayerState.IDLE || playerState == PlayerState.PREPARING) return
         val trackPercent = currentTrack?.volumePercent ?: BgmTrack.DEFAULT_VOLUME_PERCENT
-        val volume = bgmEffectiveVolume(globalVolumePercent, trackPercent)
-        runCatching { active.setVolume(volume, volume) }
+        val volume = bgmEffectiveVolume(globalVolumePercent, trackPercent) * fade.gain
+        active.setVolume(volume, volume)
     }
 
     private fun releasePlayer() {
+        handler.removeCallbacks(fadeStep)
         val current = player
         player = null
         currentTrack = null
