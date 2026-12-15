@@ -15,11 +15,12 @@ fun formatSize(bytes: Long): String = when {
     else -> "$bytes B"
 }
 
-fun voiceStatusLabel(voice: VoiceDescriptor): String = when {
-    voice.usable && voice.isOnline -> "在线可用"
-    voice.usable -> "离线可用"
-    voice.licenseRequired -> "缺许可证"
-    else -> "不可用"
+val VoiceDescriptor.networkLabel: String get() = if (isOnline) "在线" else "离线"
+
+fun voiceStatusLabel(voice: VoiceDescriptor): String = voice.networkLabel + when {
+    !voice.userEnabled -> " · 已隐藏"
+    !voice.usable -> " · 暂不可用"
+    else -> ""
 }
 
 fun voiceSubtitle(voice: VoiceDescriptor): String = buildString {
@@ -27,7 +28,7 @@ fun voiceSubtitle(voice: VoiceDescriptor): String = buildString {
     append(" · ").append(voiceGenderLabel(voice.gender))
     append(" · ").append(voice.engineCode)
     if (voice.localeTag.isNotBlank()) append(" · ").append(voice.localeTag)
-    append(if (voice.isOnline) " · 在线" else " · 离线")
+    append(" · ").append(voice.networkLabel)
 }
 
 fun copyToClipboard(

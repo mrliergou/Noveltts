@@ -1,6 +1,6 @@
 package app.noveltts.data.voicepack
 
-enum class VoiceConnectivity(val label: String) { ALL("全部"), ONLINE("在线"), OFFLINE("离线") }
+enum class VoiceConnectivity(val label: String) { ALL("全部"), OFFLINE("离线"), ONLINE("在线") }
 enum class VoiceSourceKind(val label: String) { ALL("全部"), PACK("语音包"), SERVICE("在线服务") }
 const val UNKNOWN_VOICE_LOCALE = "<unknown>"
 
@@ -23,19 +23,23 @@ data class VoiceFilters(
         return copy(sourceKind = kind, source = if (keepSource) source else "", connectivity = nextConnectivity)
     }
 
-    fun withSource(nextSource: String): VoiceFilters {
+    fun withSource(next: VoiceSource?): VoiceFilters {
+        val nextSource = next?.key.orEmpty()
         val nextKind = when {
             nextSource.startsWith("pack:") -> VoiceSourceKind.PACK
             nextSource.startsWith("service:") -> VoiceSourceKind.SERVICE
             else -> sourceKind
         }
-        val nextConnectivity = if (nextKind == VoiceSourceKind.SERVICE) VoiceConnectivity.ALL else connectivity
+        val nextConnectivity = when {
+            nextKind == VoiceSourceKind.SERVICE -> VoiceConnectivity.ALL
+            next != null && !next.network.includes(connectivity) -> VoiceConnectivity.ALL
+            else -> connectivity
+        }
         return copy(source = nextSource, sourceKind = nextKind, connectivity = nextConnectivity)
     }
 
     fun activeDetailCount(): Int =
-        (if (connectivity != VoiceConnectivity.ALL) 1 else 0) +
-            (if (cost != VoiceCostFilter.ALL) 1 else 0) +
+        (if (cost != VoiceCostFilter.ALL) 1 else 0) +
             (if (locale.isNotEmpty()) 1 else 0) +
             (if (gender != -2) 1 else 0)
 
@@ -54,13 +58,14 @@ data class VoiceFilters(
     }
 
     fun matchesDeclared(voice: PackVoice, query: String = ""): Boolean {
+        // 未注册的声明可能缺少 type，不能据此推断它能离线合成。
+        if (connectivity != VoiceConnectivity.ALL) return false
         val needle = query.trim()
         return (needle.isEmpty() || voice.name.contains(needle, ignoreCase = true) || voice.code.contains(needle, ignoreCase = true)) &&
             (locale.isEmpty() || locale == voice.locale || (locale == UNKNOWN_VOICE_LOCALE && voice.locale.isBlank())) &&
             (gender == -2 || if (gender == -1) voice.gender !in 1..2 else voice.gender == gender) &&
             !favorites &&
-            VoiceCostInfo("费用未确认", "声明尚未接入，费用需核实").matches(cost) &&
-            (connectivity == VoiceConnectivity.ALL || voice.isOnline == (connectivity == VoiceConnectivity.ONLINE))
+            VoiceCostInfo("费用未确认", "声明尚未接入，费用需核实").matches(cost)
     }
 
     fun reconcile(sources: Set<String>, complete: Boolean): VoiceFilters =
@@ -83,14 +88,40 @@ data class VoiceFilters(
 
 val VoiceDescriptor.sourceKey: String get() = serviceId?.let { "service:$it" } ?: "pack:$packId"
 
-data class VoiceSource(val key: String, val name: String, val count: Int) {
+/** 按音色的合成方式汇总，隐藏或缺少账号、许可不改变联网要求。 */
+data class VoiceNetworkCounts(val offline: Int, val online: Int) {
+    val total: Int get() = offline + online
+    val mixed: Boolean get() = offline > 0 && online > 0
+    val label: String get() = when {
+        mixed -> "混合 · 离线 $offline · 在线 $online"
+        offline > 0 -> "离线"
+        online > 0 -> "在线"
+        else -> "暂无已注册音色"
+    }
+
+    val summary: String get() = if (mixed || total == 0) label else "$label · $total 个音色"
+
+    fun includes(filter: VoiceConnectivity): Boolean = when (filter) {
+        VoiceConnectivity.ALL -> true
+        VoiceConnectivity.OFFLINE -> offline > 0
+        VoiceConnectivity.ONLINE -> online > 0
+    }
+}
+
+fun List<VoiceDescriptor>.networkCounts(): VoiceNetworkCounts {
+    val online = count { it.isOnline }
+    return VoiceNetworkCounts(size - online, online)
+}
+
+data class VoiceSource(val key: String, val name: String, val network: VoiceNetworkCounts) {
+    val count: Int get() = network.total
     val kind: String get() = if (key.startsWith("service:")) "在线服务" else "语音包"
     fun label(duplicates: Boolean = false): String = name + " · " + kind +
         if (duplicates) " · ${key.substringAfter(':').takeLast(8)}" else ""
 }
 
 fun voiceSources(voices: List<VoiceDescriptor>): List<VoiceSource> = voices.groupBy { it.sourceKey }
-    .map { (key, entries) -> VoiceSource(key, entries.first().packName, entries.size) }
+    .map { (key, entries) -> VoiceSource(key, entries.first().packName, entries.networkCounts()) }
 
 fun VoiceDescriptor.matchesVoiceQuery(query: String): Boolean {
     val needle = query.trim()

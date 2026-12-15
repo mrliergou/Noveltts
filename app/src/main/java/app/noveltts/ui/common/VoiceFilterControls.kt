@@ -1,24 +1,53 @@
 package app.noveltts.ui.common
 
 import android.content.Context
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.InputChip
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import app.noveltts.data.voicepack.*
+import app.noveltts.data.voicepack.UNKNOWN_VOICE_LOCALE
+import app.noveltts.data.voicepack.VoiceConnectivity
+import app.noveltts.data.voicepack.VoiceCostFilter
+import app.noveltts.data.voicepack.VoiceDescriptor
+import app.noveltts.data.voicepack.VoiceFilters
+import app.noveltts.data.voicepack.VoiceSourceKind
+import app.noveltts.data.voicepack.voiceSources
+import app.noveltts.ui.theme.Ink
+import app.noveltts.ui.theme.Muted
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -65,10 +94,24 @@ internal fun rememberVoiceFilters(shared: Boolean = true): VoiceFilterState {
     return if (shared) common ?: local else local
 }
 
+@Composable
+internal fun VoiceConnectivityFilter(
+    selected: VoiceConnectivity,
+    enabled: Boolean = true,
+    onSelect: (VoiceConnectivity) -> Unit,
+) {
+    FilterChipRow(VoiceConnectivity.entries.map { it to it.label }, selected, onSelect, enabled = enabled)
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun VoiceFilterControls(voices: List<VoiceDescriptor>, filters: VoiceFilterState, allowSource: Boolean = true,
-    enabled: Boolean = true, scopeLabel: String? = null) {
+internal fun VoiceFilterControls(
+    voices: List<VoiceDescriptor>,
+    filters: VoiceFilterState,
+    allowSource: Boolean = true,
+    enabled: Boolean = true,
+    scopeLabel: String? = null,
+) {
     var showSources by rememberSaveable { mutableStateOf(false) }
     var expanded by rememberSaveable { mutableStateOf(false) }
     val sources = remember(voices) { voiceSources(voices) }
@@ -83,18 +126,14 @@ internal fun VoiceFilterControls(voices: List<VoiceDescriptor>, filters: VoiceFi
             VoiceSourceKind.SERVICE -> sources.filter { it.key.startsWith("service:") }
         }
     }
-    val hasMixedConnectivity = remember(voices, value.sourceKind) {
-        val subset = when (value.sourceKind) {
-            VoiceSourceKind.ALL -> voices
-            VoiceSourceKind.PACK -> voices.filter { it.serviceId == null }
-            VoiceSourceKind.SERVICE -> voices.filter { it.serviceId != null }
-        }
-        subset.any { it.isOnline } && subset.any { !it.isOnline }
-    }
+    val selectedSource = sources.firstOrNull { it.key == value.source }
+    val hasMixedConnectivity = selectedSource?.network?.mixed ?: (
+        scopedSources.any { it.network.offline > 0 } && scopedSources.any { it.network.online > 0 }
+    )
     val detailCount = value.activeDetailCount()
     val hasAnyFilter = value != VoiceFilters()
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        scopeLabel?.let { Text(it, style = MaterialTheme.typography.labelMedium) }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        scopeLabel?.let { Text(it, style = MaterialTheme.typography.labelMedium, color = Muted) }
         if (allowSource) {
             val kindOptions = listOf(
                 Triple(VoiceSourceKind.ALL, "全部", voices.size),
@@ -119,22 +158,26 @@ internal fun VoiceFilterControls(voices: List<VoiceDescriptor>, filters: VoiceFi
                     )
                 }
             }
-            val selectedSource = sources.firstOrNull { it.key == value.source }
-            val sourceButtonLabel = when {
-                selectedSource != null -> "${selectedSource.kind}：${selectedSource.name}（${selectedSource.count}）"
-                value.source.isNotEmpty() -> "来源：暂不可用"
-                value.sourceKind == VoiceSourceKind.PACK -> "指定语音包：全部（${scopedSources.size} 个包）"
-                value.sourceKind == VoiceSourceKind.SERVICE -> "指定在线服务：全部（${scopedSources.size} 个服务）"
-                else -> "指定来源：全部语音包与服务（${sources.size} 项）"
+            val trailingSummary = when {
+                selectedSource != null -> "${selectedSource.name}（${selectedSource.count}）"
+                value.source.isNotEmpty() -> "暂不可用"
+                value.sourceKind == VoiceSourceKind.PACK -> "全部 ${scopedSources.size} 个包"
+                value.sourceKind == VoiceSourceKind.SERVICE -> "全部 ${scopedSources.size} 个服务"
+                else -> "全部 ${sources.size} 项"
             }
-            FilledTonalButton(
-                onClick = { showSources = true },
-                enabled = active,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(10.dp),
-            ) {
-                Text(sourceButtonLabel, maxLines = 1, modifier = Modifier.weight(1f))
-                Text(if (selectedSource != null) "更换" else "选择", fontWeight = FontWeight.SemiBold)
+            InsetGroupedSection {
+                InsetListRow(
+                    title = "指定来源",
+                    trailingText = trailingSummary,
+                    enabled = active,
+                    onClick = { showSources = true },
+                )
+            }
+        }
+        // 切换来源后即使只剩一种合成方式，也要能直接取消之前的联网限制。
+        if (hasMixedConnectivity || value.connectivity != VoiceConnectivity.ALL) {
+            VoiceConnectivityFilter(value.connectivity, enabled = active) {
+                filters.update(value.copy(connectivity = it))
             }
         }
         Row(
@@ -171,10 +214,6 @@ internal fun VoiceFilterControls(voices: List<VoiceDescriptor>, filters: VoiceFi
                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                if (value.connectivity != VoiceConnectivity.ALL) {
-                    InputChip(selected = true, onClick = { filters.update(value.copy(connectivity = VoiceConnectivity.ALL)) },
-                        enabled = active, label = { Text("${value.connectivity.label} ×") })
-                }
                 if (value.cost != VoiceCostFilter.ALL) {
                     InputChip(selected = true, onClick = { filters.update(value.copy(cost = VoiceCostFilter.ALL)) },
                         enabled = active, label = { Text("${value.cost.label} ×") })
@@ -192,10 +231,6 @@ internal fun VoiceFilterControls(voices: List<VoiceDescriptor>, filters: VoiceFi
             }
         }
         if (expanded) {
-            if (hasMixedConnectivity) {
-                FilterChipRow(VoiceConnectivity.entries.map { it to it.label }, value.connectivity,
-                    { filters.update(value.copy(connectivity = it)) }, enabled = active)
-            }
             FilterChipRow(VoiceCostFilter.entries.map { it to it.label }, value.cost,
                 { filters.update(value.copy(cost = it)) }, enabled = active)
             FilterChipRow(listOf("" to "全部语言") + voices.map { it.localeTag }.distinct().sorted().map { it.ifBlank { UNKNOWN_VOICE_LOCALE } to it.ifBlank { "未知" } },
@@ -203,88 +238,110 @@ internal fun VoiceFilterControls(voices: List<VoiceDescriptor>, filters: VoiceFi
             FilterChipRow(listOf(-2 to "全部分类", 1 to "男声", 2 to "女声", -1 to "未标注"), value.gender,
                 { filters.update(value.copy(gender = it)) }, enabled = active)
         }
-        if (value.cost != VoiceCostFilter.ALL) Text("${value.cost.label} · 以提供方公布的价格与授权说明为准", style = MaterialTheme.typography.labelSmall)
+        if (value.cost != VoiceCostFilter.ALL) Text("${value.cost.label} · 以提供方公布的价格与授权说明为准", style = MaterialTheme.typography.labelSmall, color = Muted)
     }
+
     if (showSources) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         var query by rememberSaveable { mutableStateOf("") }
         val matching = scopedSources.filter { it.name.contains(query.trim(), true) || it.key.contains(query.trim(), true) || it.kind.contains(query.trim()) }
         val serviceItems = matching.filter { it.key.startsWith("service:") }
         val packItems = matching.filter { it.key.startsWith("pack:") }
-        val dialogTitle = when (value.sourceKind) {
+        val sheetTitle = when (value.sourceKind) {
             VoiceSourceKind.PACK -> "选择语音包"
             VoiceSourceKind.SERVICE -> "选择在线服务"
-            VoiceSourceKind.ALL -> "选择语音包或在线服务"
+            VoiceSourceKind.ALL -> "选择来源"
         }
-        AlertDialog(onDismissRequest = { showSources = false }, title = { Text(dialogTitle) }, text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                SearchField(query, { query = it }, "搜索来源名称或 ID")
-                LazyColumn(Modifier.heightIn(max = 360.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    item {
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (value.source.isEmpty()) MaterialTheme.colorScheme.primary.copy(alpha = 0.12f) else MaterialTheme.colorScheme.surface,
-                            modifier = Modifier.fillMaxWidth().selectable(
-                                selected = value.source.isEmpty(), role = Role.RadioButton,
-                                onClick = { filters.update(value.withSource("")); showSources = false },
-                            ),
-                        ) {
-                            Row(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    when (value.sourceKind) {
-                                        VoiceSourceKind.PACK -> "全部语音包 · $packVoiceCount 个音色"
-                                        VoiceSourceKind.SERVICE -> "全部在线服务 · $serviceVoiceCount 个音色"
-                                        VoiceSourceKind.ALL -> "全部来源 · ${voices.size} 个音色"
-                                    },
-                                    fontWeight = if (value.source.isEmpty()) FontWeight.SemiBold else FontWeight.Normal,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                if (value.source.isEmpty()) Badge(text = "已选", highlight = true)
-                            }
+        AppModalBottomSheet(onDismissRequest = { showSources = false }, sheetState = sheetState) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(sheetTitle, style = MaterialTheme.typography.titleLarge, color = Ink, modifier = Modifier.weight(1f))
+                    IconButton(onClick = { showSources = false }) {
+                        AppIconGlyph(AppIcon.CLOSE, size = 20.dp, tint = Muted, contentDescription = "关闭来源选择")
+                    }
+                }
+                SearchField(query, { query = it }, "搜索来源名称")
+                InsetGroupedSection {
+                    SourceOptionRow(
+                        title = when (value.sourceKind) {
+                            VoiceSourceKind.PACK -> "全部语音包"
+                            VoiceSourceKind.SERVICE -> "全部在线服务"
+                            VoiceSourceKind.ALL -> "全部来源"
+                        },
+                        subtitle = "${when (value.sourceKind) { VoiceSourceKind.PACK -> packVoiceCount; VoiceSourceKind.SERVICE -> serviceVoiceCount; VoiceSourceKind.ALL -> voices.size }} 个音色",
+                        selected = value.source.isEmpty(),
+                        onClick = { filters.update(value.withSource(null)); showSources = false },
+                    )
+                }
+                if (serviceItems.isNotEmpty()) {
+                    InsetGroupedSection(title = "在线服务（${serviceItems.size}）") {
+                        serviceItems.forEachIndexed { idx, source ->
+                            if (idx > 0) InsetDivider(startIndent = 16.dp)
+                            SourceOptionRow(
+                                title = source.label(sources.count { it.name == source.name } > 1),
+                                subtitle = source.network.summary,
+                                selected = source.key == value.source,
+                                onClick = { filters.update(value.withSource(source)); showSources = false },
+                            )
                         }
                     }
-                    if (serviceItems.isNotEmpty()) {
-                        item {
-                            Text("在线服务（${serviceItems.size}）", style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(top = 6.dp, bottom = 2.dp))
-                        }
-                        items(serviceItems, key = { it.key }) { source ->
-                            SourceOptionRow(source, sources, source.key == value.source) {
-                                filters.update(value.withSource(source.key)); showSources = false
-                            }
-                        }
-                    }
-                    if (packItems.isNotEmpty()) {
-                        item {
-                            Text("语音包（${packItems.size}）", style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(top = 6.dp, bottom = 2.dp))
-                        }
-                        items(packItems, key = { it.key }) { source ->
-                            SourceOptionRow(source, sources, source.key == value.source) {
-                                filters.update(value.withSource(source.key)); showSources = false
-                            }
+                }
+                if (packItems.isNotEmpty()) {
+                    InsetGroupedSection(title = "语音包（${packItems.size}）") {
+                        packItems.forEachIndexed { idx, source ->
+                            if (idx > 0) InsetDivider(startIndent = 16.dp)
+                            SourceOptionRow(
+                                title = source.label(sources.count { it.name == source.name } > 1),
+                                subtitle = source.network.summary,
+                                selected = source.key == value.source,
+                                onClick = { filters.update(value.withSource(source)); showSources = false },
+                            )
                         }
                     }
-                    if (matching.isEmpty()) item { Text("没有匹配的来源") }
+                }
+                if (matching.isEmpty()) {
+                    EmptyState("没有匹配的语音包或在线服务。")
                 }
             }
-        }, confirmButton = { TextButton({ showSources = false }) { Text("关闭") } })
+        }
     }
 }
 
 @Composable
-private fun SourceOptionRow(source: VoiceSource, allSources: List<VoiceSource>, selected: Boolean, onClick: () -> Unit) {
-    Surface(
-        shape = RoundedCornerShape(10.dp),
-        color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.12f) else MaterialTheme.colorScheme.surface,
-        modifier = Modifier.fillMaxWidth().selectable(selected = selected, role = Role.RadioButton, onClick = onClick),
+private fun SourceOptionRow(
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .heightIn(min = 52.dp)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text(source.label(allSources.count { it.name == source.name } > 1), style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
-                Text("${source.count} 个音色", style = MaterialTheme.typography.labelSmall)
-            }
-            if (selected) Badge(text = "已选", highlight = true)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                color = Ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(subtitle, style = MaterialTheme.typography.labelSmall, color = Muted)
+        }
+        if (selected) {
+            AppIconGlyph(AppIcon.CHECK, size = 18.dp, tint = MaterialTheme.colorScheme.primary)
         }
     }
 }

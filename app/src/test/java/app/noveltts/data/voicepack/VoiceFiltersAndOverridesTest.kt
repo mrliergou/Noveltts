@@ -55,6 +55,60 @@ class VoiceFiltersAndOverridesTest {
     }
 
     @Test
+    fun networkCountsSeparateSourcesEvenWithTheSameNameAndId() {
+        val offline = voice(usable = false).copy(licenseRequired = true)
+        val hidden = voice("hidden", online = true, usable = false).copy(userEnabled = false)
+        val service = voice("external", service = "a", online = true, usable = false)
+        val sources = voiceSources(listOf(offline, hidden, service, voice(pack = "b"))).associateBy { it.key }
+        val mixed = sources.getValue("pack:a")
+        assertEquals(VoiceNetworkCounts(1, 1), mixed.network)
+        assertEquals(2, mixed.count)
+        assertEquals("混合 · 离线 1 · 在线 1", mixed.network.summary)
+        assertEquals("在线 · 1 个音色", sources.getValue("service:a").network.summary)
+        assertEquals("离线 · 1 个音色", sources.getValue("pack:b").network.summary)
+        assertEquals("在线服务", sources.getValue("service:a").kind)
+    }
+
+    @Test
+    fun filteringPacksKeepsMixedPacksInBothResultsAndUnregisteredOnlyInAll() {
+        val empty = emptyList<VoiceDescriptor>().networkCounts()
+        val mixed = listOf(voice(), voice("remote", online = true)).networkCounts()
+        val offline = listOf(voice()).networkCounts()
+        val online = listOf(voice(online = true)).networkCounts()
+        val packs = listOf(offline, empty, mixed, online)
+        assertEquals("暂无已注册音色", empty.label)
+        assertEquals(packs, packs.filter { it.includes(VoiceConnectivity.ALL) })
+        assertEquals(listOf(offline, mixed), packs.filter { it.includes(VoiceConnectivity.OFFLINE) })
+        assertEquals(listOf(mixed, online), packs.filter { it.includes(VoiceConnectivity.ONLINE) })
+
+        val unknown = PackVoice("legacy", "未接入音色")
+        assertTrue(VoiceFilters().matchesDeclared(unknown))
+        assertFalse(VoiceFilters(connectivity = VoiceConnectivity.OFFLINE).matchesDeclared(unknown))
+        assertFalse(VoiceFilters(connectivity = VoiceConnectivity.ONLINE).matchesDeclared(unknown.copy(isOnline = true)))
+    }
+
+    @Test
+    fun selectingASourceClearsOnlyConflictingNetworkFilters() {
+        val offline = voice(favorite = true)
+        val remote = voice("online", online = true, favorite = true)
+        val onlinePack = remote.copy(packId = "b")
+        val sources = voiceSources(listOf(offline, remote, onlinePack)).associateBy { it.key }
+        val filters = VoiceFilters.decode(listOf("", "OFFLINE", "true", "", "-2"))
+        assertEquals(0, filters.activeDetailCount())
+        assertEquals(3, filters.copy(locale = "zh-CN", gender = 2, cost = VoiceCostFilter.PAID).activeDetailCount())
+        val mixed = filters.withSource(sources.getValue("pack:a"))
+        assertTrue(mixed.matches(offline))
+        assertFalse(mixed.matches(remote))
+        assertEquals(VoiceConnectivity.OFFLINE, mixed.withSource(null).connectivity)
+        val switched = mixed.withSource(sources.getValue("pack:b"))
+        assertEquals(VoiceConnectivity.ALL, switched.connectivity)
+        assertTrue(switched.favorites)
+        assertTrue(switched.matches(onlinePack))
+        assertFalse(switched.matches(remote))
+        assertEquals(switched, VoiceFilters.decode(switched.encode()))
+    }
+
+    @Test
     fun voiceOverridesPersistOptimisticallyAndApplyOnlyConfiguredFields() {
         val id = "noveltts:pack:edgetts:voice"
         val directory = temp.newFolder()
