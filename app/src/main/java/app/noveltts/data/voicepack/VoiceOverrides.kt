@@ -9,6 +9,8 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 
+internal const val HIDDEN_VOICE_REASON = "音色已隐藏，引用仍保留；恢复后生效"
+
 /** Stable voice IDs survive package removal; null sound settings inherit the package. */
 data class VoiceOverride(val alias: String? = null, val favorite: Boolean = false, val enabled: Boolean = true,
     val rate: Float? = null, val pitch: Float? = null, val volume: Float? = null, val style: String? = null, val gender: Int? = null) {
@@ -27,7 +29,7 @@ data class VoiceOverride(val alias: String? = null, val favorite: Boolean = fals
         gender = gender ?: voice.gender,
         displayName = alias?.trim()?.takeIf { it.isNotEmpty() } ?: voice.displayName,
         favorite = favorite, userEnabled = enabled, usable = voice.usable && enabled,
-        unusableReason = if (!enabled) "音色已隐藏，引用仍保留；恢复后生效" else voice.unusableReason,
+        unusableReason = if (!enabled) HIDDEN_VOICE_REASON else voice.unusableReason,
         defaultSpeed = rate ?: voice.defaultSpeed, defaultPitch = pitch ?: voice.defaultPitch,
         defaultVolume = volume ?: voice.defaultVolume,
         style = when { style == null -> voice.style; style.isEmpty() -> null; style in voice.styles -> style; else -> voice.style })
@@ -48,15 +50,36 @@ class VoiceOverrides(private val directory: File) {
         next
     }
 
-    fun saveBatch(enabledById: Map<String, Boolean>): Map<String, VoiceOverride> = synchronized(CONFIGURATION_LOCK) {
-        if (enabledById.isEmpty()) return@synchronized load()
-        val next = LinkedHashMap(load())
-        enabledById.forEach { (id, enabled) ->
-            val updated = (next[id] ?: VoiceOverride()).copy(enabled = enabled)
+    fun saveBatch(enabledById: Map<String, Boolean>): Map<String, VoiceOverride> =
+        applyBatch(enabledById.mapValues { VoiceCurationPatch(enabled = it.value) })
+
+    internal fun applyBatch(
+        patchesById: Map<String, VoiceCurationPatch>,
+        onWritten: (Int) -> Unit = { VoicePackEvents.invalidate() },
+    ): Map<String, VoiceOverride> = synchronized(CONFIGURATION_LOCK) {
+        val (next, changed) = patched(load(), patchesById)
+        if (changed > 0) write(next, onChanged = { onWritten(changed) })
+        next
+    }
+
+    private fun patched(
+        current: Map<String, VoiceOverride>,
+        patchesById: Map<String, VoiceCurationPatch>,
+    ): Pair<LinkedHashMap<String, VoiceOverride>, Int> {
+        val next = LinkedHashMap(current)
+        var changed = 0
+        patchesById.forEach { (id, patch) ->
+            val existing = current[id] ?: VoiceOverride()
+            val updated = existing.copy(
+                enabled = patch.enabled ?: existing.enabled,
+                favorite = patch.favorite ?: existing.favorite,
+                gender = patch.gender ?: existing.gender,
+            ).also { it.validate() }
+            if (updated == existing) return@forEach
+            changed++
             if (updated.isDefault()) next.remove(id) else next[id] = updated
         }
-        write(next)
-        next
+        return next to changed
     }
     fun restore(values: Map<String, VoiceOverride>) = synchronized(CONFIGURATION_LOCK) { write(values) }
     fun recoverBackup() = synchronized(CONFIGURATION_LOCK) {
@@ -73,7 +96,11 @@ class VoiceOverrides(private val directory: File) {
         }
         write(emptyMap(), backupCurrent = false)
     }
-    private fun write(values: Map<String, VoiceOverride>, backupCurrent: Boolean = true) {
+    private fun write(
+        values: Map<String, VoiceOverride>,
+        backupCurrent: Boolean = true,
+        onChanged: () -> Unit = VoicePackEvents::invalidate,
+    ) {
         val text = encode(values)
         require(text.toByteArray(Charsets.UTF_8).size <= MAX_BYTES) { "音色配置超过文件上限" }
         AtomicFiles.writeText(
@@ -81,7 +108,7 @@ class VoiceOverrides(private val directory: File) {
             text = text,
             backupFile = if (backupCurrent) File(directory, "$FILE.bak") else null,
         )
-        VoicePackEvents.invalidate()
+        onChanged()
     }
     companion object {
         const val FILE = "voice-overrides.json"

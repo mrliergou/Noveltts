@@ -5,6 +5,7 @@ import app.noveltts.data.AtomicFiles
 import app.noveltts.data.config.CONFIGURATION_LOCK
 import app.noveltts.data.config.RuleImportStrategy
 import app.noveltts.data.voicepack.PackInput
+import app.noveltts.data.voicepack.VoiceCurationPatch
 import app.noveltts.domain.sha256Hex
 import java.io.File
 import java.nio.file.Files
@@ -73,6 +74,53 @@ class OnlineServiceStore(private val directory: File) {
         check(current.firstOrNull { it.id == expected.id }?.revision == expected.revision) { "服务已被修改或删除，请刷新" }
         write(current.filterNot { it.id == expected.id }, transaction)
         OnlineBudgetGuard.invalidate(expected.id)
+    }
+
+    internal fun validateCuration(patchesByServiceId: Map<String, Map<String, VoiceCurationPatch>>) = synchronized(CONFIGURATION_LOCK) {
+        val (updated, _) = curated(load(), patchesByServiceId)
+        OnlineServiceJson.encode(updated)
+        Unit
+    }
+
+    internal fun curateVoices(patchesByServiceId: Map<String, Map<String, VoiceCurationPatch>>): Int = synchronized(CONFIGURATION_LOCK) {
+        if (patchesByServiceId.isEmpty()) return@synchronized 0
+        val current = load()
+        val (updated, changed) = curated(current, patchesByServiceId)
+        if (changed > 0) write(updated)
+        changed
+    }
+
+    private fun curated(
+        current: List<OnlineService>,
+        patchesByServiceId: Map<String, Map<String, VoiceCurationPatch>>,
+    ): Pair<List<OnlineService>, Int> {
+        val byId = current.associateBy { it.id }
+        require(patchesByServiceId.keys.all { it in byId }) { "在线服务已变化，请刷新后重试整理" }
+        patchesByServiceId.forEach { (serviceId, patches) ->
+            val service = byId.getValue(serviceId)
+            require(patches.keys.all { id -> service.voices.any { it.id == id } }) { "在线音色已变化，请刷新后重试整理" }
+        }
+        var changed = 0
+        val updated = current.map { service ->
+            val patches = patchesByServiceId[service.id].orEmpty()
+            if (patches.isEmpty()) return@map service
+            var serviceChanged = false
+            val voices = service.voices.map voiceMap@ { voice ->
+                val patch = patches[voice.id] ?: return@voiceMap voice
+                val next = voice.copy(
+                    enabled = patch.enabled ?: voice.enabled,
+                    favorite = patch.favorite ?: voice.favorite,
+                    gender = patch.gender ?: voice.gender,
+                )
+                if (next != voice) {
+                    serviceChanged = true
+                    changed++
+                }
+                next
+            }
+            if (!serviceChanged) service else service.copy(voices = voices, revision = UUID.randomUUID().toString()).validate()
+        }
+        return updated to changed
     }
 
     private fun write(services: List<OnlineService>, transaction: ((() -> Unit) -> Unit) = { it() }, backupCurrent: Boolean = true) {
