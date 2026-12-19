@@ -1,6 +1,8 @@
 package app.noveltts.forward
 
 import app.noveltts.engine.api.SynthesisHandle
+import app.noveltts.engine.Category
+import app.noveltts.engine.DiagnosticsLog
 import java.io.InputStream
 import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
@@ -15,6 +17,7 @@ internal class ForwardRequestContext(
 ) {
     val id: String = UUID.randomUUID().toString().take(8)
     private val deadline = clockMs() + timeoutMs
+    val deadlineNanos = TimeUnit.MILLISECONDS.toNanos(deadline)
     private val failure = AtomicReference<ForwardHttpException?>()
     private val handle = AtomicReference<SynthesisHandle?>()
     private val completed = AtomicBoolean()
@@ -49,8 +52,10 @@ internal class ForwardRequestContext(
     }
     fun cancel(message: String = "调用方已断开连接", status: Int = 499, code: String = "client_disconnected") {
         if (completed.get()) return
-        if (failure.compareAndSet(null, ForwardHttpException(status, code, message)))
+        if (failure.compareAndSet(null, ForwardHttpException(status, code, message))) {
             runCatching { handle.getAndSet(null)?.cancel() }
+            DiagnosticsLog.info(Category.ENGINE, "HTTP 请求 $id 终止", "reason=$code · status=$status")
+        }
     }
     fun finish() { completed.set(true); handle.set(null) }
 }

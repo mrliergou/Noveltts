@@ -287,13 +287,12 @@ internal class EngineForwardBackend(
         val collector = ForwardPcmCollector()
         DiagnosticsLog.info(Category.SPEECH, "HTTP 请求 ${context.id} 开始合成",
             "${plan.segments.size} 段 · ${DiagnosticsLog.textHint(text)} · prepare=${(System.nanoTime() - prepareStarted) / 1_000_000}ms · rate=$rate pitch=$pitch volume=$volume")
-        val firstPlanned = plan.segments.first()
         fun segmentSpeaker(planned: app.noveltts.engine.PlannedSegment): String =
             planned.segment.roleName?.takeIf { it.isNotBlank() }
                 ?: if (planned.segment.isDialogue) "默认对话" else "旁白"
-        onSegmentActive(segmentSpeaker(firstPlanned), firstPlanned.voice.displayName, firstPlanned.segment.text)
         val handle = synchronized(synth) {
             dependencies.configureSynthesizer(config)
+            context.ensureActive()
             synth.synthesize(
                 plan.segments,
                 rate,
@@ -302,6 +301,7 @@ internal class EngineForwardBackend(
                 collector,
                 options = config.options,
                 requestId = context.id,
+                requestDeadlineNanos = context.deadlineNanos,
                 onProgress = { index, _, _ ->
                     plan.segments.getOrNull(index)?.let {
                         onSegmentActive(segmentSpeaker(it), it.voice.displayName, it.segment.text)

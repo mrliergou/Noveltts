@@ -1,6 +1,8 @@
 package app.noveltts.service
 
 import app.noveltts.engine.api.SynthesisHandle
+import app.noveltts.engine.Category
+import app.noveltts.engine.DiagnosticsLog
 import app.noveltts.engine.api.SynthesisListener
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -21,6 +23,7 @@ internal class SynthesisCallbackPump(
     private val idleTimeoutMillis: Long = 600_000,
     private val prebufferBytes: Int = DEFAULT_PREBUFFER_BYTES,
     private val prebufferMaxWaitMs: Long = DEFAULT_PREBUFFER_MAX_WAIT_MS,
+    private val requestId: String? = null,
 ) : SynthesisListener {
     private sealed interface Event {
         data class Start(val rate: Int, val format: Int, val channels: Int) : Event
@@ -66,7 +69,7 @@ internal class SynthesisCallbackPump(
         }
     }
 
-    fun fail(code: Int = -3) {
+    fun fail(code: Int = -3, source: String = "callback-error") {
         while (true) {
             val current = end.get()
             if (current?.abortsAudio == true) return
@@ -75,14 +78,16 @@ internal class SynthesisCallbackPump(
         queue.clear()
         queue.offer(Event.Wake)
         cancelHandle()
+        requestId?.let { DiagnosticsLog.info(Category.SPEECH, "系统请求 $it 终止", "reason=$source · code=$code") }
     }
 
     /** Platform stop already owns its terminal callback; never overwrite its STOPPED status. */
-    fun stop() {
+    fun stop(source: String = "platform-stop") {
         end.set(End(stopped = true))
         queue.clear()
         queue.offer(Event.Wake)
         cancelHandle()
+        requestId?.let { DiagnosticsLog.info(Category.SPEECH, "系统请求 $it 停止", "reason=$source") }
     }
 
     private fun cancelHandle() { runCatching { handle.getAndSet(null)?.cancel() } }
@@ -107,7 +112,7 @@ internal class SynthesisCallbackPump(
             while (offset < bytes.size) {
                 if (end.get()?.abortsAudio == true) return false
                 val count = minOf(max, bytes.size - offset)
-                if (sink.audio(bytes, offset, count) != 0) { stop(); return false }
+                if (sink.audio(bytes, offset, count) != 0) { stop("audio-rejected"); return false }
                 offset += count
             }
             return true
@@ -139,7 +144,7 @@ internal class SynthesisCallbackPump(
                     return
                 }
                 if (terminal != null && terminal.error == null && queue.isEmpty()) {
-                    if (!started && sink.start(24_000, 2, 1) != 0) { stop(); return }
+                    if (!started && sink.start(24_000, 2, 1) != 0) { stop("start-rejected"); return }
                     if (!flushPrebufferIfNeeded()) return
                     if (!sink.hasFinished()) sink.done()
                     return
@@ -154,18 +159,18 @@ internal class SynthesisCallbackPump(
                     }
                     if (end.get()?.error != null) continue
                     if (end.get() != null && queue.isEmpty()) {
-                        if (!started && sink.start(24_000, 2, 1) != 0) { stop(); return }
+                        if (!started && sink.start(24_000, 2, 1) != 0) { stop("start-rejected"); return }
                         if (!flushPrebufferIfNeeded()) return
                         if (!sink.hasFinished()) sink.done()
                         return
                     }
-                    if (event == null && TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - waitingSince) >= idleTimeoutMillis) fail(-7)
+                    if (event == null && TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - waitingSince) >= idleTimeoutMillis) fail(-7, "idle-timeout")
                     continue
                 }
                 when (event) {
                     Event.Wake -> Unit
                     is Event.Start -> if (!started) {
-                        if (sink.start(event.rate, event.format, event.channels) != 0) { stop(); return }
+                        if (sink.start(event.rate, event.format, event.channels) != 0) { stop("start-rejected"); return }
                         started = true
                     }
                     is Event.Audio -> {

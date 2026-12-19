@@ -51,6 +51,8 @@ Status: implemented
 
 ## 历史笔记检索
 
+[转发与系统 TTS 停声排查](../testing/2026-12-16-http-and-system-tts-stall-investigation.md)补充首段已交付、下一段预取无音频时的回归。
+
 按 MiMo、分段、缓存、预取、首段、并发检索活跃 proposed/implemented/rejected，核对 architecture 与 testing 分类：
 
 - [职责专项](../../rejected/architecture/2026-12-01-state-ownership-and-duplication.md)部分重叠并互链；本篇是实际等待反馈触发的专项，不使整套职责迁移自动开工。

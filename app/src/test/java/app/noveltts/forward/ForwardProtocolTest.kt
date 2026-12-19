@@ -66,6 +66,22 @@ class ForwardProtocolTest {
     }
 
     @Test
+    fun httpDeadlineStartsAtAcceptAndLateHandleIsCancelledOnce() {
+        var now = 500L
+        val ctx = ForwardRequestContext(120L) { now }
+        now += 100L
+        ctx.beginSynthesis()
+        assertEquals(620_000_000L, ctx.deadlineNanos)
+        now += 20L
+        assertEquals(504, error { ctx.ensureActive() }.status)
+        val cancels = AtomicInteger()
+        ctx.attach(object : SynthesisHandle { override fun cancel() { cancels.incrementAndGet() } })
+        ctx.cancel()
+        assertEquals(1, cancels.get())
+        assertEquals("request_timeout", error { ctx.ensureActive() }.code)
+    }
+
+    @Test
     fun collectorConnectionWatcherRequestQueueAndLegadoExport() {
         val emptyCollector = ForwardPcmCollector().apply { onComplete() }
         assertEquals("no_audio", error { emptyCollector.await(ForwardRequestContext()) }.code)

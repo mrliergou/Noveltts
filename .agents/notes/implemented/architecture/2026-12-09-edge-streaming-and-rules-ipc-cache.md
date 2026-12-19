@@ -21,12 +21,16 @@ Status: implemented
 
 ### 2. Edge WebSocket 连接池与 MP3 流式增量解码
 
-- `EdgeTtsEngine` 按规范化 WSS 端点维护最多 2 条空闲连接（空闲 TTL 25 秒、总寿命 240 秒以严格留在 300 秒 `Sec-MS-GEC` 窗口内）。单次合成收到 `Path:turn.end` 且未取消、无错时先解除 `activeSocket` 再归还连接池，并以 `returnedToPool` 防止 `shutdown()` 竞态泄漏；握手期间即时登记句柄以支持取消，`onClosing` 固定回传 RFC 6455 正常码 `1000`。每轮 `Path:ssml` 携带独立 `X-RequestId` 并核对回包头。为复用连接增加 **5 秒首音频帧看门狗（`REUSED_FIRST_AUDIO_TIMEOUT_MS = 5_000L`）**：发完 SSML 后 5 秒内未收到任何音频帧即判定为半开死连接并立即关闭，与其他复用连接出声前报错（排除 `NoAudioException`/`ResourceLimitException`）统一无感新建连接重试一次；新建连接的 HTTP 403 时钟校准重试保持不变。
+- `EdgeTtsEngine` 按规范化 WSS 端点维护最多 2 条空闲连接（空闲 TTL 25 秒、总寿命 240 秒以严格留在 300 秒 `Sec-MS-GEC` 窗口内）。单次合成收到 `Path:turn.end` 且未取消、无错时先解除 `activeSocket` 再归还连接池，并以 `returnedToPool` 防止 `shutdown()` 竞态泄漏；握手期间即时登记句柄以支持取消，`onClosing` 固定回传 RFC 6455 正常码 `1000`。每轮 `Path:ssml` 携带独立 `X-RequestId` 并核对回包头。`EdgeFirstFrame` 从提交 SSML 起计算有效音频首帧等待。复用连接限 5 秒，未出声失败可重建一次，排除 `NoAudioException` 与 `ResourceLimitException`。新连接限 10 秒，超时由原有重试策略处理。握手 403 校时和整次尝试截止时间保持不变。
 - `SynthesisCallbackPump` 在系统 TTS 流式交付首包前引入 **200 ms（9,600 B）防抖预缓冲**（`DEFAULT_PREBUFFER_BYTES = 9_600`、`DEFAULT_PREBUFFER_MAX_WAIT_MS = 450L`，短句结束立即刷出），吸收单帧网络抖动与慢首包以减少 `AudioTrack` 欠载导致的偶发声音撕裂；`NovelTtsService` 对命中替换规则的请求输出脱敏 `INFO` 计数（`替换规则命中 N 次` + 规则名），便于日志验证多音字规则生效且不泄露原文。
 - 新增纯 Kotlin `Mp3FrameFramer`（跳过可选 ID3v2 并按 MPEG-1/2/2.5 Layer III 帧头切分任意分块）与 `Mp3PcmDecoder.Stream`，直接按帧送入 `MediaCodec` 边收边解（24 kHz 单声道直走 `PcmAudio.applyGain` 快路径，非 24 kHz 保持跨帧连续重采样）并立即回调 `onStart`/`onAudio`，不再写临时 MP3 文件或等待 `Path:turn.end`（原整文件 `decodeToPcm16` 已随后续全仓精简删除）。
 - `MultiSegmentSynthesizer` 将 `EdgeTtsEngine.CODE` 纳入既有 `Prepared.Growing` 增量 spool 交付路径：首块 PCM 到手即向三入口输出，未出声前失败继续走重试与备用音色，出声后中途失败不整段重放；流式正常结束后对非账号音色照常写入 `AudioCache`。
 
 ## Existing decisions
+
+[流式等待与转发队列](../bug-fix/2026-12-16-streaming-timeouts-and-forward-queue.md)补充新连接首帧时限与超时恢复。
+
+[转发与系统 TTS 停声排查](../testing/2026-12-16-http-and-system-tts-stall-investigation.md)区分复用首帧检查与单次合成截止时间，记录进程可运行性的证据要求。
 
 按 Edge、MP3、流式、延迟、规则缓存、`:rules` 检索活跃笔记：
 
@@ -51,7 +55,7 @@ Status: implemented
   - **前置规划（`已接收 → 开始`，741 条启用替换规则）**：从 `1.2.4` 约 `230 ms` 降至中位 **`44 ms`**（P90 `55 ms`，最小 `19 ms`）。
   - **Edge WebSocket 复用（`connected-reused`）**：命中 **`402 / 411`（`97.8%`）**；复用建连中位 **`3 ms`**（P90 `5 ms`），冷建连（n=9）中位 `1432 ms`（`1.2.4` 每段冷建连中位 `1149 ms`）。
   - **Edge 流式解码与端到端首音**：`decode-start → first-pcm` 中位 **`59 ms`**（P90 `71 ms`），`compressed-received → decode-finished` 尾段仅 **`4 ms`**；`system-first-delivery` 从 `1.2.4` 中位 `3110 ms`（P90 `4800 ms`）降至总中位 **`684 ms`**（P90 `1136 ms`）、复用中位 **`674 ms`**（P90 `1038 ms`），已略快于同机同轮 MiMo 中位 `707 ms`（P90 `941 ms`）。
-  - 2026-12-12 `1.2.5-beta.2`（`code 18`）真机 53 分钟（660 请求）及后续 40 分钟（515 请求）复核：中位首音 `833 ms`（缓存命中 `25–67 ms`），角色识别《宝可梦》17/18（94.4%）；抓出并由 5 秒首包看门狗根治 1 次复用半开 Edge WS 80 秒卡死；首包防抖预缓冲在 515 请求中 502 次顺滑，针对 3 次 74 ms 慢首包将预缓冲微调至 `200 ms / 450 ms`。
+  - 2026-12-12 `1.2.5-beta.2`（`code 18`）真机 53 分钟（660 请求）及后续 40 分钟（515 请求）复核，中位首音 `833 ms`（缓存命中 `25–67 ms`），角色识别《宝可梦》17/18（94.4%）。针对一次复用半开连接卡住 80 秒的现场增加了 5 秒首帧检查，覆盖事件循环可运行时的复用等待。首包防抖预缓冲在 515 请求中 502 次顺滑，针对 3 次 74 ms 慢首包将预缓冲微调至 `200 ms / 450 ms`。
   - 剩余未覆盖边界：仪器探针 `RulesProcessProbe` 尚未在本轮真机上单独运行，待后续发版前真机验收一并补跑。
 
 ## Consequences

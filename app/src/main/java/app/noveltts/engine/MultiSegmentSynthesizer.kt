@@ -11,7 +11,6 @@ import app.noveltts.engine.api.SynthesisError
 import app.noveltts.engine.api.SynthesisHandle
 import app.noveltts.engine.api.SynthesisListener
 import app.noveltts.engine.api.SynthesisRequest
-import app.noveltts.engine.api.remainingTimeoutMillis
 import app.noveltts.engine.api.synthesisTimeoutMillis
 import java.io.File
 import java.io.FileInputStream
@@ -19,6 +18,7 @@ import java.io.FileOutputStream
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
@@ -185,6 +185,7 @@ class MultiSegmentSynthesizer(
         lookahead: Boolean = false,
         /** Online short sentences only; zero keeps individual requests for controlled comparisons. */
         maxBatchChars: Int = OnlineSynthesisBatches.MAX_CHARS,
+        requestDeadlineNanos: Long? = null,
     ): SynthesisHandle {
         val capturedOptions = options ?: engines?.requestOptions()
         val originalSegments = segments.toList()
@@ -208,7 +209,7 @@ class MultiSegmentSynthesizer(
             playback, retryPolicy, silenceMs, spoolTimeoutMs, capturedOptions, cache?.enabled == true,
             segments.flatMap { listOfNotNull(it.voice, it.standbyVoice) }.distinctBy { it.systemName }.associate { voice -> voice.systemName to
                 if (engines != null && capturedOptions != null) engines.cacheRevision(voice, capturedOptions) else voice.contentRevision }, requestId,
-            lookahead && batches.size > 1)
+            lookahead && batches.size > 1, requestDeadlineNanos)
         DiagnosticsLog.debug(Category.SPEECH, "请求 $requestId 批次规划",
             "${segments.size} 原片段 → ${batches.size} 合成批次 · lookahead=${job.lookahead}")
         jobs.add(job)
@@ -260,9 +261,16 @@ class MultiSegmentSynthesizer(
      */
     private fun enqueue(job: Job, block: () -> Unit) {
         val task = Runnable {
-            if (job.dispatched.compareAndSet(false, true)) DiagnosticsLog.info(Category.SPEECH,
-                "请求 ${job.requestId} 开始", "${job.segments.size} 段 · 队列等待 ${job.elapsedMs()} ms")
-            try { runCatching { block() }.onFailure { error ->
+            try { runCatching {
+                if (stopped(job)) return@Runnable
+                if (job.expired()) {
+                    failJob(job, 0, SynthesisError.SYNTHESIS_FAILED, "排队时请求已超时")
+                    return@Runnable
+                }
+                DiagnosticsLog.info(Category.SPEECH, "请求 ${job.requestId} 开始",
+                    "${job.segments.size} 段 · 队列等待 ${job.elapsedMs()} ms")
+                block()
+            }.onFailure { error ->
                 DiagnosticsLog.error(Category.SPEECH, "合成计划线程异常", error.message?.take(200))
                 failJob(job, 0, SynthesisError.SYNTHESIS_FAILED, error.message ?: "合成线程异常")
             } } finally { if (job.cancelled.get() || job.failed.get() || job.completed.get()) jobs.remove(job) }
@@ -404,6 +412,7 @@ class MultiSegmentSynthesizer(
     /** 备好一段：先查缓存，没有就合成（含重试与备用音色）。不碰 listener 的音频回调。 */
     private fun prepare(job: Job, index: Int): Prepared {
         if (stopped(job)) return Prepared.Stopped
+        if (job.expired()) return Prepared.Failed(SynthesisError.SYNTHESIS_FAILED, "请求已超时")
         val planned = job.segments[index]
         job.progress?.onSegmentStart(index, job.segments.size, planned.segment.text)
         return cachedFor(job, planned) ?: synthesizeWithRetry(job, index)
@@ -475,6 +484,7 @@ class MultiSegmentSynthesizer(
             var attempt = 1
             while (true) {
                 if (stopped(job)) return Prepared.Stopped
+                if (job.expired()) return Prepared.Failed(SynthesisError.SYNTHESIS_FAILED, "请求已超时")
                 val request = buildRequest(job, planned, voice).copy(prefetch = job.lookahead && index > 0)
                 val attemptStarted = System.nanoTime()
                 val growing = supportsIncrementalDelivery(voice)
@@ -485,7 +495,7 @@ class MultiSegmentSynthesizer(
                             if (voice.systemName == planned.voice.systemName) planned.segment.fallbackReason
                             else "主音色合成失败，使用备用音色 ${voice.displayName}")
                     }
-                    running.await(request.remainingTimeoutMillis() ?: timeoutMillis(request.text.length, job.timeoutMs))
+                    running.await()
                 } catch (interrupted: InterruptedException) {
                     running.release()
                     Thread.currentThread().interrupt()
@@ -546,7 +556,7 @@ class MultiSegmentSynthesizer(
             app.noveltts.engine.online.OnlineEngineAdapter.supportsStreaming(voice.connection)
 
     private fun pauseBeforeRetry(job: Job, millis: Long): Boolean {
-        val deadline = System.nanoTime() + millis * 1_000_000L
+        val deadline = job.limitDeadline(System.nanoTime() + millis * 1_000_000L)
         while (!stopped(job)) {
             val remaining = deadline - System.nanoTime()
             if (remaining <= 0) return true
@@ -587,7 +597,7 @@ class MultiSegmentSynthesizer(
         job.attempts.add(attempt)
         val handle = try {
             if (stopped(job)) { attempt.abort(); return attempt }
-            attempt.armDeadline()
+            if (!attempt.armDeadline()) return attempt
             engineCall(voice, request, attempt)
         } catch (error: OutOfMemoryError) {
             attempt.onError(SynthesisError.RESOURCE_LIMIT, "引擎音频内存不足")
@@ -747,15 +757,31 @@ class MultiSegmentSynthesizer(
         @Volatile
         private var outcome: SpoolOutcome? = null
 
+        private val deadline = requireNotNull(request.deadlineNanos)
+        private fun remainingNanos() = deadline - System.nanoTime()
+
         @Synchronized
-        fun armDeadline() {
-            timer = deadlines.schedule({ timeout() }, request.remainingTimeoutMillis() ?: job.timeoutMs,
-                java.util.concurrent.TimeUnit.MILLISECONDS)
+        fun armDeadline(): Boolean {
+            if (finished.get()) return false
+            val remaining = remainingNanos()
+            if (remaining <= 0) {
+                timeout("dispatch")
+                return false
+            }
+            timer = deadlines.schedule({ timeout("timer") }, remaining, TimeUnit.NANOSECONDS)
+            return true
         }
 
         fun attach(value: SynthesisHandle) {
-            handle.set(value)
-            if (stopped(job) || outcome?.ok == false) handle.getAndSet(null)?.cancel()
+            val terminal = synchronized(this) {
+                if (!stopped(job) && outcome == null) {
+                    handle.set(value)
+                    return
+                }
+                outcome
+            }
+            if (terminal?.timedOut == true) BackendScheduler.cancelAfterTimeout(value)
+            else if (terminal?.ok != true) value.cancel()
         }
 
         fun cancel() {
@@ -766,7 +792,7 @@ class MultiSegmentSynthesizer(
         fun release() { cancel(); job.attempts.remove(this); file.delete() }
         fun result(): SpoolOutcome? = outcome
         fun awaitReady(): Boolean {
-            ready.await()
+            if (!ready.await(remainingNanos(), TimeUnit.NANOSECONDS)) timeout("first-pcm")
             return !stopped(job) && bytes > 0 && outcome?.ok != false
         }
 
@@ -776,11 +802,16 @@ class MultiSegmentSynthesizer(
         fun available(offset: Long, waitIfEmpty: Boolean = true): Long {
             // Wake immediately on onAudio() or finish() instead of sleeping 10 ms per catch-up.
             if (waitIfEmpty && bytes <= offset && outcome == null && !stopped(job)) {
+                // Never acquire the attempt monitor while holding growthLock (finish takes both).
+                if (remainingNanos() <= 0) {
+                    timeout("stream-gap")
+                    return 0
+                }
                 growthLock.lock()
                 try {
                     if (bytes <= offset && outcome == null && !stopped(job)) {
                         try {
-                            growthSignal.await(50L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                            growthSignal.await(minOf(remainingNanos(), 50_000_000L), TimeUnit.NANOSECONDS)
                         } catch (_: InterruptedException) {
                             Thread.currentThread().interrupt()
                         }
@@ -801,13 +832,22 @@ class MultiSegmentSynthesizer(
             }
         }
 
-        private fun timeout() {
-            synchronized(this) {
+        private fun timeout(source: String) {
+            val entered = System.nanoTime()
+            val locked: Long
+            val upstream = synchronized(this) {
                 if (finished.get()) return
-                request.timing.failure("spool-deadline")
-                finish(SpoolOutcome(false, file, SynthesisError.SYNTHESIS_FAILED, "合成超时", bytes))
+                locked = System.nanoTime()
+                val producer = handle.getAndSet(null)
+                finish(SpoolOutcome(false, file, SynthesisError.SYNTHESIS_FAILED, "合成超时", bytes, timedOut = true))
+                producer
             }
-            handle.getAndSet(null)?.cancel()
+            val finishedAt = System.nanoTime()
+            upstream?.let { BackendScheduler.cancelAfterTimeout(it) }
+            request.timing.add("late-ms", TimeUnit.NANOSECONDS.toMillis(entered - deadline))
+            request.timing.add("lock-ms", TimeUnit.NANOSECONDS.toMillis(locked - entered))
+            request.timing.add("finish-ms", TimeUnit.NANOSECONDS.toMillis(finishedAt - locked))
+            request.timing.failure("spool-deadline · $source")
         }
 
         /** 取消时由 cancel() 调用：立即结束等待，绝不重试。 */
@@ -816,10 +856,10 @@ class MultiSegmentSynthesizer(
             finish(SpoolOutcome(false, file, SynthesisError.CANCELLED, "已取消", bytes))
         }
 
-        fun await(timeoutMs: Long): SpoolOutcome {
+        fun await(): SpoolOutcome {
             try {
-                if (!done.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)) {
-                    timeout()
+                if (!done.await(remainingNanos(), TimeUnit.NANOSECONDS)) {
+                    timeout("completion")
                 }
             } catch (interrupted: InterruptedException) {
                 cancel()
@@ -857,6 +897,7 @@ class MultiSegmentSynthesizer(
         }
 
         override fun onAudio(pcm: ByteArray, offset: Int, length: Int) {
+            if (remainingNanos() <= 0) { timeout("late-pcm"); return }
             var cancelProducer = false
             var grew = false
             synchronized(this) {
@@ -881,7 +922,7 @@ class MultiSegmentSynthesizer(
         }
 
         override fun onComplete() {
-            if (request.remainingTimeoutMillis() == 0L) { timeout(); return }
+            if (remainingNanos() <= 0) { timeout("late-complete"); return }
             synchronized(this) {
                 if (job.cancelled.get() || closed.get()) {
                     finish(SpoolOutcome(false, file, SynthesisError.CANCELLED, "已取消", bytes))
@@ -923,10 +964,13 @@ class MultiSegmentSynthesizer(
         val code: Int,
         val message: String?,
         val bytes: Long,
+        val timedOut: Boolean = false,
     )
 
-    private fun buildRequest(job: Job, planned: PlannedSegment, voice: VoiceDescriptor): SynthesisRequest =
-        SynthesisRequest(
+    private fun buildRequest(job: Job, planned: PlannedSegment, voice: VoiceDescriptor): SynthesisRequest {
+        val now = System.nanoTime()
+        val deadline = job.limitDeadline(now + timeoutMillis(planned.segment.text.length, job.timeoutMs) * 1_000_000L)
+        return SynthesisRequest(
             text = planned.segment.text,
             voiceId = voice.systemName,
             rate = app.noveltts.engine.api.SynthesisParameters.rate(job.rate * voice.defaultSpeed * planned.segment.speechRate),
@@ -935,8 +979,9 @@ class MultiSegmentSynthesizer(
             options = job.options,
             requestId = job.requestId,
             segmentId = planned.segment.id,
-            deadlineNanos = System.nanoTime() + timeoutMillis(planned.segment.text.length, job.timeoutMs) * 1_000_000L,
-        )
+            deadlineNanos = deadline,
+        ).also { it.timing.add("budget-ms", TimeUnit.NANOSECONDS.toMillis(deadline - now)) }
+    }
 
     /** 统一的终止路径：取消或已失败时不再回调，保证 listener 只收到一次 onError。 */
     private fun failJob(job: Job, index: Int, code: Int, message: String?) {
@@ -965,10 +1010,13 @@ class MultiSegmentSynthesizer(
         val requestId: String,
         /** 当前段回放期间提前准备下一段。 */
         val lookahead: Boolean,
+        private val requestDeadlineNanos: Long?,
     ) {
         private val createdAt = System.nanoTime()
         fun elapsedMs(): Long = (System.nanoTime() - createdAt) / 1_000_000
-        val dispatched = AtomicBoolean(false)
+        fun expired() = requestDeadlineNanos != null && System.nanoTime() - requestDeadlineNanos >= 0L
+        fun limitDeadline(deadline: Long) =
+            if (requestDeadlineNanos != null && deadline - requestDeadlineNanos > 0L) requestDeadlineNanos else deadline
         val cancelled = AtomicBoolean(false)
         val started = AtomicBoolean(false)
         val failed = AtomicBoolean(false)

@@ -164,10 +164,12 @@ class MultiSegmentSynthesizerTest {
         // Timeout cancels once and ignores late callbacks
         val timeoutRoot = temp.newFolder()
         val timeoutCancels = AtomicInteger()
+        val cancelledOnce = CountDownLatch(1)
         val timeoutSynth = MultiSegmentSynthesizer(spoolDir = timeoutRoot, timeoutMillis = { _, _ -> 80L }, engineCall = { _, _, listener ->
             object : SynthesisHandle {
                 override fun cancel() {
                     timeoutCancels.incrementAndGet()
+                    cancelledOnce.countDown()
                     listener.onStart(24_000, 2, 1)
                     listener.onAudio(byteArrayOf(1, 0), 0, 2)
                     listener.onComplete()
@@ -179,6 +181,7 @@ class MultiSegmentSynthesizerTest {
             timeoutSynth.synthesize(listOf(PlannedSegment(PipelineSegment("test", false, primary.systemName), primary)), 1f, 1f, 1f, recorder)
             assertTrue(recorder.done.await(5, TimeUnit.SECONDS))
             assertEquals(SynthesisError.SYNTHESIS_FAILED, recorder.error)
+            assertTrue(cancelledOnce.await(2, TimeUnit.SECONDS))
             assertEquals(1, timeoutCancels.get())
             assertEquals(0, recorder.pcm.size())
         } finally {
@@ -188,6 +191,244 @@ class MultiSegmentSynthesizerTest {
         assertEquals(170_000L, synthesisTimeoutMillis(1_000, 60_000L))
         assertEquals(100L, SynthesisRequest("test", deadlineNanos = 1_000_000_000L).remainingTimeoutMillis(900_000_000L))
         assertNull(SynthesisRequest("test").remainingTimeoutMillis())
+    }
+
+    @Test
+    fun stalledTimerCannotStrandFirstPcmOrStreamGap() {
+        val edge = primary.copy(engineCode = "edgetts", isOnline = true)
+        val release = CountDownLatch(1)
+        val occupied = CountDownLatch(1)
+        val cancels = CountDownLatch(2)
+        val calls = CopyOnWriteArrayList<String>()
+        val synth = MultiSegmentSynthesizer(spoolDir = temp.newFolder(), cacheEnabled = false,
+            timeoutMillis = { _, _ -> 250L }, engineCall = { _, request, sink ->
+                calls += request.text
+                if (request.text != "silent") {
+                    sink.onStart(24_000, 2, 1)
+                    sink.onAudio(byteArrayOf(1, 0), 0, 2)
+                    if (request.text == "next") sink.onComplete()
+                }
+                object : SynthesisHandle {
+                    override fun cancel() {
+                        sink.onAudio(byteArrayOf(2, 0), 0, 2)
+                        sink.onComplete()
+                        cancels.countDown()
+                    }
+                }
+            })
+        try {
+            // Block just the timer, independently of the provider cancellation implementation.
+            val field = MultiSegmentSynthesizer::class.java.getDeclaredField("deadlines").apply { isAccessible = true }
+            (field.get(synth) as java.util.concurrent.ExecutorService).execute {
+                occupied.countDown()
+                release.await(10, TimeUnit.SECONDS)
+            }
+            assertTrue(occupied.await(2, TimeUnit.SECONDS))
+            for (text in listOf("silent", "gap", "next")) {
+                val out = Recorder()
+                synth.synthesize(listOf(PlannedSegment(PipelineSegment(text, false, edge.systemName), edge)), 1f, 1f, 1f, out)
+                assertTrue(out.done.await(2, TimeUnit.SECONDS))
+                assertEquals(if (text == "next") 0 else SynthesisError.SYNTHESIS_FAILED, out.error)
+                assertEquals(if (text == "silent") 0 else 2, out.pcm.size())
+            }
+            assertTrue(cancels.await(2, TimeUnit.SECONDS))
+            assertEquals(listOf("silent", "gap", "next"), calls.toList())
+        } finally {
+            release.countDown()
+            synth.shutdown()
+        }
+    }
+
+    @Test
+    fun twoSlowProviderCancellationsDoNotBlockNextScheduledRequest() {
+        val scheduler = BackendScheduler()
+        val blocked = CountDownLatch(2)
+        val release = CountDownLatch(1)
+        val completed = CountDownLatch(2)
+        val edge = primary.copy(engineCode = "edgetts", isOnline = true)
+        val synth = MultiSegmentSynthesizer(spoolDir = temp.newFolder(), cacheEnabled = false,
+            timeoutMillis = { len, _ -> if (len == 1) 250L else 3_000L },
+            engineCall = { _, request, sink -> scheduler.submit(this, request, sink) { cb ->
+                if (request.text == "next") {
+                    cb.onStart(24_000, 2, 1)
+                    cb.onAudio(byteArrayOf(1, 0), 0, 2)
+                    cb.onComplete()
+                }
+                object : SynthesisHandle {
+                    override fun cancel() {
+                        if (request.text == "next") return
+                        blocked.countDown()
+                        release.await(8, TimeUnit.SECONDS)
+                        cb.onComplete()
+                        completed.countDown()
+                    }
+                }
+            } })
+        fun submit(text: String) = Recorder().also { out ->
+            synth.synthesize(listOf(PlannedSegment(PipelineSegment(text, false, edge.systemName), edge)), 1f, 1f, 1f, out)
+        }
+        try {
+            for (text in listOf("a", "b")) {
+                val silent = submit(text)
+                assertTrue(silent.done.await(2, TimeUnit.SECONDS))
+                assertEquals(SynthesisError.SYNTHESIS_FAILED, silent.error)
+            }
+            assertTrue(blocked.await(2, TimeUnit.SECONDS))
+            val next = submit("next")
+            assertTrue(next.done.await(2, TimeUnit.SECONDS))
+            assertEquals(0, next.error)
+            assertArrayEquals(byteArrayOf(1, 0), next.pcm.toByteArray())
+        } finally {
+            release.countDown()
+            synth.shutdown()
+        }
+        assertTrue(completed.await(2, TimeUnit.SECONDS))
+    }
+
+    @Test
+    fun handleReturnedAfterTimeoutCannotBlockPlanInCancel() {
+        val blocked = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val synth = MultiSegmentSynthesizer(spoolDir = temp.newFolder(), timeoutMillis = { _, _ -> 100L },
+            engineCall = { _, request, sink ->
+                // Force the timeout before the handle exists without relying on thread scheduling.
+                while (System.nanoTime() < request.deadlineNanos!!) Thread.sleep(5)
+                sink.onComplete()
+                object : SynthesisHandle {
+                    override fun cancel() {
+                        blocked.countDown()
+                        release.await(5, TimeUnit.SECONDS)
+                    }
+                }
+            })
+        try {
+            val out = Recorder()
+            synth.synthesize(listOf(PlannedSegment(PipelineSegment("late", false, primary.systemName), primary)),
+                1f, 1f, 1f, out)
+            assertTrue(blocked.await(2, TimeUnit.SECONDS))
+            assertTrue(out.done.await(1, TimeUnit.SECONDS))
+            assertEquals(SynthesisError.SYNTHESIS_FAILED, out.error)
+        } finally {
+            release.countDown()
+            synth.shutdown()
+        }
+    }
+
+    @Test
+    fun expiredQueueEntryAndRetryDoNotRestartHttpBudget() {
+        val calls = CopyOnWriteArrayList<String>()
+        val pending = LinkedBlockingQueue<SynthesisListener>()
+        val budgets = LinkedBlockingQueue<Long>()
+        val synth = MultiSegmentSynthesizer(spoolDir = temp.newFolder(), retryPolicy = RetryPolicy(3),
+            engineCall = { _, request, listener ->
+                calls += request.text
+                if (request.text == "head") pending.put(listener) else {
+                    budgets.put(request.deadlineNanos!!)
+                    listener.onError(SynthesisError.NETWORK_FAILED, "offline")
+                }
+                object : SynthesisHandle { override fun cancel() {} }
+            })
+        fun submit(text: String, deadline: Long?) = Recorder().also { out ->
+            synth.synthesize(listOf(PlannedSegment(PipelineSegment(text, false, primary.systemName), primary)),
+                1f, 1f, 1f, out, requestDeadlineNanos = deadline)
+        }
+        try {
+            val head = submit("head", null)
+            val first = pending.poll(2, TimeUnit.SECONDS)!!
+            val expired = submit("expired", System.nanoTime() + 20_000_000L)
+            assertTrue(!expired.done.await(50, TimeUnit.MILLISECONDS))
+            first.onStart(24_000, 2, 1)
+            first.onAudio(byteArrayOf(1, 0), 0, 2)
+            first.onComplete()
+            assertTrue(head.done.await(2, TimeUnit.SECONDS))
+            assertTrue(expired.done.await(2, TimeUnit.SECONDS))
+            assertEquals(SynthesisError.SYNTHESIS_FAILED, expired.error)
+            val cap = System.nanoTime() + 200_000_000L
+            val short = submit("short", cap)
+            assertTrue(short.done.await(2, TimeUnit.SECONDS))
+            assertEquals(cap, budgets.remove())
+            assertEquals(listOf("head", "short"), calls.toList())
+        } finally { synth.shutdown() }
+    }
+
+    @Test
+    fun cancelledQueuedRequestNeverReachesEngineAfterSilentHeadIsStopped() {
+        val edge = primary.copy(engineCode = "edgetts", isOnline = true)
+        val calls = CopyOnWriteArrayList<String>()
+        val pending = LinkedBlockingQueue<SynthesisListener>()
+        val cancelled = CountDownLatch(1)
+        val synth = MultiSegmentSynthesizer(spoolDir = temp.newFolder(), engineCall = { _, request, listener ->
+            calls += request.text
+            if (request.text == "head") pending.add(listener) else {
+                listener.onStart(24_000, 2, 1)
+                listener.onAudio(byteArrayOf(2, 0), 0, 2)
+                listener.onComplete()
+            }
+            object : SynthesisHandle { override fun cancel() { cancelled.countDown() } }
+        })
+        fun submit(text: String, out: Recorder) = synth.synthesize(
+            listOf(PlannedSegment(PipelineSegment(text, false, edge.systemName), edge)), 1f, 1f, 1f, out,
+        )
+        try {
+            val first = Recorder()
+            val head = submit("head", first)
+            val late = pending.poll(5, TimeUnit.SECONDS)!!
+            val skipped = Recorder()
+            submit("queued", skipped).cancel()
+            val next = Recorder()
+            submit("next", next)
+            assertEquals(listOf("head"), calls.toList())
+            head.cancel()
+            assertTrue(cancelled.await(5, TimeUnit.SECONDS))
+            late.onStart(24_000, 2, 1)
+            late.onAudio(byteArrayOf(1, 0), 0, 2)
+            late.onComplete()
+            assertTrue(next.done.await(5, TimeUnit.SECONDS))
+            assertEquals(listOf("head", "next"), calls.toList())
+            assertEquals(0, first.pcm.size() + skipped.pcm.size())
+            assertEquals(0, next.error)
+            assertArrayEquals(byteArrayOf(2, 0), next.pcm.toByteArray())
+        } finally {
+            synth.shutdown()
+        }
+    }
+
+    @Test
+    fun silentStreamingPrefetchTimesOutAfterFirstSegmentAndReleasesPlan() {
+        val edge = primary.copy(engineCode = "edgetts", isOnline = true)
+        val cancelled = CountDownLatch(1)
+        val synth = MultiSegmentSynthesizer(
+            spoolDir = temp.newFolder(), silenceBetweenSegmentsMs = 0,
+            timeoutMillis = { length, _ -> if (length == 2) 200L else 5_000L },
+            engineCall = { _, request, listener ->
+                if (request.text != "bb") {
+                    listener.onStart(24_000, 2, 1)
+                    listener.onAudio(byteArrayOf(1, 0), 0, 2)
+                    listener.onComplete()
+                }
+                object : SynthesisHandle {
+                    override fun cancel() { if (request.text == "bb") cancelled.countDown() }
+                }
+            },
+        )
+        val segments = listOf("a", "bb").map { text ->
+            PlannedSegment(PipelineSegment(text, false, edge.systemName, id = text, roleId = text), edge)
+        }
+        try {
+            val out = Recorder()
+            synth.synthesize(segments, 1f, 1f, 1f, out, lookahead = true)
+            assertTrue(out.done.await(5, TimeUnit.SECONDS))
+            assertTrue(cancelled.await(5, TimeUnit.SECONDS))
+            assertArrayEquals(byteArrayOf(1, 0), out.pcm.toByteArray())
+            assertEquals(SynthesisError.SYNTHESIS_FAILED, out.error)
+            val next = Recorder()
+            synth.synthesize(segments.take(1), 1f, 1f, 1f, next)
+            assertTrue(next.done.await(5, TimeUnit.SECONDS))
+            assertEquals(0, next.error)
+            assertArrayEquals(byteArrayOf(1, 0), next.pcm.toByteArray())
+        } finally {
+            synth.shutdown()
+        }
     }
 
     @Test

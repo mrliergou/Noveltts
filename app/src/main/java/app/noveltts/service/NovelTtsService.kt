@@ -47,7 +47,7 @@ class NovelTtsService : TextToSpeechService() {
     private val stopPlaybackReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == PlaybackSession.ACTION_STOP_SYNTHESIS &&
-                intent.getStringExtra(PlaybackSession.EXTRA_SESSION_ID) == null) active?.fail(TextToSpeech.ERROR_SERVICE)
+                intent.getStringExtra(PlaybackSession.EXTRA_SESSION_ID) == null) active?.fail(TextToSpeech.ERROR_SERVICE, "notification-stop")
         }
     }
 
@@ -87,7 +87,7 @@ class NovelTtsService : TextToSpeechService() {
         runCatching { unregisterReceiver(stopPlaybackReceiver) }
         val nextGen = stopGeneration.incrementAndGet()
         app.noveltts.audio.BgmCoordinator.onSystemTtsStop(nextGen)
-        active?.stop()
+        active?.stop("service-destroy")
         active = null
         if (dependenciesDelegate.isInitialized()) runCatching { dependencies.close() }
         super.onDestroy()
@@ -144,7 +144,7 @@ class NovelTtsService : TextToSpeechService() {
     override fun onSynthesizeText(request: SynthesisRequest, callback: SynthesisCallback) {
         val requestId = java.util.UUID.randomUUID().toString().take(8)
         val timing = app.noveltts.engine.RequestTiming(requestId, null)
-        val session = SynthesisCallbackPump()
+        val session = SynthesisCallbackPump(requestId = requestId)
         val generation = stopGeneration.get()
         active = session
         if (generation != stopGeneration.get()) session.stop()
@@ -313,7 +313,7 @@ class NovelTtsService : TextToSpeechService() {
         val lease = PlaybackSession.open(
             context = this,
             requiresNetwork = plan.segments.any { it.voice.isOnline || it.standbyVoice?.isOnline == true },
-            controls = PlaybackSession.Controls(onStop = { session.fail(TextToSpeech.ERROR_SERVICE) }),
+            controls = PlaybackSession.Controls(onStop = { session.fail(TextToSpeech.ERROR_SERVICE, "notification-stop") }),
             mediaToken = null,
             initialNotification = systemNotification(plan.segments.first()),
         )

@@ -69,6 +69,85 @@ class BackendSchedulerAndRetryTest {
     }
 
     @Test
+    fun cancellationDuringStartRestoresCapacityAfterLateHandleOrException() {
+        for (throws in listOf(false, true)) {
+            val scheduler = BackendScheduler(1, 1)
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val cancelled = AtomicInteger()
+            val lateCancel = CountDownLatch(1)
+            val task = scheduler.submit(this, SynthesisRequest("starting"), object : Listener() {
+                override fun onError(code: Int, message: String?) {
+                    if (code == SynthesisError.CANCELLED) cancelled.incrementAndGet()
+                }
+            }) {
+                entered.countDown()
+                check(release.await(3, TimeUnit.SECONDS))
+                if (throws) error("start failed")
+                object : SynthesisHandle { override fun cancel() { lateCancel.countDown() } }
+            }
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            BackendScheduler.cancelAfterTimeout(task)
+            val held = CountDownLatch(1)
+            val done = CountDownLatch(1)
+            val busy = AtomicInteger()
+            val listener = object : Listener() {
+                override fun onError(code: Int, message: String?) {
+                    if (code == SynthesisError.BUSY) busy.incrementAndGet()
+                }
+            }
+            val next = scheduler.submit(this, SynthesisRequest("second"), listener) {
+                held.countDown()
+                object : SynthesisHandle { override fun cancel() {} }
+            }
+            scheduler.submit(this, SynthesisRequest("over budget"), listener) { error("unexpected start") }
+            assertEquals(1, busy.get())
+            release.countDown()
+            assertTrue(held.await(2, TimeUnit.SECONDS))
+            if (!throws) assertTrue(lateCancel.await(2, TimeUnit.SECONDS))
+            // The cleanup worker releases its reservation immediately after cancel returns.
+            val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+            do {
+                val before = busy.get()
+                scheduler.submit(this, SynthesisRequest("queued"), listener) { cb ->
+                    cb.onComplete()
+                    done.countDown()
+                    object : SynthesisHandle { override fun cancel() {} }
+                }
+                if (busy.get() == before) break
+                Thread.sleep(5)
+            } while (System.nanoTime() < until)
+            next.cancel()
+            assertTrue(done.await(2, TimeUnit.SECONDS))
+            assertEquals(1, cancelled.get())
+        }
+    }
+
+    @Test
+    fun expiredBackendTaskNeverStartsAndReleasesSlot() {
+        val scheduler = BackendScheduler(1, 2)
+        val failed = CountDownLatch(1)
+        val next = CountDownLatch(1)
+        val entered = AtomicInteger()
+        scheduler.submit(this, SynthesisRequest("expired", deadlineNanos = System.nanoTime() - 1), object : Listener() {
+            override fun onError(code: Int, message: String?) {
+                if (code == SynthesisError.SYNTHESIS_FAILED) failed.countDown()
+            }
+        }) {
+            entered.incrementAndGet()
+            error("expired request reached provider")
+        }
+        scheduler.submit(this, SynthesisRequest("next"), Listener()) { sink ->
+            sink.onComplete()
+            next.countDown()
+            object : SynthesisHandle { override fun cancel() {} }
+        }
+        assertTrue(failed.await(2, TimeUnit.SECONDS))
+        assertTrue(next.await(2, TimeUnit.SECONDS))
+        assertEquals(0, entered.get())
+    }
+
+    @Test
     fun retryPolicyClassifiesTransientFatalAndStandbyEligibility() {
         assertTrue(isTransient(SynthesisError.NETWORK_FAILED))
         assertTrue(isTransient(SynthesisError.SYNTHESIS_FAILED))

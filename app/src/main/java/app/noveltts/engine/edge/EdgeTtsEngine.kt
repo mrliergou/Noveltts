@@ -38,6 +38,11 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 
+internal class EdgeFirstFrame(reused: Boolean, private val sentNanos: Long) {
+    val limitMs = if (reused) 5_000L else 10_000L
+    fun remainingMs(now: Long) = (limitMs - TimeUnit.NANOSECONDS.toMillis(now - sentNanos)).coerceAtLeast(0)
+}
+
 /** Microsoft Edge Read Aloud 非官方在线引擎（支持 WebSocket 连接复用与 MP3 流式增量解码）。 */
 class EdgeTtsEngine(
     private val settings: SettingsStore,
@@ -147,6 +152,7 @@ class EdgeTtsEngine(
             val pooled = if (tryReused) acquireIdleSocket(endpointKey) else null
             val reused = pooled != null
             tryReused = false
+            if (!reused) request.timing.enter("edge-opening")
             val socket = pooled ?: openSocketWithClockRetry(endpointKey, request, cancelled, pendingHandshake, pendingOpenLatch)
             if (reused) {
                 request.timing.mark("connected-reused")
@@ -196,27 +202,34 @@ class EdgeTtsEngine(
             }
 
             try {
+                if (request.remainingTimeoutMillis() == 0L) throw IOException("在线语音服务响应超时")
                 if (!socket.send(ssmlMessage(ssml, turnId))) {
                     throw IOException("在线语音连接写入失败")
                 }
-                val turnSentNanos = System.nanoTime()
+                val firstFrame = EdgeFirstFrame(reused, System.nanoTime())
+                request.timing.enter(if (reused) "edge-wait-reused" else "edge-wait-new")
                 while (true) {
                     if (cancelled.get() || closed.get()) return
                     val remaining = request.remainingTimeoutMillis() ?: error("缺少请求截止时间")
                     if (remaining <= 0L) throw IOException("在线语音服务响应超时")
-                    if (reused && !decodeMarked &&
-                        TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - turnSentNanos) >= REUSED_FIRST_AUDIO_TIMEOUT_MS
+                    val wait = if (decodeMarked) remaining else minOf(remaining, firstFrame.remainingMs(System.nanoTime()))
+                    val event = events.poll(minOf(wait, 250L), TimeUnit.MILLISECONDS)
+                    if (cancelled.get() || closed.get()) return
+                    if (request.remainingTimeoutMillis() == 0L) throw IOException("在线语音服务响应超时")
+                    // Use arrival time so a queued, on-time frame survives a delayed decoder wake-up.
+                    if (!decodeMarked && (event == null || event is StreamEvent.Audio) &&
+                        firstFrame.remainingMs(event?.receivedNanos ?: System.nanoTime()) == 0L
                     ) {
-                        DiagnosticsLog.warn(Category.ENGINE, "Edge 复用连接首包超时，自动重建连接")
-                        throw IOException("Edge 复用连接首包响应超时")
+                        request.timing.failure("edge-first-frame-timeout · limit=${firstFrame.limitMs}ms")
+                        throw IOException(if (reused) "Edge 复用连接首包响应超时" else "Edge 新连接首包响应超时")
                     }
-                    val event = events.poll(minOf(remaining, 250L), TimeUnit.MILLISECONDS) ?: continue
                     when (event) {
+                        null -> continue
                         StreamEvent.Cancelled -> return
                         is StreamEvent.Audio -> {
                             if (!decodeMarked) {
                                 decodeMarked = true
-                                request.timing.mark("decode-start")
+                                request.timing.enter("decode-start")
                             }
                             decoder.feed(event.payload)
                         }
@@ -340,6 +353,7 @@ class EdgeTtsEngine(
                 if (parsed.header.contains("Content-Type") && !parsed.header.contains("audio/mpeg")) return
                 if (!turn.matchesHeader(parsed.header)) return
                 if (parsed.payload.isEmpty()) return
+                val receivedNanos = System.nanoTime()
                 turn.request.timing.mark("first-compressed-frame")
                 try {
                     val currentBytes = turn.compressedBytes.get()
@@ -350,7 +364,7 @@ class EdgeTtsEngine(
                     holder.get()?.closeNow()
                     return
                 }
-                turn.events.offer(StreamEvent.Audio(parsed.payload))
+                turn.events.offer(StreamEvent.Audio(parsed.payload, receivedNanos))
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
@@ -542,7 +556,7 @@ class EdgeTtsEngine(
     private fun edgeDate(): String = DATE_FORMAT.format(Instant.now())
 
     private sealed interface StreamEvent {
-        class Audio(val payload: ByteArray) : StreamEvent
+        class Audio(val payload: ByteArray, val receivedNanos: Long) : StreamEvent
         data object TurnEnd : StreamEvent
         data object Cancelled : StreamEvent
         class Failure(val error: Throwable) : StreamEvent
@@ -616,8 +630,6 @@ class EdgeTtsEngine(
     companion object {
         const val CODE = "edgetts"
         private const val TAG = "EdgeTtsEngine"
-        /** 复用 WebSocket 发完 SSML 后若 5 秒内未收到任何音频帧，判定半开连接并自动新建连接重试。 */
-        private const val REUSED_FIRST_AUDIO_TIMEOUT_MS = 5_000L
 
         /** Edge 朗读接口只接受来自该浏览器扩展的 Origin，缺了会 403。 */
         private const val ORIGIN = "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold"

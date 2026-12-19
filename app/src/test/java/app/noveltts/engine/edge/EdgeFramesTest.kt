@@ -8,6 +8,17 @@ import org.junit.Test
 
 class EdgeFramesTest {
 
+    @Test fun firstFrameDeadlineUsesTimeSinceSendAndConnectionType() {
+        val sent = 2_000_000_000L
+        val fresh = EdgeFirstFrame(false, sent)
+        val reused = EdgeFirstFrame(true, sent)
+        assertEquals(1L, reused.remainingMs(sent + 4_999_999_999L))
+        assertEquals(0L, reused.remainingMs(sent + 5_000_000_000L))
+        assertEquals(5_000L, fresh.remainingMs(sent + 5_000_000_000L))
+        assertEquals(0L, fresh.remainingMs(sent + 10_000_000_000L))
+        assertEquals(0L, fresh.remainingMs(sent + 300_000_000_000L))
+    }
+
     private fun frame(header: String, payload: ByteArray): ByteArray {
         val headerBytes = header.toByteArray(Charsets.ISO_8859_1)
         val length = headerBytes.size

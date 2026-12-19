@@ -36,6 +36,8 @@ Status: implemented
 
 ## Existing decisions
 
+[流式等待与转发队列](2026-12-16-streaming-timeouts-and-forward-queue.md)补充调度任务超时取消、逻辑槽释放与提供方清理的先后顺序。
+
 - 与[Edge 流式解码与规则缓存](../architecture/2026-12-09-edge-streaming-and-rules-ipc-cache.md)、[通用在线语音包流式加速管线](../architecture/2026-12-09-unified-online-streaming-pipeline.md)、[MiMo 增量音频交付与阶段诊断](../architecture/2026-12-05-mimo-streaming-and-stage-timing.md)、[声音参数与额度保护](../feature/2026-12-02-sound-filter-budget-and-online-params.md)、[后台加载与读盘写入隔离](../architecture/2026-12-01-background-loading-and-reading-writes.md)、[角色识别与说话人归属引擎重构](../architecture/2026-12-11-character-recognition-architecture-redesign.md)部分重叠并互链：本篇修补上述模块在全仓审查与二次反向复审中暴露的并发、超时、缓存与主线程缺陷，不改变既有架构与格式决定。
 - 与同期[全仓死代码清理与低风险去冗余](../simplification/2026-12-11-dead-code-removal-and-ui-debloating.md)并行实施、职责分离。
 
