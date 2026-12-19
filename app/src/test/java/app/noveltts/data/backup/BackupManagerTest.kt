@@ -1,5 +1,6 @@
 package app.noveltts.data.backup
 
+import app.noveltts.audio.ChapterSfxPreset
 import app.noveltts.data.config.BookLibraryJson
 import app.noveltts.data.config.BookRolesRepository
 import app.noveltts.data.config.ReadingProfile
@@ -154,6 +155,17 @@ class BackupManagerTest {
         assertTrue(BackupManager.parse(nullCreds.toString()).credentials?.isEmpty != false)
         val nullReplacement = RulesImport.previewReplacements("""{"schema":2,"items":[{"find":"a","replaceWith":null}]}""", emptyList(), emptyList())
         assertEquals("", nullReplacement.entries.single().rule.replaceWith)
+    }
+
+    @Test
+    fun chapterSfxPresetsRoundTripByNameAndUnknownPresetsUsePageTurn() {
+        for (preset in ChapterSfxPreset.entries) {
+            val settings = mapOf("chapterSfxPreset" to preset.name)
+            val backup = BackupManager.exportJson(RuleSet(), RuleSet(), settings)
+            assertEquals(settings, BackupSettings.normalize(BackupManager.parse(backup).settings))
+        }
+        val unknown = BackupSettings.normalize(mapOf("chapterSfxPreset" to "future"))
+        assertEquals("PAGE_TURN", unknown["chapterSfxPreset"])
     }
 
     @Test

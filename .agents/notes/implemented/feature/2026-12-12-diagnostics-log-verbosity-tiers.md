@@ -8,10 +8,10 @@ Status: implemented
 
 ## Decision
 
-- **三档日志级别与独立容量配额（[DiagnosticsLog.kt](../../../../app/src/main/java/app/noveltts/engine/DiagnosticsLog.kt)、[SettingsStore.kt](../../../../app/src/main/java/app/noveltts/data/settings/SettingsStore.kt)）**：
+- **三档日志级别与实时窗口**。磁盘配额与历史读取由[按容量保留与分页浏览](2026-12-17-diagnostics-byte-budget-and-history.md)接管。
   - `OFF`（关闭）：入口直接返回，0 内存条目、0 磁盘写入。
-  - `BASIC`（基础，默认）：仅记录 `WARN` / `ERROR`，内存上限 300 条、磁盘最多 3 × 256 KB（~768 KB）。
-  - `VERBOSE`（详细 / 开发者模式）：记录全部 `DEBUG/INFO/WARN/ERROR`，内存上限提升至 **2,000 条**、磁盘轮转提升至 **12 × 1 MB（~12 MB，可覆盖 6–8 小时连续听书）**。
+  - `BASIC`（基础，默认）仅记录 `WARN` / `ERROR`，实时窗口上限 300 条。
+  - `VERBOSE`（详细）记录全部 `DEBUG/INFO/WARN/ERROR`，实时窗口上限 2,000 条。
 - **实时切换入口（[LogPage.kt](../../../../app/src/main/java/app/noveltts/ui/log/LogPage.kt)）**：在「诊断日志」页顶部提供「关闭 / 基础 / 详细」三段芯片，切换后持久化到 `SettingsStore.logVerbosity` 并立即生效；`MainViewModel` 与 `NovelTtsService` 启动时同步加载。
 - **补充脱敏详细埋点**：在 [BgmCoordinator.kt](../../../../app/src/main/java/app/noveltts/audio/BgmCoordinator.kt)（伴播来源、模式、全局×单曲实际音量）、[NovelTtsService.kt](../../../../app/src/main/java/app/noveltts/service/NovelTtsService.kt)（角色归属来源计数与替换规则命中计数）及 [SynthesisCallbackPump.kt](../../../../app/src/main/java/app/noveltts/service/SynthesisCallbackPump.kt)（首包防抖预缓冲刷出字节与等待时长）补齐脱敏 `DEBUG` 日志，绝不输出小说原文。
 

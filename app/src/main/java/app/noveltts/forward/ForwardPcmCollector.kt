@@ -1,5 +1,7 @@
 package app.noveltts.forward
 
+import app.noveltts.engine.Category
+import app.noveltts.engine.DiagnosticsLog
 import app.noveltts.engine.api.AudioBudget
 import app.noveltts.engine.api.ResourceLimitException
 import app.noveltts.engine.api.SynthesisError
@@ -11,6 +13,7 @@ import java.util.concurrent.TimeUnit
 internal class ForwardPcmCollector(
     private val maximumBytes: Long = 32L * 1024 * 1024,
     private val pcm: ByteArrayOutputStream = ByteArrayOutputStream(),
+    private val context: ForwardRequestContext? = null,
 ) : SynthesisListener {
     private val done = CountDownLatch(1)
     private val lock = Any()
@@ -28,6 +31,10 @@ internal class ForwardPcmCollector(
             try {
                 AudioBudget.check(this.pcm.size().toLong(), length.toLong(), maximumBytes, "HTTP PCM")
                 this.pcm.write(pcm, offset, length)
+                if (length > 0 && this.pcm.size() == length) context?.let {
+                    DiagnosticsLog.key(Category.SPEECH,
+                        "HTTP 请求 ${it.id} 收到首块合成音频", "elapsed=${it.elapsedMs()}ms")
+                }
             } catch (error: ResourceLimitException) {
                 onError(SynthesisError.RESOURCE_LIMIT, error.message)
             } catch (error: OutOfMemoryError) {

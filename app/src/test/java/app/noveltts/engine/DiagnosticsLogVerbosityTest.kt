@@ -28,6 +28,6 @@ class DiagnosticsLogVerbosityTest {
         repeat(600) { idx -> logger.debug(Category.SPEECH, "msg-$idx") }
         assertTrue("VERBOSE should retain >500 entries", logger.entries().size > 500)
         assertTrue(LogVerbosity.VERBOSE.maxMemoryEntries > LogVerbosity.BASIC.maxMemoryEntries)
-        assertTrue(LogVerbosity.VERBOSE.maxHistoryFiles > LogVerbosity.BASIC.maxHistoryFiles)
+        assertTrue(LogVerbosity.VERBOSE.fileBytesCap > LogVerbosity.BASIC.fileBytesCap)
     }
 }

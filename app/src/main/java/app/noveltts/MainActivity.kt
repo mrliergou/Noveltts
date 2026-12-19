@@ -14,7 +14,7 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
-import app.noveltts.engine.DiagnosticsLog
+import app.noveltts.data.settings.SettingsStore
 import app.noveltts.ui.AppSection
 import app.noveltts.ui.MainViewModel
 import app.noveltts.ui.NovelTtsScreen
@@ -39,8 +39,7 @@ class MainActivity : ComponentActivity() {
         pendingPackUrl = savedInstanceState?.getString(STATE_PACK_URL)
         pendingCatalogUrl = savedInstanceState?.getString(STATE_CATALOG_URL)
         // 诊断日志落盘：只挂载不 detach，进程活着就一直异步追加；目录不可写时静默退化为纯内存。
-        DiagnosticsLog.attachStore(filesDir)
-        DiagnosticsLog.restoreRecent()
+        SettingsStore(this).attachDiagnostics()
         if (savedInstanceState == null) {
             handleOpenIntent(intent)
             handleSharedText(intent)

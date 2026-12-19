@@ -209,6 +209,23 @@ class SettingsStore(context: Context) {
             preferences.edit().putString(KEY_LOG_VERBOSITY, normalized).apply()
         }
 
+    var logDiskMiB: Int
+        get() = synchronized(CONFIGURATION_LOCK) {
+            preferences.getInt(KEY_LOG_DISK_MIB, DiagnosticsLog.DEFAULT_DISK_MIB)
+                .takeIf { it in DiagnosticsLog.diskOptionsMiB } ?: DiagnosticsLog.DEFAULT_DISK_MIB
+        }
+        set(value) = synchronized(CONFIGURATION_LOCK) {
+            require(value in DiagnosticsLog.diskOptionsMiB)
+            preferences.edit().putInt(KEY_LOG_DISK_MIB, value).apply()
+        }
+
+    fun attachDiagnostics() {
+        DiagnosticsLog.setVerbosity(app.noveltts.engine.LogVerbosity.fromStorage(logVerbosity))
+        DiagnosticsLog.setDiskLimitMiB(logDiskMiB)
+        DiagnosticsLog.attachStore(appContext.filesDir)
+        DiagnosticsLog.restoreRecent()
+    }
+
     var chapterSfxEnabled: Boolean
         get() = synchronized(CONFIGURATION_LOCK) {
             preferences.getBoolean(KEY_CHAPTER_SFX_ENABLED, DEFAULT_CHAPTER_SFX_ENABLED)
@@ -545,6 +562,7 @@ class SettingsStore(context: Context) {
         private const val KEY_CHAPTER_SFX_PRESET = "chapterSfxPreset"
         private const val KEY_CHAPTER_SFX_VOLUME = "chapterSfxVolume"
         private const val KEY_LOG_VERBOSITY = "logVerbosity"
+        private const val KEY_LOG_DISK_MIB = "logDiskMiB"
         private const val KEY_FORWARD_ENABLED = "forwardEnabled"
         private const val KEY_FORWARD_PORT = "forwardPort"
         private const val KEY_FORWARD_BIND = "forwardBind"

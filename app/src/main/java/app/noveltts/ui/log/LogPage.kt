@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -23,7 +24,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -37,6 +40,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.noveltts.data.settings.SettingsStore
+import app.noveltts.engine.LogCursor
+import app.noveltts.engine.LogHistory
+import app.noveltts.engine.LogPageResult
+import app.noveltts.engine.LogVerbosity
+import app.noveltts.engine.MIB
+import app.noveltts.engine.api.SynthesisError
 import app.noveltts.engine.Category
 import app.noveltts.engine.DiagnosticsLog
 import app.noveltts.engine.Level
@@ -55,6 +65,8 @@ import app.noveltts.ui.theme.Ink
 import app.noveltts.ui.theme.Muted
 import app.noveltts.ui.theme.Teal
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -103,21 +115,55 @@ private enum class LevelFilter {
 }
 
 /** 把日志列表序列化成纯文本，供剪贴板与文件导出共用。 */
-private fun buildLogText(entries: List<LogEntry>, timeFormat: SimpleDateFormat): String {
-    val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date())
-    return buildString {
-        appendLine("NovelTTS 诊断日志")
-        appendLine("导出时间：$stamp")
-        appendLine("共 ${entries.size} 条 · 已脱敏，不含朗读正文、本地路径与密钥")
+private fun Appendable.writeLogs(entries: Sequence<LogEntry>): Int {
+    val timeFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.getDefault())
+    appendLine("NovelTTS 诊断日志 · 最新在前 · 已脱敏")
+    appendLine("导出时间 ${timeFormat.format(Date())}")
+    var count = 0
+    entries.forEach { entry ->
+        append(timeFormat.format(Date(entry.timeMillis)))
+        append(" [").append(entry.level.label()).append("] [").append(entry.category.label()).append("] ")
+        append(entry.message)
+        if (!entry.detail.isNullOrBlank()) append(" — ").append(entry.detail)
         appendLine()
-        entries.forEach { entry ->
-            append(timeFormat.format(Date(entry.timeMillis)))
-            append(" [").append(entry.level.label()).append("] [").append(entry.category.label()).append("] ")
-            append(entry.message)
-            if (!entry.detail.isNullOrBlank()) append(" — ").append(entry.detail)
-            appendLine()
-        }
+        count++
     }
+    appendLine("共 $count 条")
+    return count
+}
+
+private data class LogFilter(val level: LevelFilter, val category: Category?) {
+    fun accepts(entry: LogEntry): Boolean = (category == null || entry.category == category) && when (level) {
+        LevelFilter.ALL -> true
+        LevelFilter.WARN -> entry.level >= Level.WARN
+        LevelFilter.ERROR -> entry.level == Level.ERROR
+    }
+}
+
+/** 保留导出的原始阶段名，界面上补充用户能直接判断的等待阶段与耗时。 */
+internal fun LogEntry.displayMessage(): String {
+    if (category != Category.ENGINE) return message
+    if (message == "edge-close") return "Edge 连接关闭"
+    val stage = message.substringBefore(" · limit=")
+    val label = when (stage.substringAfterLast(" · ")) {
+        "system-first-delivery" -> "首次向系统交付音频"
+        "system-first-speech" -> "首次向系统交付正文语音"
+        "pcm-progress" -> "语音数据写入统计"
+        "edge-connection" -> "Edge 连接信息"
+        "connected" -> "连接已建立"
+        "first-compressed-frame" -> "收到首个压缩音频帧"
+        "first-pcm" -> "生成首块可播放音频"
+        "edge-first-frame-timeout" -> {
+            val limit = message.substringAfter(" · limit=", "").removeSuffix("ms").toLongOrNull()
+            "Edge 等待首帧超时" + (limit?.let { " · 上限 $it ms" } ?: "")
+        }
+        "mimo-error-${SynthesisError.CANCELLED}", "mimo-cancelled" -> "MiMo 合成已取消"
+        "online-cancelled" -> "在线合成已取消"
+        else -> return message
+    }
+    val elapsed = detail?.substringAfter("elapsed=", "")?.substringBefore("ms")?.toLongOrNull()
+    val prefix = stage.substringBeforeLast(" · ").removeSuffix(" · null")
+    return "$prefix · $label" + (elapsed?.let { " · 耗时 $it ms" } ?: "")
 }
 
 /**
@@ -134,6 +180,52 @@ fun LogPage() {
     var expandedKeys by remember { mutableStateOf(emptySet<String>()) }
     var statusLine by remember { mutableStateOf<String?>(null) }
     var confirmClear by remember { mutableStateOf(false) }
+    val settings = remember(context) { SettingsStore(context) }
+    val listState = rememberLazyListState()
+    val usedBytes by DiagnosticsLog.diskBytes.collectAsStateWithLifecycle()
+    var capacity by remember { mutableStateOf(settings.logDiskMiB) }
+    var verbosity by remember { mutableStateOf(LogVerbosity.fromStorage(settings.logVerbosity)) }
+    var showSettings by remember { mutableStateOf(false) }
+    var confirmLimit by remember { mutableStateOf<Int?>(null) }
+    var browsing by remember { mutableStateOf(false) }
+    fun applyLimit(limit: Int) {
+        settings.logDiskMiB = limit
+        DiagnosticsLog.setDiskLimitMiB(limit)
+        capacity = limit
+        browsing = false
+        confirmLimit = null
+    }
+    confirmLimit?.let { limit ->
+        app.noveltts.ui.common.ConfirmDialog(
+            title = "将日志容量缩小到 $limit MiB？",
+            message = "现有日志超过新上限，将立即删除最早的日志文件。需要保留时请先导出。",
+            confirmLabel = "缩小容量",
+            dangerous = true,
+            onConfirm = { applyLimit(limit) },
+            onDismiss = { confirmLimit = null },
+        )
+    }
+    val filter = LogFilter(levelFilter, categoryFilter)
+    var history by remember(browsing) { mutableStateOf<LogHistory?>(null) }
+    var cursors by remember(browsing, filter) { mutableStateOf(listOf(LogCursor())) }
+    var page by remember(browsing, filter, cursors) { mutableStateOf<LogPageResult?>(null) }
+    val loading = browsing && page == null
+    LaunchedEffect(browsing, filter, cursors) {
+        expandedKeys = emptySet()
+        listState.scrollToItem(0)
+        if (!browsing) return@LaunchedEffect
+        val previous = history
+        val cursor = cursors.last()
+        val result = withContext(Dispatchers.IO) {
+            val job = currentCoroutineContext()
+            runCatching {
+                val snapshot = previous ?: DiagnosticsLog.history()
+                snapshot to snapshot.page(cursor) { job.ensureActive(); filter.accepts(it) }
+            }
+        }
+        result.onSuccess { (snapshot, loaded) -> history = snapshot; page = loaded }
+            .onFailure { browsing = false; statusLine = "读取失败：${it.message}" }
+    }
     if (confirmClear) app.noveltts.ui.common.ConfirmDialog(
         title = "清空诊断日志？",
         message = "将清空内存日志和本机日志文件。",
@@ -141,53 +233,47 @@ fun LogPage() {
         dangerous = true,
         onConfirm = {
             confirmClear = false
+            browsing = false
             DiagnosticsLog.clear()
             statusLine = "已清空日志"
         },
         onDismiss = { confirmClear = false },
     )
-    val timeFormat = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
+    val timeFormat = remember { SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.getDefault()) }
     val scope = rememberCoroutineScope()
-    var pendingExport by remember { mutableStateOf<String?>(null) }
-    var pendingCount by remember { mutableStateOf(0) }
+    var pendingExport by remember { mutableStateOf<Sequence<LogEntry>?>(null) }
     var exporting by remember { mutableStateOf(false) }
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
-        val text = pendingExport
-        val count = pendingCount
+        val selection = pendingExport
         pendingExport = null
-        if (uri != null && text != null) scope.launch {
+        if (uri != null && selection != null) scope.launch {
             exporting = true
             try {
                 val result = withContext(Dispatchers.IO) {
                     runCatching {
                         val output = context.contentResolver.openOutputStream(uri, "wt") ?: error("无法打开保存位置")
-                        output.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+                        val job = currentCoroutineContext()
+                        output.bufferedWriter().use { writer ->
+                            writer.writeLogs(selection.onEach { job.ensureActive() })
+                        }
                     }
                 }
-                statusLine = result.fold({ "已保存 $count 条诊断日志" }, { "导出失败：${it.message}" })
+                statusLine = result.fold({ "已保存 $it 条诊断日志" }, { "导出失败：${it.message}" })
             } finally {
                 exporting = false
             }
         }
     }
 
-    val filtered = remember(entries, levelFilter, categoryFilter) {
-        entries.filter { entry ->
-            val levelOk = when (levelFilter) {
-                LevelFilter.ALL -> true
-                LevelFilter.WARN -> entry.level == Level.WARN || entry.level == Level.ERROR
-                LevelFilter.ERROR -> entry.level == Level.ERROR
-            }
-            val categoryOk = categoryFilter == null || entry.category == categoryFilter
-            levelOk && categoryOk
-        }
+    val filtered = if (browsing) page?.entries.orEmpty() else remember(entries, filter) {
+        entries.asReversed().filter(filter::accepts)
     }
 
     val copyLogsToClipboard = {
         val copied = copyToClipboard(
             context = context,
             label = "NovelTTS 诊断日志",
-            text = buildLogText(filtered, timeFormat),
+            text = buildString { writeLogs(filtered.asSequence()) },
             toastMessage = "已复制 ${filtered.size} 条日志",
         )
         statusLine = if (copied) "已复制 ${filtered.size} 条日志到剪贴板" else "当前设备不支持剪贴板"
@@ -195,54 +281,80 @@ fun LogPage() {
 
     val exportToFile = {
         val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.getDefault()).format(Date())
-        pendingExport = buildLogText(filtered, timeFormat)
-        pendingCount = filtered.size
+        pendingExport = history?.entries()?.filter(filter::accepts) ?: filtered.asSequence()
         runCatching { exportLauncher.launch("noveltts-diagnostics-$stamp.txt") }.onFailure { error ->
             pendingExport = null
             statusLine = "无法打开文件选择器：${error.message ?: "设备不支持"}"
         }
     }
 
-    var verbosity by remember {
-        mutableStateOf(
-            app.noveltts.engine.LogVerbosity.fromStorage(
-                app.noveltts.data.settings.SettingsStore(context).logVerbosity,
-            ),
-        )
-    }
-
     WideContentContainer(modifier = Modifier.fillMaxSize()) {
         LazyColumn(
+            state = listState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item(key = "controls") {
                 InsetGroupedSection(
-                    title = "记录与筛选（${filtered.size}/${entries.size} 条）",
-                    footnote = buildString {
-                        append("日志已脱敏，不含朗读正文、本地路径与密钥。")
-                        if (DiagnosticsLog.isStoreAttached()) append(" 已落盘保存，内存保留最近 ${entries.size} 条。")
+                    title = if (browsing) "历史 · 第 ${cursors.size} 页 · ${filtered.size} 条" else "实时 · ${filtered.size}/${entries.size} 条",
+                    footnote = when {
+                        !DiagnosticsLog.isStoreAttached() -> "存储不可用，仅显示实时日志。"
+                        browsing -> "按保存时的顺序倒序显示，每页 500 条。导出包含所有符合筛选的历史记录。"
+                        verbosity == LogVerbosity.OFF -> "已停止记录，可切换到磁盘历史查看旧日志。"
+                        else -> "最新在前。实时页最多显示 ${verbosity.maxMemoryEntries} 条，历史可查更早记录。高频调试和信息日志会限流。"
                     },
                     contentPadding = PaddingValues(14.dp),
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text(
-                            text = "记录模式（详细模式最多保留 2000 条 / 12 MB，适合长时间排障）",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Muted,
-                        )
+                        TextButton(onClick = { showSettings = !showSettings }) {
+                            Text(String.format(
+                                Locale.getDefault(), "%s · 磁盘 %.2f / %d MiB · %s",
+                                verbosity.label, usedBytes.toDouble() / MIB, capacity,
+                                if (showSettings) "收起" else "记录设置",
+                            ))
+                        }
+                        if (showSettings) {
+                            Text(
+                                text = when (verbosity) {
+                                    LogVerbosity.OFF -> "已停止记录，仍可查看历史"
+                                    LogVerbosity.BASIC -> "基础模式仅记录警告和错误"
+                                    LogVerbosity.VERBOSE -> "详细模式记录全部级别，适合排查停声"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Muted,
+                            )
+                            FilterChipRow(
+                                options = LogVerbosity.entries.map { it to it.label },
+                                selected = verbosity,
+                                onSelect = { selected ->
+                                    verbosity = selected
+                                    settings.logVerbosity = selected.name
+                                    DiagnosticsLog.setVerbosity(selected)
+                                    statusLine = "已切换为「${selected.label}」日志模式"
+                                },
+                            )
+                            if (verbosity == LogVerbosity.VERBOSE) {
+                                Text(
+                                    text = "磁盘容量 · 超限自动删除最早的日志文件",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Muted,
+                                )
+                                FilterChipRow(
+                                    options = DiagnosticsLog.diskOptionsMiB.map { it to "$it MiB" },
+                                    selected = capacity,
+                                    onSelect = { limit ->
+                                        if (limit * MIB < usedBytes) confirmLimit = limit else applyLimit(limit)
+                                    },
+                                )
+                            }
+                            InsetDivider(startIndent = 0.dp)
+                        }
                         FilterChipRow(
-                            options = app.noveltts.engine.LogVerbosity.entries.map { it to it.label },
-                            selected = verbosity,
-                            onSelect = { selected ->
-                                verbosity = selected
-                                app.noveltts.data.settings.SettingsStore(context).logVerbosity = selected.name
-                                DiagnosticsLog.setVerbosity(selected)
-                                statusLine = "已切换为「${selected.label}」日志模式"
-                            },
+                            options = listOf(false to "实时", true to "磁盘历史"),
+                            selected = browsing,
+                            onSelect = { browsing = it; statusLine = null },
                         )
-                        InsetDivider(startIndent = 0.dp)
                         FilterChipRow(
                             options = listOf(
                                 LevelFilter.ALL to "全部",
@@ -287,19 +399,23 @@ fun LogPage() {
                             }
                             OutlinedButton(
                                 onClick = copyLogsToClipboard,
+                                enabled = filtered.isNotEmpty(),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                             ) {
                                 AppIconGlyph(icon = AppIcon.COPY, size = 16.dp, modifier = Modifier.padding(end = 6.dp))
-                                Text("复制")
+                                Text(if (browsing) "复制本页" else "复制")
                             }
                             OutlinedButton(
                                 onClick = { exportToFile() },
-                                enabled = !exporting && pendingExport == null,
+                                enabled = !exporting && pendingExport == null && filtered.isNotEmpty(),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                             ) {
                                 AppIconGlyph(icon = AppIcon.DOWNLOAD, size = 16.dp, modifier = Modifier.padding(end = 6.dp))
-                                Text(if (exporting) "正在保存…" else "导出…")
+                                Text(if (exporting) "正在保存…" else if (browsing) "导出全部筛选结果…" else "导出实时…")
                             }
+                        }
+                        if (browsing && !loading) {
+                            PageButtons(cursors, page?.next) { cursors = it }
                         }
                         if (statusLine != null) {
                             Text(
@@ -314,16 +430,18 @@ fun LogPage() {
                 }
             }
 
-            if (filtered.isEmpty()) {
+            if (loading) {
+                item { Text("正在读取历史日志…", color = Muted) }
+            } else if (filtered.isEmpty()) {
                 item(key = "empty") {
                     EmptyState(
-                        message = if (entries.isEmpty()) {
-                            "暂无日志。合成、导入语音包或引擎出错时会自动记录。"
+                        message = if (!browsing && entries.isEmpty()) {
+                            "暂无实时日志，可切换到磁盘历史。"
                         } else {
                             "当前筛选下没有日志。"
                         },
-                        actionLabel = if (entries.isNotEmpty()) "清除筛选" else null,
-                        onAction = if (entries.isNotEmpty()) {
+                        actionLabel = if (levelFilter != LevelFilter.ALL || categoryFilter != null) "清除筛选" else null,
+                        onAction = if (levelFilter != LevelFilter.ALL || categoryFilter != null) {
                             {
                                 levelFilter = LevelFilter.ALL
                                 categoryFilter = null
@@ -349,8 +467,18 @@ fun LogPage() {
                         },
                     )
                 }
+                if (browsing) item { PageButtons(cursors, page?.next) { cursors = it } }
             }
         }
+    }
+}
+
+@Composable
+private fun PageButtons(cursors: List<LogCursor>, next: LogCursor?, onChange: (List<LogCursor>) -> Unit) {
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        OutlinedButton(onClick = { onChange(cursors.dropLast(1)) }, enabled = cursors.size > 1) { Text("较新") }
+        Text("第 ${cursors.size} 页", style = MaterialTheme.typography.labelMedium)
+        OutlinedButton(onClick = { next?.let { onChange(cursors + it) } }, enabled = next != null) { Text("更早") }
     }
 }
 
@@ -378,13 +506,13 @@ private fun LogRow(
                 tint = entry.level.color(),
                 size = 16.dp,
             )
-            Text(
-                text = timeFormat.format(Date(entry.timeMillis)),
-                style = MaterialTheme.typography.labelSmall,
-                color = Muted,
-                fontFamily = FontFamily.Monospace,
-            )
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = timeFormat.format(Date(entry.timeMillis)),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Muted,
+                    fontFamily = FontFamily.Monospace,
+                )
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -398,7 +526,7 @@ private fun LogRow(
                     Badge(text = entry.category.label())
                 }
                 Text(
-                    text = entry.message,
+                    text = entry.displayMessage(),
                     style = MaterialTheme.typography.bodySmall,
                     color = Ink,
                 )

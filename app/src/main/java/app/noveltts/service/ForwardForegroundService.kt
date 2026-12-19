@@ -17,7 +17,6 @@ import app.noveltts.R
 import app.noveltts.audio.BgmCoordinator
 import app.noveltts.audio.IndependentBgm
 import app.noveltts.data.settings.SettingsStore
-import app.noveltts.engine.DiagnosticsLog
 import app.noveltts.forward.ForwardController
 import app.noveltts.forward.ForwardRuntimeState
 import app.noveltts.forward.ForwardServer
@@ -66,8 +65,7 @@ class ForwardForegroundService : Service() {
             },
         )
         app.noveltts.data.backup.ConfigurationRecovery.recover(this)
-        DiagnosticsLog.attachStore(filesDir)
-        DiagnosticsLog.restoreRecent()
+        SettingsStore(this).attachDiagnostics()
         server = ForwardServer(this) { scheduleNotificationUpdate(immediate = false) }
         scope.launch(Dispatchers.Main) {
             BgmCoordinator.state.collect { state ->

@@ -24,9 +24,9 @@ class TtsCheckDataActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        DiagnosticsLog.attachStore(filesDir)
         val checked = runCatching {
             val settings = SettingsStore(this)
+            settings.attachDiagnostics()
             VoiceRegistry(this, VoicePackStore(this)).voices(settings.hasLicense())
                 .map { TtsLanguageProtocol.Language(it.localeTag, it.usable) }
                 .let(TtsLanguageProtocol::check)

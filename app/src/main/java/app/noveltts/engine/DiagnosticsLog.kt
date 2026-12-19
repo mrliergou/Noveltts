@@ -4,8 +4,6 @@ import app.noveltts.domain.sha256Hex
 import java.io.File
 import java.io.FileOutputStream
 import java.io.Writer
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.text.SimpleDateFormat
 import java.util.ArrayDeque
 import java.util.Date
@@ -26,16 +24,15 @@ import org.json.JSONObject
 /** 日志级别，数值越大越严重，便于筛选“警告及以上”。 */
 enum class Level { DEBUG, INFO, WARN, ERROR }
 
-/** 诊断日志详细程度与留存配额：普通用户默认基础，开发者可切详细保留更多历史。 */
+/** 诊断日志详细程度与实时窗口：普通用户默认基础，开发者可切详细保留更多历史。 */
 enum class LogVerbosity(
     val label: String,
     val maxMemoryEntries: Int,
-    val maxHistoryFiles: Int,
     val fileBytesCap: Long,
 ) {
-    OFF("关闭", maxMemoryEntries = 0, maxHistoryFiles = 0, fileBytesCap = 0L),
-    BASIC("基础", maxMemoryEntries = 300, maxHistoryFiles = 2, fileBytesCap = 256L * 1024L),
-    VERBOSE("详细", maxMemoryEntries = 2_000, maxHistoryFiles = 11, fileBytesCap = 1024L * 1024L);
+    OFF("关闭", maxMemoryEntries = 0, fileBytesCap = 0L),
+    BASIC("基础", maxMemoryEntries = 300, fileBytesCap = 256L * 1024L),
+    VERBOSE("详细", maxMemoryEntries = 2_000, fileBytesCap = 1024L * 1024L);
 
     fun accepts(level: Level): Boolean = when (this) {
         OFF -> false
@@ -93,7 +90,27 @@ internal class DiagnosticsLogger(
     @Volatile private var storeAttached: Boolean = false
     @Volatile private var verbosity: LogVerbosity = LogVerbosity.VERBOSE
 
+    @Volatile private var diskLimit = DiagnosticsLog.DEFAULT_DISK_MIB * MIB
+    private val _diskBytes = MutableStateFlow(0L)
+    val diskBytes = _diskBytes.asStateFlow()
+
+    fun setDiskLimit(bytes: Long) {
+        require(bytes > 0)
+        if (diskLimit == bytes) return
+        diskLimit = bytes
+        storeQueue?.offer(TrimCommand)
+    }
+
+    fun history(): LogHistory {
+        val command = FlushCommand(snapshot = true)
+        check(storeQueue?.offer(command) == true && command.done.await(4, TimeUnit.SECONDS)) {
+            "日志存储暂不可用，请稍后重试"
+        }
+        return checkNotNull(command.history) { "日志已清空，请重新打开历史" }
+    }
+
     private val droppedLines = AtomicInteger(0)
+    private val rateLimited = AtomicInteger(0)
     private var rateWindowStart = 0L
     private var rateWindowCount = 0
 
@@ -109,7 +126,7 @@ internal class DiagnosticsLogger(
 
     fun verbosity(): LogVerbosity = verbosity
 
-    fun log(level: Level, category: Category, message: String, detail: String? = null) {
+    fun log(level: Level, category: Category, message: String, detail: String? = null, key: Boolean = false) {
         if (!verbosity.accepts(level)) return
         val entry = LogEntry(
             timeMillis = System.currentTimeMillis(),
@@ -119,8 +136,12 @@ internal class DiagnosticsLogger(
             detail = sanitizeDetail(detail),
         )
         appendToMemory(entry)
-        persist(entry)
+        persist(entry, key)
     }
+
+    /** 详细模式下，接收、交付和终态不与高频调试事件竞争每秒额度。 */
+    fun key(category: Category, message: String, detail: String? = null) =
+        log(Level.INFO, category, message, detail, key = true)
 
     fun debug(category: Category, message: String, detail: String? = null) =
         log(Level.DEBUG, category, message, detail)
@@ -151,6 +172,7 @@ internal class DiagnosticsLogger(
     fun clear() {
         synchronized(lock) { buffer.clear(); _entries.value = emptyList() }
         droppedLines.set(0)
+        rateLimited.set(0)
         val queue = storeQueue
         if (!storeAttached || queue == null) return
         val drained = mutableListOf<Any>()
@@ -236,6 +258,7 @@ internal class DiagnosticsLogger(
         detachStore()
         synchronized(lock) { buffer.clear(); _entries.value = emptyList() }
         droppedLines.set(0)
+        rateLimited.set(0)
         synchronized(rateLock) {
             rateWindowStart = 0L
             rateWindowCount = 0
@@ -275,12 +298,19 @@ internal class DiagnosticsLogger(
         }
     }
 
-    private fun persist(entry: LogEntry) {
+    private fun persist(entry: LogEntry, key: Boolean) {
         if (!storeAttached) return
-        if (entry.level == Level.INFO || entry.level == Level.DEBUG) {
-            if (!allowLowPriority(entry.timeMillis)) return
-        }
         val queue = storeQueue ?: return
+        if (!key && entry.level <= Level.INFO) {
+            if (!allowLowPriority(entry.timeMillis)) {
+                if (rateLimited.incrementAndGet() == 1) queue.offer(RateNoticeCommand)
+                return
+            }
+            if (queue.remainingCapacity() <= minOf(64, queueCapacity / 4)) {
+                droppedLines.incrementAndGet()
+                return
+            }
+        }
         val line = try {
             encode(entry)
         } catch (_: Exception) {
@@ -326,10 +356,9 @@ internal class DiagnosticsLogger(
         }
     }
 
-    private class FileSink {
-        var file: File? = null
+    private class FileSink(val files: LogFiles) {
+        var current: LogSegment? = null
         var stream: Writer? = null
-        var bytes: Long = 0L
 
         fun close() {
             runCatching { stream?.flush() }
@@ -340,19 +369,51 @@ internal class DiagnosticsLogger(
 
     private object ClearCommand
     private class RestoreCommand(val limit: Int)
-    private class FlushCommand(val done: CountDownLatch = CountDownLatch(1))
+    private object TrimCommand
+    private object RateNoticeCommand
+    private class FlushCommand(val snapshot: Boolean = false) {
+        val done = CountDownLatch(1)
+        var history: LogHistory? = null
+    }
 
     private fun writerLoop(dir: File, queue: LinkedBlockingQueue<Any>) {
-        val sink = FileSink()
+        val files = LogFiles(dir)
+        val sink = FileSink(files)
         try {
             if (!dir.exists()) dir.mkdirs()
+            if (verbosity != LogVerbosity.OFF) files.trim(diskLimit)
+            _diskBytes.value = files.bytes
+            var noticeAt: Long? = null
             while (true) {
-                when (val item = queue.take()) {
-                    is ClearCommand -> handleClear(dir, sink)
-                    is RestoreCommand -> restoreFromDisk(dir, item.limit)
-                    is FlushCommand -> { sink.stream?.flush(); item.done.countDown() }
+                // 只在发生限流后唤醒一次，收拢一秒内的丢弃数，空闲时不轮询。
+                val remaining = noticeAt?.minus(System.nanoTime())
+                if (remaining != null && remaining <= 0) {
+                    writeRateNotice(dir, sink)
+                    noticeAt = null
+                    _diskBytes.value = files.bytes
+                    continue
+                }
+                val item = if (remaining == null) queue.take() else queue.poll(remaining, TimeUnit.NANOSECONDS)
+                when (item) {
+                    RateNoticeCommand -> Unit
+                    ClearCommand -> {
+                        sink.close()
+                        sink.current = null
+                        files.trim(0L)
+                    }
+                    TrimCommand -> files.trim(diskLimit, sink.current)
+                    is RestoreCommand -> restoreFromDisk(files, item.limit)
+                    is FlushCommand -> {
+                        writeRateNotice(dir, sink)
+                        noticeAt = null
+                        _diskBytes.value = files.bytes
+                        if (item.snapshot) item.history = files.snapshot(::decode)
+                        item.done.countDown()
+                    }
                     is String -> appendLine(dir, sink, item)
                 }
+                if (noticeAt == null && rateLimited.get() > 0) noticeAt = System.nanoTime() + 1_000_000_000L
+                _diskBytes.value = files.bytes
             }
         } catch (_: InterruptedException) {
             // detachStore 正常退出
@@ -363,6 +424,15 @@ internal class DiagnosticsLogger(
         }
     }
 
+    private fun writeRateNotice(dir: File, sink: FileSink) {
+        val skipped = rateLimited.getAndSet(0)
+        if (skipped == 0) return
+        val notice = LogEntry(System.currentTimeMillis(), Level.INFO, Category.STORAGE,
+            "日志限流，未写入 $skipped 条普通信息或调试记录")
+        appendToMemory(notice)
+        writeLine(dir, sink, encode(notice))
+    }
+
     private fun appendLine(dir: File, sink: FileSink, line: String) {
         val dropped = droppedLines.getAndSet(0)
         if (dropped > 0) {
@@ -370,7 +440,7 @@ internal class DiagnosticsLogger(
                 timeMillis = System.currentTimeMillis(),
                 level = Level.WARN,
                 category = Category.STORAGE,
-                message = "日志写入队列已满，丢弃 $dropped 条",
+                message = "日志写入队列拥堵，丢弃 $dropped 条",
             )
             appendToMemory(notice)
             runCatching { writeLine(dir, sink, encode(notice)) }
@@ -381,87 +451,45 @@ internal class DiagnosticsLogger(
     private fun writeLine(dir: File, sink: FileSink, line: String) {
         try {
             val today = File(dir, baseName(System.currentTimeMillis()))
-            if (sink.file?.name != today.name) {
+            val files = sink.files
+            if (sink.current?.file != today) {
                 sink.close()
                 if (!dir.exists() && !dir.mkdirs()) return
-                sink.file = today
-                sink.bytes = today.length()
-                pruneHistory(dir, today)
+                sink.current = files.active(today)
             }
-            if (sink.stream == null) {
-                sink.stream = FileOutputStream(today, true).bufferedWriter(Charsets.UTF_8)
-                sink.bytes = today.length()
-            }
-            val payload = line.toByteArray(Charsets.UTF_8)
+            var segment = checkNotNull(sink.current)
+            val size = line.toByteArray(Charsets.UTF_8).size + 1
             val configuredMax = if (maxFileBytes == DEFAULT_MAX_FILE_BYTES && verbosity.fileBytesCap > 0L) {
                 verbosity.fileBytesCap
             } else {
                 maxFileBytes
             }
-            val maxBytes = configuredMax.coerceAtLeast(MIN_WRITABLE_FILE_BYTES)
-            if (sink.bytes > 0L && sink.bytes + payload.size + 1 > maxBytes) rotate(dir, sink)
-            val stream = sink.stream ?: return
+            // 小容量时缩小分片，避免一次轮转就淘汰一半历史。
+            val maxBytes = configuredMax.coerceAtMost(diskLimit / 16).coerceAtLeast(MIN_WRITABLE_FILE_BYTES)
+            if (segment.bytes > 0L && segment.bytes + size > maxBytes) {
+                sink.close()
+                segment = files.rotate(today)
+                sink.current = segment
+            }
+            val stream = sink.stream ?: FileOutputStream(today, true).bufferedWriter(Charsets.UTF_8)
+                .also { sink.stream = it }
             stream.write(line)
             stream.write("\n")
             stream.flush()
-            sink.bytes += payload.size + 1
+            files.appended(segment, size)
+            files.trim(diskLimit, segment)
         } catch (_: Exception) {
             sink.close()
         }
     }
 
-    private fun rotate(dir: File, sink: FileSink) {
-        val base = sink.file ?: return
-        sink.close()
-        val name = base.name
-        val historyCap = verbosity.maxHistoryFiles.coerceAtLeast(1)
-        val oldest = File(dir, historyName(name, historyCap))
-        if (oldest.exists()) check(oldest.delete()) { "无法淘汰历史日志" }
-        for (index in historyCap - 1 downTo 1) {
-            val from = File(dir, historyName(name, index))
-            if (from.exists()) Files.move(from.toPath(), File(dir, historyName(name, index + 1)).toPath(), REPLACE_EXISTING)
-        }
-        Files.move(base.toPath(), File(dir, historyName(name, 1)).toPath(), REPLACE_EXISTING)
-        sink.bytes = 0L
-        sink.stream = FileOutputStream(base, false).bufferedWriter(Charsets.UTF_8)
-        pruneHistory(dir, base)
-    }
-
-    private fun pruneHistory(dir: File, current: File) {
-        val candidates = dir.listFiles { file ->
-            file.isFile && file.name.startsWith(FILE_PREFIX) && file.name.endsWith(FILE_SUFFIX) &&
-                file.name != current.name
-        } ?: return
-        val historyCap = verbosity.maxHistoryFiles.coerceAtLeast(1)
-        if (candidates.size <= historyCap) return
-        candidates.sortedByDescending { it.lastModified() }
-            .drop(historyCap)
-            .forEach { it.delete() }
-    }
-
-    private fun handleClear(dir: File, sink: FileSink) {
-        sink.close()
-        sink.file = null
-        sink.bytes = 0L
-        droppedLines.set(0)
-        runCatching {
-            dir.listFiles { file ->
-                file.isFile && file.name.startsWith(FILE_PREFIX) && file.name.endsWith(FILE_SUFFIX)
-            }?.forEach { it.delete() }
-        }
-    }
-
-    private fun restoreFromDisk(dir: File, limit: Int) {
+    private fun restoreFromDisk(files: LogFiles, limit: Int) {
+        if (verbosity == LogVerbosity.OFF) return
         try {
-            val newest = dir.listFiles { file ->
-                file.isFile && file.name.startsWith(FILE_PREFIX) && file.name.endsWith(FILE_SUFFIX)
-            }?.maxByOrNull { it.lastModified() } ?: return
-            val lines = newest.bufferedReader(Charsets.UTF_8).use { reader -> reader.readLines() }
-            if (lines.isEmpty()) return
-            val restored = lines.takeLast(limit).mapNotNull { decode(it) }
+            val restored = files.snapshot(::decode).entries().take(limit).toList().asReversed()
             if (restored.isEmpty()) return
             synchronized(lock) {
-                val merged = (restored + buffer).distinct().sortedBy { it.timeMillis }.takeLast(DiagnosticsLog.MAX_ENTRIES)
+                val merged = (restored + buffer).distinct().sortedBy { it.timeMillis }.takeLast(verbosity.maxMemoryEntries)
                 buffer.clear()
                 buffer.addAll(merged)
                 _entries.value = buffer.toList()
@@ -474,14 +502,10 @@ internal class DiagnosticsLogger(
     private fun baseName(nowMillis: Long): String =
         FILE_PREFIX + dateStampFormat.format(Date(nowMillis)) + FILE_SUFFIX
 
-    private fun historyName(base: String, index: Int): String =
-        base.removeSuffix(FILE_SUFFIX) + "-" + index + FILE_SUFFIX
-
     companion object {
         const val DEFAULT_MAX_FILE_BYTES = 512L * 1024L
         const val DEFAULT_QUEUE_CAPACITY = 2000
         const val DEFAULT_INFO_RATE_PER_SECOND = 20
-        private const val MAX_HISTORY_FILES = 3
         private const val MIN_WRITABLE_FILE_BYTES = 64L
         private const val STORE_SUBDIR = "diagnostics"
         private const val FILE_PREFIX = "diagnostics-"
@@ -501,16 +525,28 @@ internal class DiagnosticsLogger(
  */
 object DiagnosticsLog {
     const val MAX_ENTRIES: Int = 500
+    const val DEFAULT_DISK_MIB = 2
+    val diskOptionsMiB = listOf(DEFAULT_DISK_MIB, 8, 32)
 
     private val defaultLogger = DiagnosticsLogger()
 
     val entriesFlow: StateFlow<List<LogEntry>> get() = defaultLogger.entriesFlow
+
+    val diskBytes get() = defaultLogger.diskBytes
+    internal fun history() = defaultLogger.history()
+    fun setDiskLimitMiB(value: Int) {
+        require(value in diskOptionsMiB)
+        defaultLogger.setDiskLimit(value * MIB)
+    }
 
     fun debug(category: Category, message: String, detail: String? = null) =
         defaultLogger.debug(category, message, detail)
 
     fun info(category: Category, message: String, detail: String? = null) =
         defaultLogger.info(category, message, detail)
+
+    fun key(category: Category, message: String, detail: String? = null) =
+        defaultLogger.key(category, message, detail)
 
     fun warn(category: Category, message: String, detail: String? = null) =
         defaultLogger.warn(category, message, detail)

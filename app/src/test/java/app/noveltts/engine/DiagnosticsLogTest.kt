@@ -31,6 +31,44 @@ class DiagnosticsLogTest {
     fun tearDown() = DiagnosticsLog.reset()
 
     @Test
+    fun ordinaryLogBurstDoesNotHideKeyEventsOrBypassVerbosity() {
+        val logger = DiagnosticsLogger(infoRatePerSecond = 0)
+        try {
+            logger.attachStore(temp.newFolder("limited"))
+            repeat(35) { logger.debug(Category.ENGINE, "phase-$it") }
+            logger.key(Category.SPEECH, "系统请求 abc 已接收")
+            logger.key(Category.SPEECH, "请求 abc 合成完成")
+            logger.warn(Category.ENGINE, "timeout")
+            val saved = logger.history().entries().toList()
+            assertEquals(listOf("timeout", "请求 abc 合成完成", "系统请求 abc 已接收"),
+                saved.filter { it.category != Category.STORAGE }.map { it.message })
+            assertTrue(saved.any { it.message.contains("未写入 35 条") })
+            logger.setVerbosity(LogVerbosity.BASIC)
+            logger.key(Category.SPEECH, "basic")
+            logger.setVerbosity(LogVerbosity.OFF)
+            logger.key(Category.SPEECH, "off")
+            assertEquals(saved, logger.history().entries().toList())
+        } finally {
+            logger.reset()
+        }
+    }
+
+    @Test
+    fun timeoutMetricsSurviveLongTimelines() {
+        val timing = RequestTiming("slow", "segment:0:0")
+        repeat(35) { timing.mark("network-stage-$it") }
+        timing.add("budget-ms", 5000)
+        timing.add("lock-ms", 12)
+        timing.add("late-ms", 27)
+        timing.add("finish-ms", 3)
+        timing.failure("spool-deadline · timer")
+        val detail = DiagnosticsLog.entries().last().detail!!
+        for (field in listOf("budget-ms=5000", "lock-ms=12", "late-ms=27", "finish-ms=3")) {
+            assertTrue(field, detail.contains(field))
+        }
+    }
+
+    @Test
     fun ringBufferHintsSanitizationAndSensitiveRedaction() {
         val cap = DiagnosticsLog.verbosity().maxMemoryEntries
         val total = cap + 20
@@ -78,6 +116,7 @@ class DiagnosticsLogTest {
 
         val logger = DiagnosticsLogger(maxFileBytes = 128L)
         try {
+            logger.setDiskLimit(1024L)
             logger.attachStore(root)
             logger.warn(Category.SPEECH, "合成失败", detail = "长度 12")
             assertTrue(logger.awaitWrites())
@@ -88,10 +127,11 @@ class DiagnosticsLogTest {
             repeat(40) { i -> logger.warn(Category.UI, "第 $i 条消息填充内容") }
             repeat(40) { i -> logger.warn(Category.UI, "第二批 $i 条") }
             assertTrue(logger.awaitWrites(6000L))
-            val expectedFiles = logger.verbosity().maxHistoryFiles + 1
-            val names = storeDir.listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }!!.map { it.name }.toSet()
-            assertEquals(expectedFiles, names.size)
-            assertFalse(names.any { it.endsWith("-${logger.verbosity().maxHistoryFiles + 1}.jsonl") })
+            val files = storeDir.listFiles()!!
+            assertTrue(files.size > 1)
+            assertTrue(files.sumOf { it.length() } in 896L..1024L)
+            assertEquals(files.sumOf { it.length() }, logger.diskBytes.value)
+            assertEquals("第二批 39 条", logger.history().entries().first().message)
 
             logger.clear()
             assertTrue(logger.awaitWrites())
@@ -123,6 +163,97 @@ class DiagnosticsLogTest {
             assertEquals(listOf("正常条目", "新增条目"), reader.entries().map { it.message })
         } finally {
             reader.reset()
+        }
+    }
+
+    @Test
+    fun historyPagesAcrossDaysAndTiedTimestampsKeepTheirSnapshotWhileWriting() {
+        val root = temp.newFolder("history")
+        val dir = File(root, "diagnostics").apply { mkdirs() }
+        fun seed(name: String, range: IntRange) {
+            File(dir, "diagnostics-$name.jsonl").bufferedWriter().use { output ->
+                for (index in range) {
+                    val level = if (index % 2 == 0) "ERROR" else "INFO"
+                    output.appendLine("""{"t":123,"c":"UI","l":"$level","m":"$index"}""")
+                }
+                output.appendLine("damaged")
+            }
+        }
+        seed("20250101", 0..700)
+        seed("20250102-1", 701..1500)
+        seed("20250102", 1501..2200)
+        val logger = DiagnosticsLogger(maxFileBytes = 128L)
+        try {
+            logger.attachStore(root)
+            logger.warn(Category.ENGINE, "最新")
+            val history = logger.history()
+            repeat(12) { logger.warn(Category.ENGINE, "追加 $it") }
+            assertTrue(logger.awaitWrites())
+            assertEquals("最新", history.entries().first().message)
+            assertEquals("追加 11", logger.history().entries().first().message)
+            val messages = mutableListOf<Int>()
+            var cursor = LogCursor()
+            while (true) {
+                val page = history.page(cursor) { it.level == Level.ERROR }
+                messages.addAll(page.entries.map { it.message.toInt() })
+                cursor = page.next ?: break
+                assertEquals(500, page.entries.size)
+            }
+            assertEquals((2200 downTo 0 step 2).toList(), messages)
+            logger.clear()
+            assertTrue(logger.awaitWrites())
+            assertTrue(logger.history().entries().none())
+            assertThrows(IllegalStateException::class.java) { history.entries().first() }
+        } finally {
+            logger.reset()
+        }
+    }
+
+    @Test
+    fun defaultBudgetUsesSmallSegmentsAndKeepsMostOfTwoMiB() {
+        assertEquals(2, DiagnosticsLog.DEFAULT_DISK_MIB)
+        assertEquals(listOf(2, 8, 32), DiagnosticsLog.diskOptionsMiB)
+        val root = temp.newFolder("default-budget")
+        val dir = File(root, "diagnostics")
+        val logger = DiagnosticsLogger(queueCapacity = 3000)
+        try {
+            logger.attachStore(root)
+            val message = "文".repeat(450)
+            repeat(1600) { logger.warn(Category.UI, "$it $message") }
+            assertTrue(logger.awaitWrites(10000L))
+            val files = dir.listFiles()!!
+            assertTrue(files.all { it.length() <= 128 * 1024L })
+            assertTrue(files.sumOf { it.length() } in (2 * MIB - 128 * 1024L)..(2 * MIB))
+            assertTrue(logger.history().entries().first().message.startsWith("1599 "))
+        } finally {
+            logger.reset()
+        }
+    }
+
+    @Test
+    fun diskLimitCountsBytesAcrossDatesAndIgnoresUnrelatedFiles() {
+        val root = temp.newFolder("budget")
+        val dir = File(root, "diagnostics").apply { mkdirs() }
+        val other = File(dir, "diagnostics-manual.jsonl").apply { writeText("unrelated") }
+        repeat(20) { i -> File(dir, "diagnostics-202501${i + 10}.jsonl").writeText("文".repeat(100)) }
+        val logger = DiagnosticsLogger()
+        try {
+            logger.setDiskLimit(4600L)
+            logger.attachStore(root)
+            assertTrue(logger.awaitWrites())
+            assertEquals(4500L, logger.diskBytes.value)
+            logger.setVerbosity(LogVerbosity.OFF)
+            logger.setDiskLimit(650L)
+            assertTrue(logger.awaitWrites())
+            assertEquals(600L, logger.diskBytes.value)
+            assertTrue(File(dir, "diagnostics-20250128.jsonl").exists())
+            assertFalse(File(dir, "diagnostics-20250127.jsonl").exists())
+            logger.clear()
+            assertTrue(logger.awaitWrites())
+            assertEquals(0L, logger.diskBytes.value)
+            assertTrue(other.exists())
+        } finally {
+            logger.reset()
         }
     }
 

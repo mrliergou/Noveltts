@@ -81,6 +81,7 @@ internal class TtsHttpHandler(
 
                 "/tts" -> {
                     requireAuthorized(token, headers, query)
+                    DiagnosticsLog.key(Category.ENGINE, "HTTP 请求 ${context.id} 收到合成请求", "elapsed=${context.elapsedMs()}ms")
                     handleTts(output, request.method, requestInput, headers, query, context)
                 }
                 "/legado", "/legado/import" -> {
@@ -101,6 +102,7 @@ internal class TtsHttpHandler(
                 else -> throw ForwardHttpException(404, "not_found", "未知路径：${target.path}")
             }
         } catch (error: ForwardHttpException) {
+            DiagnosticsLog.key(Category.ENGINE, "HTTP 请求 ${context.id} 处理失败", "status=${error.status} code=${error.code}")
             writeJsonError(output, error.status, error.code, error.message.orEmpty(), error.allow)
         } catch (error: Exception) {
             DiagnosticsLog.warn(Category.ENGINE, "HTTP 转发请求处理失败", error.message?.take(200))
@@ -168,6 +170,8 @@ internal class TtsHttpHandler(
         output.write(PcmAudio.wavHeader(audio.pcm.size, audio.sampleRateHz))
         output.write(audio.pcm)
         output.flush()
+        DiagnosticsLog.key(Category.ENGINE, "HTTP 请求 ${context.id} 已写出音频响应",
+            "status=200 bytes=${audio.pcm.size} elapsed=${context.elapsedMs()}ms")
     }
 
     private fun requireAuthorized(expected: String, headers: Map<String, String>, query: Map<String, String>) {
