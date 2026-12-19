@@ -6,6 +6,8 @@ import android.media.AudioFormat
 import android.media.AudioTrack
 import android.net.Uri
 import app.noveltts.data.AtomicFiles
+import app.noveltts.engine.Category
+import app.noveltts.engine.DiagnosticsLog
 import app.noveltts.engine.edge.Mp3PcmDecoder
 import app.noveltts.engine.online.OnlineWav
 import java.io.ByteArrayOutputStream
@@ -21,6 +23,10 @@ enum class ChapterSfxPreset(val label: String) {
     PAGE_TURN("纸张翻页"),
     WIND_CHIME("清脆风铃"),
     WOOD_BLOCK("木鱼轻敲"),
+    PIANO_FINALE("钢琴落幕"),
+    OLD_BOOKSHOP("旧日书店"),
+    STAGE_CURTAIN("戏台散场"),
+    STORYTELLER_BLOCK("说书惊堂木"),
     CUSTOM("自定义音频");
 
     companion object {
@@ -61,6 +67,10 @@ object ChapterSfx {
             ChapterSfxPreset.PAGE_TURN -> generatePageTurn()
             ChapterSfxPreset.WIND_CHIME -> generateWindChime()
             ChapterSfxPreset.WOOD_BLOCK -> generateWoodBlock()
+            ChapterSfxPreset.PIANO_FINALE,
+            ChapterSfxPreset.OLD_BOOKSHOP,
+            ChapterSfxPreset.STAGE_CURTAIN,
+            ChapterSfxPreset.STORYTELLER_BLOCK -> loadRecording(preset)
             ChapterSfxPreset.CUSTOM -> {
                 if (customFile != null && customFile.isFile && customFile.length() in 2..MAX_CUSTOM_BYTES) {
                     runCatching { customFile.readBytes() }.getOrElse { generatePageTurn() }
@@ -81,6 +91,18 @@ object ChapterSfx {
             i += 2
         }
         return out
+    }
+
+    private fun loadRecording(preset: ChapterSfxPreset): ByteArray {
+        val path = "/chapter_sfx/${preset.name.lowercase()}.wav"
+        return try {
+            val wav = ChapterSfx::class.java.getResourceAsStream(path)?.use { it.readBytes() }
+                ?: error("缺少内置音效 $path")
+            OnlineWav.decode(wav, volume = 1f, checkActive = {})
+        } catch (e: Exception) {
+            DiagnosticsLog.warn(Category.SPEECH, "无法读取「${preset.label}」，暂用翻页声", e.message)
+            generatePageTurn()
+        }
     }
 
     /** 从 SAF URI 导入短音频（WAV/MP3），一次性转码为 24 kHz 16-bit mono PCM（最长 3 秒）落盘。 */

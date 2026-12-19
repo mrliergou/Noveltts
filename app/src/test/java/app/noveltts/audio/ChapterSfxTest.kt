@@ -1,5 +1,6 @@
 package app.noveltts.audio
 
+import app.noveltts.domain.sha256Hex
 import java.nio.file.Files
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -10,11 +11,30 @@ class ChapterSfxTest {
 
     @Test
     fun builtInPresetsGenerateValidPcmAndRespectZeroVolume() {
-        for (preset in listOf(ChapterSfxPreset.PAGE_TURN, ChapterSfxPreset.WIND_CHIME, ChapterSfxPreset.WOOD_BLOCK)) {
+        for (preset in ChapterSfxPreset.entries.filterNot { it == ChapterSfxPreset.CUSTOM }) {
             val pcm = ChapterSfx.loadPcm(preset, volumePercent = 80)
             assertTrue("Expected non-empty PCM for $preset", pcm.size > ChapterSfx.TRAILING_SILENCE_BYTES)
             assertEquals(0, pcm.size % 2)
             assertEquals(0, ChapterSfx.loadPcm(preset, volumePercent = 0).size)
+        }
+    }
+
+    @Test
+    fun recordingsMatchSelectedPcmBeforeTrailingSilence() {
+        // 试听原件的 PCM 摘要，避免资源缺失后回退到翻页声也能通过测试。
+        val recordings = mapOf(
+            ChapterSfxPreset.PIANO_FINALE to "a717e670f46ec619739fb7cd1f9a992d27637042c0272bbb32b8e5c982f3c534",
+            ChapterSfxPreset.OLD_BOOKSHOP to "76729cf186f987af2ab44f6a9f907df592aa8d960046206ee174a0fd1fbc9006",
+            ChapterSfxPreset.STAGE_CURTAIN to "68267fdf41f9ce057f0bb00699888b462613697777e414dfecb30868fa135d95",
+            ChapterSfxPreset.STORYTELLER_BLOCK to "303cf55ba9f6685e426c825ff6f529dae0ea91a6d083924e078f6bb3122babec",
+        )
+        for ((preset, digest) in recordings) {
+            val pcm = ChapterSfx.loadPcm(preset, volumePercent = 100)
+            val end = pcm.size - ChapterSfx.TRAILING_SILENCE_BYTES
+            assertTrue(preset.name, end in 2..ChapterSfx.MAX_CUSTOM_BYTES)
+            assertEquals(preset.name, digest, pcm.copyOf(end).sha256Hex())
+            assertTrue(preset.name, (end until pcm.size).all { pcm[it] == 0.toByte() })
+            assertEquals(peak(pcm) * 2, peak(ChapterSfx.loadPcm(preset, volumePercent = 200)))
         }
     }
 
@@ -36,18 +56,6 @@ class ChapterSfxTest {
 
     @Test
     fun volumeGainSupportsUpTo200PercentWithSafeSaturation() {
-        fun peak(pcm: ByteArray): Int {
-            var maxAbs = 0
-            var i = 0
-            while (i + 1 < pcm.size) {
-                val lo = pcm[i].toInt() and 0xFF
-                val hi = pcm[i + 1].toInt() shl 8
-                val sample = kotlin.math.abs((hi or lo).toShort().toInt())
-                if (sample > maxAbs) maxAbs = sample
-                i += 2
-            }
-            return maxAbs
-        }
         val peak100 = peak(ChapterSfx.loadPcm(ChapterSfxPreset.WOOD_BLOCK, volumePercent = 100))
         val peak200 = peak(ChapterSfx.loadPcm(ChapterSfxPreset.WOOD_BLOCK, volumePercent = 200))
         assertTrue("200% peak ($peak200) should exceed 100% peak ($peak100)", peak200 > peak100)
@@ -70,5 +78,18 @@ class ChapterSfxTest {
         } finally {
             file.delete()
         }
+    }
+
+    private fun peak(pcm: ByteArray): Int {
+        var maxAbs = 0
+        var i = 0
+        while (i + 1 < pcm.size) {
+            val lo = pcm[i].toInt() and 0xFF
+            val hi = pcm[i + 1].toInt() shl 8
+            val sample = kotlin.math.abs((hi or lo).toShort().toInt())
+            if (sample > maxAbs) maxAbs = sample
+            i += 2
+        }
+        return maxAbs
     }
 }
