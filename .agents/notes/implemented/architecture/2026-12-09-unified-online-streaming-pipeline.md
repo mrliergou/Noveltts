@@ -36,6 +36,8 @@ Status: implemented
 
 - [转发与系统 TTS 停声排查](../testing/2026-12-16-http-and-system-tts-stall-investigation.md)说明零字节超时、单次尝试和进程外取证的界限。
 
+- [1.4.0 独立引擎扩展提案](../../proposed/architecture/2026-12-16-independent-engine-adapters.md)沿用本篇的在线流式、音频交付与失败处理约定。
+
 - 与[Edge 流式解码与规则缓存](2026-12-09-edge-streaming-and-rules-ipc-cache.md)部分重叠并互链：复用其落地的 `Mp3FrameFramer`、`Mp3PcmDecoder.Stream` 与非账号流式写缓存机制，将其推广至全部 `OnlineEngineAdapter` 后端。
 - 与[MiMo 增量音频交付与阶段诊断](2026-12-05-mimo-streaming-and-stage-timing.md)部分重叠并互链：将 `Prepared.Growing`、`PcmSpeedProcessor.Stream` 与 `EventListener` 阶段打点从官方 MiMo 泛化为通用在线能力，不改变 MiMo 协议、阶段名与用量统计。
 - 与[减少在线短段请求与系统 TTS 等待](2026-12-04-online-speech-latency.md)部分重叠并互链：保留三入口短段合并与系统 TTS 一批预取策略，本篇专注降低单批在线合成的首音延迟。

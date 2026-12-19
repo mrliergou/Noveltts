@@ -28,6 +28,8 @@ Status: implemented
 
 ## Related decisions
 
+[Android 安装包体积与 16 KB 提案](../../proposed/process/2026-12-16-android-apk-size-and-16kb.md)评估发布构建、离线 SDK 来源与原生库裁剪，沿用这里的公开仓库边界。
+
 按 构建、Gradle、gitignore、开源、文档精简、测试样本 检索活跃及 rejected 笔记：
 
 - 延续并更新[交接治理](2026-11-30-handoff-note-governance.md)与[仓库精简](../simplification/2026-12-06-codebase-and-docs-streamlining.md)：继续保持单点事实源与本机/公开边界，但将原先忽略的 Gradle 构建配置、标准 Wrapper 与排雷后的测试源码升格为公开仓库资产。

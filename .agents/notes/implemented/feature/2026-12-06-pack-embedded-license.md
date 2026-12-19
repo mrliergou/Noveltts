@@ -30,4 +30,8 @@ Status: implemented
 
 ## Consequences
 
+[1.4.0 独立引擎扩展提案](../../proposed/architecture/2026-12-16-independent-engine-adapters.md)保留微软许可证查找顺序，其他离线模型按各自运行库的授权要求验证。
+
+[Android 安装包体积与 16 KB 提案](../../proposed/process/2026-12-16-android-apk-size-and-16kb.md)将旧模型和现有许可证的实际合成列为 SDK 升级验收项。
+
 带独立 `license.txt` 的离线语音包导入后即可直接使用，多包不同许可证互不覆盖；无 `license.txt` 的原版离线包继续沿用全局设置中的加密许可证。代价是扫描已安装离线音色与启动离线合成时增加一次轻量本地文件检查；若用户在应用外直接替换私有目录文件而不重新导入，仍沿用重导同 ID 包刷新修订的既有约定。
