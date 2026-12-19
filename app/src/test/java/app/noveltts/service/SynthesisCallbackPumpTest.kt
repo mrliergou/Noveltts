@@ -1,5 +1,6 @@
 package app.noveltts.service
 
+import app.noveltts.engine.DiagnosticsLog
 import app.noveltts.engine.api.SynthesisHandle
 import org.junit.Assert.*
 import org.junit.Test
@@ -21,6 +22,46 @@ class SynthesisCallbackPumpTest {
         override fun done() { threads += Thread.currentThread(); calls += "done" }
         override fun hasFinished() = "done" in calls
     }
+    @Test fun mixedPrebufferMarksSpeechOnlyAfterItsBytesAreAccepted() {
+        val id = "mixed-speech"
+        val pump = SynthesisCallbackPump(requestId = id)
+        pump.onStart(24000, 2, 1)
+        pump.onNonSpeechAudio(byteArrayOf(1, 2, 3, 4), 0, 4)
+        pump.onAudio(byteArrayOf(5, 6), 0, 2)
+        pump.onComplete()
+        fun events() = DiagnosticsLog.entries().filter { it.message.contains(id) }
+        val sink = object : Sink(2) {
+            override fun audio(bytes: ByteArray, offset: Int, length: Int): Int {
+                assertFalse(events().any { it.message.endsWith("system-first-speech") })
+                if (offset == 2) assertTrue(events().any { it.message.endsWith("system-first-delivery") })
+                return super.audio(bytes, offset, length)
+            }
+        }
+        pump.drain(sink)
+        assertArrayEquals(byteArrayOf(1, 2, 3, 4, 5, 6), sink.audio.toByteArray())
+        assertEquals(1, events().count { it.message.endsWith("system-first-speech") })
+        assertEquals(1, events().count { it.message.endsWith("system-first-delivery") })
+    }
+
+    @Test fun rejectionAfterEffectDoesNotCountAsSpeechOrDuplicatePlatformStop() {
+        val id = "rejected-speech"
+        val pump = SynthesisCallbackPump(prebufferBytes = 0, requestId = id)
+        pump.onStart(24000, 2, 1)
+        pump.onNonSpeechAudio(byteArrayOf(1, 2), 0, 2)
+        pump.onAudio(byteArrayOf(3, 4), 0, 2)
+        pump.onComplete()
+        pump.drain(object : Sink() {
+            override fun audio(bytes: ByteArray, offset: Int, length: Int): Int {
+                if (bytes[0].toInt() == 1) return 0
+                pump.stop()
+                return -1
+            }
+        })
+        val events = DiagnosticsLog.entries().filter { it.message.contains(id) }
+        assertTrue(events.none { it.message.endsWith("system-first-speech") })
+        assertEquals("reason=platform-stop", events.single { it.message.endsWith("停止") }.detail)
+    }
+
     @Test fun errorBeforeStartAlwaysTerminates() {
         val pump = SynthesisCallbackPump()
         val sink = Sink()

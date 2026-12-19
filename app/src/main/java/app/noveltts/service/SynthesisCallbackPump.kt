@@ -27,7 +27,7 @@ internal class SynthesisCallbackPump(
 ) : SynthesisListener {
     private sealed interface Event {
         data class Start(val rate: Int, val format: Int, val channels: Int) : Event
-        data class Audio(val bytes: ByteArray) : Event
+        data class Audio(val bytes: ByteArray, val speech: Boolean) : Event
         data object Wake : Event
     }
     private data class End(val error: Int? = null, val stopped: Boolean = false, val drainAudio: Boolean = false) {
@@ -36,6 +36,7 @@ internal class SynthesisCallbackPump(
     private val queue = ArrayBlockingQueue<Event>(8)
     private val end = AtomicReference<End?>()
     private val handle = AtomicReference<SynthesisHandle?>()
+    private val timing = requestId?.let { app.noveltts.engine.RequestTiming(it, null) }
 
     fun attach(value: SynthesisHandle) {
         handle.set(value)
@@ -46,12 +47,18 @@ internal class SynthesisCallbackPump(
         enqueue(Event.Start(sampleRateHz, audioFormat, channelCount))
     }
 
-    override fun onAudio(pcm: ByteArray, offset: Int, length: Int) {
+    override fun onAudio(pcm: ByteArray, offset: Int, length: Int) =
+        enqueuePcm(pcm, offset, length, speech = true)
+
+    override fun onNonSpeechAudio(pcm: ByteArray, offset: Int, length: Int) =
+        enqueuePcm(pcm, offset, length, speech = false)
+
+    private fun enqueuePcm(pcm: ByteArray, offset: Int, length: Int, speech: Boolean) {
         require(offset >= 0 && length >= 0 && offset <= pcm.size - length)
         var position = offset
         while (position < offset + length && end.get() == null) {
             val count = minOf(4096, offset + length - position)
-            enqueue(Event.Audio(pcm.copyOfRange(position, position + count)))
+            enqueue(Event.Audio(pcm.copyOfRange(position, position + count), speech))
             position += count
         }
     }
@@ -78,16 +85,16 @@ internal class SynthesisCallbackPump(
         queue.clear()
         queue.offer(Event.Wake)
         cancelHandle()
-        requestId?.let { DiagnosticsLog.info(Category.SPEECH, "系统请求 $it 终止", "reason=$source · code=$code") }
+        requestId?.let { DiagnosticsLog.key(Category.SPEECH, "系统请求 $it 终止", "reason=$source · code=$code") }
     }
 
     /** Platform stop already owns its terminal callback; never overwrite its STOPPED status. */
     fun stop(source: String = "platform-stop") {
-        end.set(End(stopped = true))
+        if (end.getAndSet(End(stopped = true))?.stopped == true) return
         queue.clear()
         queue.offer(Event.Wake)
         cancelHandle()
-        requestId?.let { DiagnosticsLog.info(Category.SPEECH, "系统请求 $it 停止", "reason=$source") }
+        requestId?.let { DiagnosticsLog.key(Category.SPEECH, "系统请求 $it 停止", "reason=$source") }
     }
 
     private fun cancelHandle() { runCatching { handle.getAndSet(null)?.cancel() } }
@@ -100,12 +107,15 @@ internal class SynthesisCallbackPump(
 
     fun drain(sink: SynthesisSink) {
         var started = false
-        var waitingSince = System.nanoTime()
+        var waitingSince = app.noveltts.engine.ElapsedClock.nanos()
         var flushedPrebuffer = prebufferBytes <= 0
         var firstAudioAtNanos = 0L
         val prebuffer = if (prebufferBytes > 0) java.io.ByteArrayOutputStream(prebufferBytes) else null
 
-        fun writePcm(bytes: ByteArray): Boolean {
+        var firstSpeechOffset: Int? = null
+        var audioDelivered = false
+        var speechDelivered = false
+        fun writePcm(bytes: ByteArray, speechOffset: Int?): Boolean {
             val max = sink.maxBufferSize
             require(max > 0) { "系统合成回调缓冲区大小无效" }
             var offset = 0
@@ -114,6 +124,15 @@ internal class SynthesisCallbackPump(
                 val count = minOf(max, bytes.size - offset)
                 if (sink.audio(bytes, offset, count) != 0) { stop("audio-rejected"); return false }
                 offset += count
+                if (!audioDelivered) {
+                    audioDelivered = true
+                    timing?.mark("system-first-delivery", key = true)
+                }
+                // 同一个预缓冲区可同时含音效和正文，以平台实际接受的字节范围为准。
+                if (!speechDelivered && speechOffset != null && offset > speechOffset) {
+                    speechDelivered = true
+                    timing?.mark("system-first-speech", key = true)
+                }
             }
             return true
         }
@@ -122,14 +141,14 @@ internal class SynthesisCallbackPump(
             if (flushedPrebuffer) return true
             flushedPrebuffer = true
             val buffered = prebuffer?.takeIf { it.size() > 0 }?.toByteArray() ?: return true
-            val waitedMs = if (firstAudioAtNanos > 0L) TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - firstAudioAtNanos) else 0L
+            val waitedMs = if (firstAudioAtNanos > 0L) TimeUnit.NANOSECONDS.toMillis(app.noveltts.engine.ElapsedClock.nanos() - firstAudioAtNanos) else 0L
             app.noveltts.engine.DiagnosticsLog.debug(
                 app.noveltts.engine.Category.ENGINE,
                 "系统 TTS 首包防抖预缓冲刷出",
                 "bytes=${buffered.size} · wait=${waitedMs}ms",
             )
             prebuffer.reset()
-            return writePcm(buffered)
+            return writePcm(buffered, firstSpeechOffset)
         }
 
         try {
@@ -153,7 +172,7 @@ internal class SynthesisCallbackPump(
                 if (end.get()?.abortsAudio == true) continue
                 if (event == null || event === Event.Wake) {
                     if (!flushedPrebuffer && firstAudioAtNanos > 0L &&
-                        TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - firstAudioAtNanos) >= prebufferMaxWaitMs
+                        TimeUnit.NANOSECONDS.toMillis(app.noveltts.engine.ElapsedClock.nanos() - firstAudioAtNanos) >= prebufferMaxWaitMs
                     ) {
                         if (!flushPrebufferIfNeeded()) return
                     }
@@ -164,7 +183,7 @@ internal class SynthesisCallbackPump(
                         if (!sink.hasFinished()) sink.done()
                         return
                     }
-                    if (event == null && TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - waitingSince) >= idleTimeoutMillis) fail(-7, "idle-timeout")
+                    if (event == null && TimeUnit.NANOSECONDS.toMillis(app.noveltts.engine.ElapsedClock.nanos() - waitingSince) >= idleTimeoutMillis) fail(-7, "idle-timeout")
                     continue
                 }
                 when (event) {
@@ -176,19 +195,20 @@ internal class SynthesisCallbackPump(
                     is Event.Audio -> {
                         check(started) { "音频帧早于格式声明到达" }
                         if (!flushedPrebuffer && prebuffer != null) {
-                            if (firstAudioAtNanos == 0L) firstAudioAtNanos = System.nanoTime()
+                            if (firstAudioAtNanos == 0L) firstAudioAtNanos = app.noveltts.engine.ElapsedClock.nanos()
+                            if (event.speech && firstSpeechOffset == null) firstSpeechOffset = prebuffer.size()
                             prebuffer.write(event.bytes)
                             val reachedBytes = prebuffer.size() >= prebufferBytes
-                            val reachedTime = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - firstAudioAtNanos) >= prebufferMaxWaitMs
+                            val reachedTime = TimeUnit.NANOSECONDS.toMillis(app.noveltts.engine.ElapsedClock.nanos() - firstAudioAtNanos) >= prebufferMaxWaitMs
                             if (reachedBytes || reachedTime || end.get() != null) {
                                 if (!flushPrebufferIfNeeded()) return
                             }
                         } else {
-                            if (!writePcm(event.bytes)) return
+                            if (!writePcm(event.bytes, if (event.speech) 0 else null)) return
                         }
                     }
                 }
-                waitingSince = System.nanoTime()
+                waitingSince = app.noveltts.engine.ElapsedClock.nanos()
             }
         } catch (error: Throwable) {
             fail()

@@ -80,6 +80,7 @@ class MultiSegmentSynthesizer(
     cacheMaxMb: Int = 100,
     cacheEnabled: Boolean = true,
     private val timeoutMillis: (Int, Long) -> Long = ::synthesisTimeoutMillis,
+    private val wakeLease: (() -> AutoCloseable)? = null,
     private val engineCall: (VoiceDescriptor, SynthesisRequest, SynthesisListener) -> SynthesisHandle =
         { voice, request, listener -> requireNotNull(engines).speak(voice, request, listener) },
 ) {
@@ -216,7 +217,7 @@ class MultiSegmentSynthesizer(
         val handle = object : SynthesisHandle {
             override fun cancel() {
                 if (!job.cancelled.compareAndSet(false, true)) return
-                DiagnosticsLog.info(Category.SPEECH, "请求 ${job.requestId} 已取消", "耗时 ${job.elapsedMs()} ms")
+                DiagnosticsLog.key(Category.SPEECH, "请求 ${job.requestId} 已取消", "耗时 ${job.elapsedMs()} ms")
                 job.attempts.forEach { it.cancel() }
                 jobs.remove(job)
             }
@@ -249,10 +250,10 @@ class MultiSegmentSynthesizer(
         var offset = 0
         while (offset < pcm.size && !job.cancelled.get()) {
             val count = minOf(8192, pcm.size - offset)
-            job.listener.onAudio(pcm, offset, count)
+            job.listener.onNonSpeechAudio(pcm, offset, count)
             offset += count
         }
-        DiagnosticsLog.debug(Category.SPEECH, "请求 ${job.requestId} 已插入切章音效", "preset=${chapterSfxPreset.name} · bytes=${pcm.size}")
+        DiagnosticsLog.key(Category.SPEECH, "请求 ${job.requestId} 已插入切章音效", "preset=${chapterSfxPreset.name} · bytes=${pcm.size}")
     }
 
     /**
@@ -261,19 +262,23 @@ class MultiSegmentSynthesizer(
      */
     private fun enqueue(job: Job, block: () -> Unit) {
         val task = Runnable {
+            val wake = runCatching { wakeLease?.invoke() }.getOrNull()
             try { runCatching {
                 if (stopped(job)) return@Runnable
                 if (job.expired()) {
                     failJob(job, 0, SynthesisError.SYNTHESIS_FAILED, "排队时请求已超时")
                     return@Runnable
                 }
-                DiagnosticsLog.info(Category.SPEECH, "请求 ${job.requestId} 开始",
+                DiagnosticsLog.key(Category.SPEECH, "请求 ${job.requestId} 开始",
                     "${job.segments.size} 段 · 队列等待 ${job.elapsedMs()} ms")
                 block()
             }.onFailure { error ->
                 DiagnosticsLog.error(Category.SPEECH, "合成计划线程异常", error.message?.take(200))
                 failJob(job, 0, SynthesisError.SYNTHESIS_FAILED, error.message ?: "合成线程异常")
-            } } finally { if (job.cancelled.get() || job.failed.get() || job.completed.get()) jobs.remove(job) }
+            } } finally {
+                runCatching { wake?.close() }
+                if (job.cancelled.get() || job.failed.get() || job.completed.get()) jobs.remove(job)
+            }
         }
         runCatching { executor.execute(task) }.onFailure {
             DiagnosticsLog.warn(Category.SPEECH, "合成执行器已关闭，放弃本次朗读")
@@ -338,7 +343,7 @@ class MultiSegmentSynthesizer(
         try {
             for (position in index until job.segments.size) {
                 if (stopped(job)) return
-                val startedAt = System.nanoTime()
+                val startedAt = ElapsedClock.nanos()
                 val prepared = if (job.lookahead) {
                     val current = ahead ?: prefetch(job, position)
                     // Keep ownership until await transfers the artifact; interruption must discard it.
@@ -351,14 +356,14 @@ class MultiSegmentSynthesizer(
                 } else {
                     prepare(job, position)
                 }
-                val waitedMs = (System.nanoTime() - startedAt) / 1_000_000
+                val waitedMs = (ElapsedClock.nanos() - startedAt) / 1_000_000
                 val cached = prepared is Prepared.Cached
                 if (!play(job, position, prepared)) return
-                DiagnosticsLog.debug(Category.SPEECH, "请求 ${job.requestId} · ${job.segments[position].segment.id} 已输出",
-                    "${if (cached) "缓存" else "合成"} · 等待 $waitedMs ms · 耗时 ${(System.nanoTime() - startedAt) / 1_000_000} ms")
+                DiagnosticsLog.key(Category.SPEECH, "请求 ${job.requestId} · ${job.segments[position].segment.id} 已输出",
+                    "${if (cached) "缓存" else "合成"} · 等待 $waitedMs ms · 耗时 ${(ElapsedClock.nanos() - startedAt) / 1_000_000} ms")
                 if (prepared != Prepared.Empty && position < job.segments.lastIndex) {
                     val silence = ByteArray(SAMPLE_RATE_HZ * 2 * job.silenceMs / 1000)
-                    if (silence.isNotEmpty()) job.listener.onAudio(silence, 0, silence.size)
+                    if (silence.isNotEmpty()) job.listener.onNonSpeechAudio(silence, 0, silence.size)
                 }
             }
         } finally {
@@ -367,7 +372,7 @@ class MultiSegmentSynthesizer(
         if (!job.cancelled.get() && !job.failed.get()) {
             job.completed.set(true)
             job.listener.onComplete()
-            DiagnosticsLog.info(Category.SPEECH, "请求 ${job.requestId} 合成完成", "耗时 ${job.elapsedMs()} ms")
+            DiagnosticsLog.key(Category.SPEECH, "请求 ${job.requestId} 合成完成", "耗时 ${job.elapsedMs()} ms")
         }
     }
 
@@ -485,8 +490,11 @@ class MultiSegmentSynthesizer(
             while (true) {
                 if (stopped(job)) return Prepared.Stopped
                 if (job.expired()) return Prepared.Failed(SynthesisError.SYNTHESIS_FAILED, "请求已超时")
-                val request = buildRequest(job, planned, voice).copy(prefetch = job.lookahead && index > 0)
-                val attemptStarted = System.nanoTime()
+                val request = buildRequest(job, planned, voice).copy(
+                    prefetch = job.lookahead && index > 0,
+                    preferFreshConnection = attempt > 1,
+                )
+                val attemptStarted = ElapsedClock.nanos()
                 val growing = supportsIncrementalDelivery(voice)
                 val running = startSpool(job, request, voice)
                 val outcome = try {
@@ -503,7 +511,7 @@ class MultiSegmentSynthesizer(
                 }
                 job.attempts.remove(running)
                 DiagnosticsLog.debug(Category.SPEECH, "请求 ${job.requestId} · ${planned.segment.id} 引擎尝试 $attempt",
-                    "${voice.engineCode} · ${(System.nanoTime() - attemptStarted) / 1_000_000} ms · ${outcome.bytes} 字节 · code ${outcome.code}")
+                    "${voice.engineCode} · ${(ElapsedClock.nanos() - attemptStarted) / 1_000_000} ms · ${outcome.bytes} 字节 · code ${outcome.code}")
                 if (outcome.ok) {
                     // 预取模式下合成完就写缓存：暂停、跳段后回来能直接命中，也不占用段间的时间。
                     // 写失败只是少一次命中，不影响本次朗读。
@@ -556,9 +564,9 @@ class MultiSegmentSynthesizer(
             app.noveltts.engine.online.OnlineEngineAdapter.supportsStreaming(voice.connection)
 
     private fun pauseBeforeRetry(job: Job, millis: Long): Boolean {
-        val deadline = job.limitDeadline(System.nanoTime() + millis * 1_000_000L)
+        val deadline = job.limitDeadline(ElapsedClock.nanos() + millis * 1_000_000L)
         while (!stopped(job)) {
-            val remaining = deadline - System.nanoTime()
+            val remaining = deadline - ElapsedClock.nanos()
             if (remaining <= 0) return true
             Thread.sleep(minOf(25L, (remaining / 1_000_000L).coerceAtLeast(1L)))
         }
@@ -750,6 +758,8 @@ class MultiSegmentSynthesizer(
         private val handle = AtomicReference<SynthesisHandle?>()
         private var timer: java.util.concurrent.ScheduledFuture<*>? = null
         private var stream: FileOutputStream? = null
+        private var lastGrowthNanos: Long? = null
+        private var maxGrowthGapNanos = 0L
 
         @Volatile
         private var bytes: Long = 0L
@@ -758,7 +768,7 @@ class MultiSegmentSynthesizer(
         private var outcome: SpoolOutcome? = null
 
         private val deadline = requireNotNull(request.deadlineNanos)
-        private fun remainingNanos() = deadline - System.nanoTime()
+        private fun remainingNanos() = deadline - ElapsedClock.nanos()
 
         @Synchronized
         fun armDeadline(): Boolean {
@@ -833,16 +843,16 @@ class MultiSegmentSynthesizer(
         }
 
         private fun timeout(source: String) {
-            val entered = System.nanoTime()
+            val entered = ElapsedClock.nanos()
             val locked: Long
             val upstream = synchronized(this) {
                 if (finished.get()) return
-                locked = System.nanoTime()
+                locked = ElapsedClock.nanos()
                 val producer = handle.getAndSet(null)
                 finish(SpoolOutcome(false, file, SynthesisError.SYNTHESIS_FAILED, "合成超时", bytes, timedOut = true))
                 producer
             }
-            val finishedAt = System.nanoTime()
+            val finishedAt = ElapsedClock.nanos()
             upstream?.let { BackendScheduler.cancelAfterTimeout(it) }
             request.timing.add("late-ms", TimeUnit.NANOSECONDS.toMillis(entered - deadline))
             request.timing.add("lock-ms", TimeUnit.NANOSECONDS.toMillis(locked - entered))
@@ -911,7 +921,14 @@ class MultiSegmentSynthesizer(
                 }
                 val output = stream ?: return
                 runCatching { output.write(pcm, offset, length) }
-                    .onSuccess { bytes += length; ready.countDown(); grew = true }
+                    .onSuccess {
+                        val now = ElapsedClock.nanos()
+                        lastGrowthNanos?.let { maxGrowthGapNanos = maxOf(maxGrowthGapNanos, now - it) }
+                        lastGrowthNanos = now
+                        bytes += length
+                        ready.countDown()
+                        grew = true
+                    }
                     .onFailure {
                         finish(SpoolOutcome(false, file, SynthesisError.SYNTHESIS_FAILED, it.message ?: "写入音频暂存文件失败", bytes))
                         cancelProducer = true
@@ -944,12 +961,23 @@ class MultiSegmentSynthesizer(
         @Synchronized
         private fun finish(result: SpoolOutcome) {
             if (!finished.compareAndSet(false, true)) return
+            val tailMs = lastGrowthNanos?.let { (ElapsedClock.nanos() - it) / 1_000_000L }
+            val gapMs = maxGrowthGapNanos / 1_000_000L
+            if (result.timedOut) {
+                request.timing.add("pcm-bytes", bytes)
+                request.timing.add("gap-ms", gapMs)
+                tailMs?.let { request.timing.add("tail-ms", it) }
+            }
             closeQuietly()
             outcome = result
             timer?.cancel(false)
             ready.countDown()
             done.countDown()
             signalGrowth()
+            if (tailMs != null && DiagnosticsLog.verbosity() == LogVerbosity.VERBOSE) {
+                DiagnosticsLog.key(Category.ENGINE, "请求 ${request.requestId} · ${request.segmentId} · pcm-progress",
+                    "bytes=$bytes gap-ms=$gapMs tail-ms=$tailMs code=${result.code}")
+            }
         }
 
         private fun closeQuietly() {
@@ -968,7 +996,7 @@ class MultiSegmentSynthesizer(
     )
 
     private fun buildRequest(job: Job, planned: PlannedSegment, voice: VoiceDescriptor): SynthesisRequest {
-        val now = System.nanoTime()
+        val now = ElapsedClock.nanos()
         val deadline = job.limitDeadline(now + timeoutMillis(planned.segment.text.length, job.timeoutMs) * 1_000_000L)
         return SynthesisRequest(
             text = planned.segment.text,
@@ -1012,9 +1040,9 @@ class MultiSegmentSynthesizer(
         val lookahead: Boolean,
         private val requestDeadlineNanos: Long?,
     ) {
-        private val createdAt = System.nanoTime()
-        fun elapsedMs(): Long = (System.nanoTime() - createdAt) / 1_000_000
-        fun expired() = requestDeadlineNanos != null && System.nanoTime() - requestDeadlineNanos >= 0L
+        private val createdAt = ElapsedClock.nanos()
+        fun elapsedMs(): Long = (ElapsedClock.nanos() - createdAt) / 1_000_000
+        fun expired() = requestDeadlineNanos != null && ElapsedClock.nanos() - requestDeadlineNanos >= 0L
         fun limitDeadline(deadline: Long) =
             if (requestDeadlineNanos != null && deadline - requestDeadlineNanos > 0L) requestDeadlineNanos else deadline
         val cancelled = AtomicBoolean(false)

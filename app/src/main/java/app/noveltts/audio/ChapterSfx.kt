@@ -137,7 +137,7 @@ object ChapterSfx {
             val out = ByteArrayOutputStream()
             val decoder = Mp3PcmDecoder.Stream(
                 gain = 1f,
-                deadlineNanos = System.nanoTime() + 10_000_000_000L,
+                deadlineNanos = app.noveltts.engine.ElapsedClock.nanos() + 10_000_000_000L,
                 cancelled = { out.size() >= MAX_CUSTOM_BYTES },
             ) { chunk ->
                 val remaining = MAX_CUSTOM_BYTES - out.size()

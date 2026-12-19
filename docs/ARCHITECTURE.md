@@ -137,9 +137,9 @@ flowchart TD
 
 默认对话不可用时跟随本次旁白；运行期临时回落不覆写人物绑定。
 
-- **多段合成与调度（`MultiSegmentSynthesizer` / `BackendScheduler`）**：统一输出 24 kHz 16-bit 单声道 PCM。三入口经 `OnlineSynthesisBatches` 合并相邻同属性在线短段（上限 `min(96, 单段上限)`）。进程共享调度器限 2 活动 + 8 等待（前台优先于预取），活动、等待与取消清理总计不超过 10 个；单段预算 `20s + 字数×150ms`（夹在用户超时与 300s 间），各层设压缩 16 MiB / 原始 PCM 64 MiB / 归一化与临时文件 16 MiB / HTTP 总输出 32 MiB 上限。首块和断流等待独立核对同一截止时间，HTTP 总预算还包括排队与重试。超时后释放调度槽并异步清理上游，见[等待上限修复](../.agents/notes/implemented/bug-fix/2026-12-16-streaming-timeouts-and-forward-queue.md)。缓存键为全参数与内容版本 SHA-256，活动文件引用计数保护。
+- **多段合成与调度（`MultiSegmentSynthesizer` / `BackendScheduler`）**：统一输出 24 kHz 16-bit 单声道 PCM。三入口经 `OnlineSynthesisBatches` 合并相邻同属性在线短段（上限 `min(96, 单段上限)`）。进程共享调度器限 2 活动 + 8 等待（前台优先于预取），活动、等待与取消清理总计不超过 10 个；单段预算 `20s + 字数×150ms`（夹在用户超时与 300s 间），全链路截止时间与诊断耗时经 `ElapsedClock` 统一到含休眠单调时钟（`CLOCK_BOOTTIME`），各层设压缩 16 MiB / 原始 PCM 64 MiB / 归一化与临时文件 16 MiB / HTTP 总输出 32 MiB 上限。首块和断流等待独立核对同一截止时间，HTTP 总预算还包括排队与重试；外层重试（`attempt > 1`）通过 `SynthesisRequest.preferFreshConnection` 要求引擎跳过复用池。三入口在途合成期间通过 `SynthesisWakeGuard` 持有引用计数有界 6 分钟 `PARTIAL_WAKE_LOCK`（归零即释，不改变 `keepAwake` 会话锁语义）。超时后释放调度槽并异步清理上游，见[等待上限修复](../.agents/notes/implemented/bug-fix/2026-12-16-streaming-timeouts-and-forward-queue.md)与[锁屏防挂起与连接池收敛](../.agents/notes/implemented/bug-fix/2026-12-19-lockscreen-suspend-wakelock-and-edge-pool.md)。缓存键为全参数与内容版本 SHA-256，活动文件引用计数保护。
 - **后端要点**：
-  - **Edge**：按端点维护空闲 WebSocket 连接池（TTL 25 s / 总寿命 240 s，复用未出声前失败自动新建重试），SSML 发出后复用连接等首帧最多 5 秒，新连接最多 10 秒，均受单次剩余预算限制。经 `Mp3FrameFramer` 与 `Mp3PcmDecoder.Stream` 边收边解并走 `MultiSegmentSynthesizer` 增量 spool 交付（完成后照常写缓存）；握手 403 校时重试一次，401/403/429 终止常规重试。
+  - **Edge**：按端点维护单槽空闲 WebSocket 连接池（上限 1 条 / 空闲 TTL 15 s / 总寿命 240 s，复用未出声前失败自动新建重试，外层重试经 `preferFreshConnection` 跳过复用池），SSML 发出后复用连接等首帧最多 3.5 秒，新连接最多 10 秒，均受单次剩余预算限制。经 `Mp3FrameFramer` 与 `Mp3PcmDecoder.Stream` 边收边解并走 `MultiSegmentSynthesizer` 增量 spool 交付（完成后照常写缓存）；握手 403 校时重试一次，401/403/429 终止常规重试。
   - **微软 Embedded**：模型位于 `microsoft/<voiceCode>`，按 `microsoft/<voiceCode>/license.txt` → `microsoft/license.txt` → `license.txt` → 全局加密许可证读取，SDK 与原生扩展库须同为 `1.37.0`。
   - **独立在线服务（MiMo）与 HTTPS 语音包**：共用 `OnlineEngineAdapter` 调度、凭据核对与脱敏 `OnlineNetworkTiming` 阶段诊断；独立服务支持解耦保存与只读「测试连接」、`/models` 开放式检索（`OnlineModelAdvisor` 仅做推荐置顶与温和提示，不锁死新模型或多厂商命名）、运行期 HTTP 200 纯文本先记账再抛不可重试 `SynthesisError.MODEL_MISMATCH` 立即急停，以及单服务最多 10 个加密 Key 的三入口共用多 Key 调度（`ServiceKeyScheduler`：轮询/顺序备用/固定、单 Key 独立 429 冷却、仅对确定前置拒绝 401/402/429 有界安全切换、双层日限与内存 `inFlightChars` 防超发）。官方 MiMo `mimo-v2.5-tts` 走 `MimoStream` SSE，其余 `mp3`（`Mp3PcmDecoder.Stream`，无临时文件）、`wav`（`OnlineWav.Stream` 跨块连续重采样）与百度多段（`BaiduSpeech.synthesizeStream`）统一串接 `PcmSpeedProcessor.Stream` 并经 `MultiSegmentSynthesizer` 增量 spool 交付（首音前失败走重试/备用音色，首音后失败不整段重放，非账号且非草稿试听音色正常写缓存）。协议细节见 [ONLINE_SERVICES](ONLINE_SERVICES.md)。
 - **音色身份、注册与整理（`VoiceRegistry` / `VoiceCurationRepository`）**：唯一格式 `noveltts:<packId>:<engineCode>:<voiceCode>`，精确匹配，旧 `multitts:` 引用原样保留并提示失效。`VoiceOverrides` 是语音包整理数据源，`OnlineServiceStore` 是在线服务音色的启用、收藏与分类数据源；来源无关的 `VoiceCurationRepository` 将整理操作分流写回对应数据源，`SourceVoicesPage` 是两类来源共用的管理界面。服务启停与单音色隐藏保持不同状态。`PackYaml` 按内容缓存解析，系统 TTS / HTTP 的 `VoiceCatalog` 保留 5 秒可用性快照；不可用音色不暴露给系统。格式细节见 [VOICE_PACK_FORMAT](VOICE_PACK_FORMAT.md) 与[统一整理实施笔记](../.agents/notes/implemented/architecture/2026-12-13-unified-voice-curation-across-sources.md)。
@@ -155,7 +155,9 @@ flowchart TD
 | 逐音色覆盖 / 在线服务 | `files/config/voice-overrides.json`、`online-services.json` | schema 1；服务文件不含 Key |
 | 加密凭据 | `noveltts.secrets`、`noveltts.online.secrets` | Keystore AES-GCM（`noveltts:v1:`），只读兼容旧 `multitts` 密文 |
 | 普通偏好 / 续读 / 正文 / 筛选 | `noveltts`、`noveltts.reading`、`noveltts.text`、`noveltts.voice.filters` | 大字段分文件防抖写；`ReadingWriteQueue` 保序提交 |
-| 诊断日志 | `files/diagnostics/` | 按天 JSONL，512 KB 轮转，脱敏路径/URL/凭据/正文 |
+| 诊断日志 | `files/diagnostics/` | 每日脱敏 JSONL，跨日期按总字节数淘汰最旧分片，默认 2 MiB。单片为总容量的 1/16，基础最多 256 KiB，详细最多 1 MiB。实时窗口按写入顺序发布，日志页倒序展示，磁盘历史按快照每页 500 条匹配记录 |
+
+详细模式下，接收、取消、超时和关键计时独立于普通日志的每秒额度。系统 TTS 区分首次音频和首次正文交付，HTTP 区分首块合成音频与完整响应写出。Edge 记录进程内连接序号、年龄及淘汰原因。指标边界见[停声诊断](../.agents/notes/implemented/bug-fix/2026-12-17-playback-diagnostic-timeline.md)。
 
 ### 配置兼容与恢复细节
 

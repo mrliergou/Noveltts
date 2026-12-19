@@ -72,9 +72,7 @@ class NovelTtsService : TextToSpeechService() {
             registerReceiver(stopPlaybackReceiver, IntentFilter(PlaybackSession.ACTION_STOP_SYNTHESIS), VoicePackEvents.INTERNAL_PERMISSION, null)
         }
         catalogScope.launch {
-            DiagnosticsLog.setVerbosity(app.noveltts.engine.LogVerbosity.fromStorage(settings.logVerbosity))
-            DiagnosticsLog.attachStore(filesDir)
-            DiagnosticsLog.restoreRecent()
+            settings.attachDiagnostics()
             runCatching { refreshVoices() }.onFailure {
                 DiagnosticsLog.error(Category.ENGINE, "系统音色扫描失败", it.message)
             }
@@ -143,7 +141,6 @@ class NovelTtsService : TextToSpeechService() {
 
     override fun onSynthesizeText(request: SynthesisRequest, callback: SynthesisCallback) {
         val requestId = java.util.UUID.randomUUID().toString().take(8)
-        val timing = app.noveltts.engine.RequestTiming(requestId, null)
         val session = SynthesisCallbackPump(requestId = requestId)
         val generation = stopGeneration.get()
         active = session
@@ -156,7 +153,8 @@ class NovelTtsService : TextToSpeechService() {
         var completedPolicy = app.noveltts.domain.UnattributedPolicy.DEFAULT
         var delivered = false
         var failed = false
-        var firstDelivered = false
+        var maxCallbackNanos = 0L
+        val wake = SynthesisWakeGuard.acquire(this)
         try {
             try {
                 lease = prepareRequest(request, session, generation, requestId) { snapshot, rolesDigest, carryover, policy ->
@@ -178,8 +176,10 @@ class NovelTtsService : TextToSpeechService() {
                     activeSampleRate = sampleRate
                     activeChannels = channels
                 }
-                override fun audio(bytes: ByteArray, offset: Int, length: Int) =
-                    callback.audioAvailable(bytes, offset, length).also { result ->
+                override fun audio(bytes: ByteArray, offset: Int, length: Int): Int {
+                    val before = app.noveltts.engine.ElapsedClock.nanos()
+                    return callback.audioAvailable(bytes, offset, length).also { result ->
+                        maxCallbackNanos = maxOf(maxCallbackNanos, app.noveltts.engine.ElapsedClock.nanos() - before)
                         if (result == TextToSpeech.SUCCESS) {
                             app.noveltts.audio.BgmCoordinator.onSystemTtsAudio(
                                 this@NovelTtsService,
@@ -188,12 +188,9 @@ class NovelTtsService : TextToSpeechService() {
                                 sampleRateHz = activeSampleRate,
                                 channels = activeChannels,
                             )
-                            if (!firstDelivered) {
-                                firstDelivered = true
-                                timing.mark("system-first-delivery")
-                            }
                         }
                     }
+                }
                 override fun error(code: Int) { failed = true; callback.error(code) }
                 override fun done() { delivered = callback.done() == TextToSpeech.SUCCESS }
                 override fun hasFinished() = callback.hasFinished()
@@ -225,6 +222,9 @@ class NovelTtsService : TextToSpeechService() {
         } finally {
             if (active === session) active = null
             lease?.close()
+            runCatching { wake.close() }
+            DiagnosticsLog.key(Category.SPEECH, "系统请求 $requestId 回调结束",
+                "done=$delivered error=$failed max-callback-ms=${maxCallbackNanos / 1_000_000}")
         }
     }
 
@@ -236,7 +236,7 @@ class NovelTtsService : TextToSpeechService() {
         val pitch = (request.pitch / 100f).coerceIn(0.25f, 2f)
         // Android applies KEY_PARAM_VOLUME to playback. Role and voice gains remain in the plan.
         val volume = 1f
-        DiagnosticsLog.info(Category.SPEECH, "系统请求 $requestId 已接收",
+        DiagnosticsLog.key(Category.SPEECH, "系统请求 $requestId 已接收",
             "${DiagnosticsLog.textHint(text)} · inputRate=${request.speechRate}% inputPitch=${request.pitch}% · rate=$rate pitch=$pitch volume=$volume")
         val prepared = rules.withConfigurationLock {
             val config = settings.synthesisSnapshot()

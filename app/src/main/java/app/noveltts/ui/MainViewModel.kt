@@ -583,7 +583,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val options = engines.requestOptions()
             val timeoutMs = options.timeoutSec.coerceIn(10, 300) * 1000L
             val request = app.noveltts.engine.api.SynthesisRequest(app.noveltts.engine.PackVoiceCheck.TEXT, voice.systemName,
-                options = options, deadlineNanos = System.nanoTime() + timeoutMs * 1_000_000L, voiceCheck = true)
+                options = options, deadlineNanos = app.noveltts.engine.ElapsedClock.nanos() + timeoutMs * 1_000_000L, voiceCheck = true)
             // Retest a previous denial without re-enabling a user-disabled voice or playing cached audio.
             val result = app.noveltts.engine.PackVoiceCheck.test(timeoutMs) { listener ->
                 engines.speak(voice.copy(usable = true), request, listener)
@@ -737,9 +737,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             true
         }
         if (!refreshed) return
-        app.noveltts.engine.DiagnosticsLog.setVerbosity(
-            app.noveltts.engine.LogVerbosity.fromStorage(settings.logVerbosity),
-        )
+        settings.attachDiagnostics()
         syncBgmCoordinator()
         _uiState.update { it.copy(startupLoading = false, startupError = null) }
         initialLoad.complete(Unit)

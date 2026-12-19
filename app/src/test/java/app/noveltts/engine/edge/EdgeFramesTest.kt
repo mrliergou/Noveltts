@@ -8,13 +8,27 @@ import org.junit.Test
 
 class EdgeFramesTest {
 
+    @Test fun connectionRotationPreservesAgeAndIdleThresholds() {
+        assertNull(EdgeConnectionPolicy.expired(240_000, 15_000))
+        assertEquals("max-age", EdgeConnectionPolicy.expired(240_001, 4_000))
+        assertEquals("idle-expired", EdgeConnectionPolicy.expired(90_000, 15_001))
+        assertTrue(!EdgeConnectionPolicy.retireOnReturn(235_000))
+        assertTrue(EdgeConnectionPolicy.retireOnReturn(235_001))
+    }
+
+    @Test fun handshakeRejectsInconsistentWallClockStages() {
+        assertEquals("open=1000ms preSend=650ms upgrade=300ms", EdgeConnectionPolicy.handshake(1000, 500, 1150, 1450))
+        assertEquals("open=1000ms", EdgeConnectionPolicy.handshake(1000, 500, 200, 1450))
+        assertEquals("open=1000ms", EdgeConnectionPolicy.handshake(1000, 500, 1150, 4000))
+    }
+
     @Test fun firstFrameDeadlineUsesTimeSinceSendAndConnectionType() {
         val sent = 2_000_000_000L
         val fresh = EdgeFirstFrame(false, sent)
         val reused = EdgeFirstFrame(true, sent)
-        assertEquals(1L, reused.remainingMs(sent + 4_999_999_999L))
-        assertEquals(0L, reused.remainingMs(sent + 5_000_000_000L))
-        assertEquals(5_000L, fresh.remainingMs(sent + 5_000_000_000L))
+        assertEquals(1L, reused.remainingMs(sent + 3_499_999_999L))
+        assertEquals(0L, reused.remainingMs(sent + 3_500_000_000L))
+        assertEquals(6_500L, fresh.remainingMs(sent + 3_500_000_000L))
         assertEquals(0L, fresh.remainingMs(sent + 10_000_000_000L))
         assertEquals(0L, fresh.remainingMs(sent + 300_000_000_000L))
     }

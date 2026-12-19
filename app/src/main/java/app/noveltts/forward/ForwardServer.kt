@@ -6,7 +6,9 @@ import app.noveltts.data.voicepack.VoiceDescriptor
 import app.noveltts.domain.SynthesisPlanBuilder
 import app.noveltts.engine.Category
 import app.noveltts.engine.DiagnosticsLog
+import app.noveltts.engine.ElapsedClock
 import app.noveltts.runtime.EntryDependencies
+import app.noveltts.service.SynthesisWakeGuard
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.IOException
@@ -179,6 +181,7 @@ class ForwardServer(
                 return
             }
             if (!pool.execute { try { serve(client, handler, context) } finally { deadline.cancel(false) } }) {
+                DiagnosticsLog.key(Category.ENGINE, "HTTP 请求 ${context.id} 排队失败", "status=503")
                 runCatching { client.getOutputStream().write("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nRetry-After: 1\r\nConnection: close\r\n\r\n".toByteArray()) }
                 clients.remove(client)
                 context.finish()
@@ -188,8 +191,10 @@ class ForwardServer(
         }
     }
     private fun serve(client: Socket, handler: TtsHttpHandler, context: ForwardRequestContext) {
-        val start = System.nanoTime()
+        val start = ElapsedClock.nanos()
+        val wake = SynthesisWakeGuard.acquire(app)
         try {
+            DiagnosticsLog.key(Category.ENGINE, "HTTP 请求 ${context.id} 开始处理", "queue-ms=${context.elapsedMs()}")
             client.soTimeout = 15_000
             client.tcpNoDelay = true
             val input = BufferedInputStream(client.getInputStream())
@@ -208,7 +213,8 @@ class ForwardServer(
             context.finish()
             clients.remove(client)
             runCatching { client.close() }
-            DiagnosticsLog.info(Category.ENGINE, "HTTP 请求 ${context.id} 已结束", "耗时 ${(System.nanoTime() - start) / 1_000_000} ms")
+            runCatching { wake.close() }
+            DiagnosticsLog.key(Category.ENGINE, "HTTP 请求 ${context.id} 连接结束", "处理耗时 ${(ElapsedClock.nanos() - start) / 1_000_000} ms")
             onActivityChanged?.invoke()
         }
     }
@@ -251,7 +257,7 @@ internal class EngineForwardBackend(
         context: ForwardRequestContext,
     ): ForwardAudio {
         context.ensureActive()
-        val prepareStarted = System.nanoTime()
+        val prepareStarted = ElapsedClock.nanos()
         val (snapshot, config, rolesDigest) = rules.withConfigurationLock {
             val config = settings.synthesisSnapshot()
             val available = voices()
@@ -284,9 +290,9 @@ internal class EngineForwardBackend(
         catch (error: app.noveltts.domain.PipelineLimitException) { throw ForwardHttpException(400, "rules_limit", error.message ?: "规则处理失败") }
         context.ensureActive()
         if (plan.segments.isEmpty()) throw ForwardHttpException(400, "no_audio", "没有可朗读片段或可用音色")
-        val collector = ForwardPcmCollector()
-        DiagnosticsLog.info(Category.SPEECH, "HTTP 请求 ${context.id} 开始合成",
-            "${plan.segments.size} 段 · ${DiagnosticsLog.textHint(text)} · prepare=${(System.nanoTime() - prepareStarted) / 1_000_000}ms · rate=$rate pitch=$pitch volume=$volume")
+        val collector = ForwardPcmCollector(context = context)
+        DiagnosticsLog.key(Category.SPEECH, "HTTP 请求 ${context.id} 开始合成",
+            "${plan.segments.size} 段 · ${DiagnosticsLog.textHint(text)} · prepare=${(ElapsedClock.nanos() - prepareStarted) / 1_000_000}ms · rate=$rate pitch=$pitch volume=$volume")
         fun segmentSpeaker(planned: app.noveltts.engine.PlannedSegment): String =
             planned.segment.roleName?.takeIf { it.isNotBlank() }
                 ?: if (planned.segment.isDialogue) "默认对话" else "旁白"

@@ -41,7 +41,7 @@ class BackendScheduler(private val limit: Int = 2, private val queueLimit: Int =
         private var provider: SynthesisHandle? = null
         private var starting = false
         private var cancelledDuringStart = false
-        private val created = System.nanoTime()
+        private val created = ElapsedClock.nanos()
         private val firstPcm = AtomicBoolean(false)
         fun run() {
             if (ended.get()) return
@@ -51,14 +51,14 @@ class BackendScheduler(private val limit: Int = 2, private val queueLimit: Int =
             }
             request.timing.mark("queue-finished")
             DiagnosticsLog.debug(Category.ENGINE, "请求 ${request.requestId} · ${request.segmentId} 后端开始",
-                "queue=${(System.nanoTime() - created) / 1_000_000}ms · rate=${request.rate} pitch=${request.pitch} volume=${request.volume}")
+                "queue=${(ElapsedClock.nanos() - created) / 1_000_000}ms · rate=${request.rate} pitch=${request.pitch} volume=${request.volume}")
             val callback = object : SynthesisListener {
                 override fun onStart(sampleRateHz: Int, audioFormat: Int, channelCount: Int) {
                     if (!ended.get()) listener.onStart(sampleRateHz, audioFormat, channelCount)
                 }
                 override fun onAudio(pcm: ByteArray, offset: Int, length: Int) {
                     if (ended.get()) return
-                    if (firstPcm.compareAndSet(false, true)) request.timing.mark("first-pcm")
+                    if (length > 0 && firstPcm.compareAndSet(false, true)) request.timing.mark("first-pcm", key = true)
                     listener.onAudio(pcm, offset, length)
                 }
                 override fun onComplete() { finish { listener.onComplete() } }

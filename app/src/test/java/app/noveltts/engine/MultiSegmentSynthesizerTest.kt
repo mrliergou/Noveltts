@@ -226,13 +226,19 @@ class MultiSegmentSynthesizerTest {
             assertTrue(occupied.await(2, TimeUnit.SECONDS))
             for (text in listOf("silent", "gap", "next")) {
                 val out = Recorder()
-                synth.synthesize(listOf(PlannedSegment(PipelineSegment(text, false, edge.systemName), edge)), 1f, 1f, 1f, out)
+                synth.synthesize(listOf(PlannedSegment(PipelineSegment(text, false, edge.systemName), edge)), 1f, 1f, 1f, out,
+                    requestId = "diagnostic-$text")
                 assertTrue(out.done.await(2, TimeUnit.SECONDS))
                 assertEquals(if (text == "next") 0 else SynthesisError.SYNTHESIS_FAILED, out.error)
                 assertEquals(if (text == "silent") 0 else 2, out.pcm.size())
             }
             assertTrue(cancels.await(2, TimeUnit.SECONDS))
             assertEquals(listOf("silent", "gap", "next"), calls.toList())
+            val events = DiagnosticsLog.entries().filter { it.message.contains("spool-deadline") }
+            val gap = events.single { it.message.contains("diagnostic-gap") }.detail.orEmpty()
+            assertTrue(gap, gap.contains("pcm-bytes=2") && gap.contains("tail-ms=") && gap.contains("late-ms="))
+            val silent = events.single { it.message.contains("diagnostic-silent") }.detail.orEmpty()
+            assertTrue(silent, silent.contains("pcm-bytes=0") && !silent.contains("tail-ms="))
         } finally {
             release.countDown()
             synth.shutdown()
@@ -569,6 +575,88 @@ class MultiSegmentSynthesizerTest {
         } finally {
             tailSynth.shutdown()
             tailDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun retrySetsPreferFreshConnectionAndWakeLeaseReleasesAcrossOutcomes() {
+        val freshFlags = CopyOnWriteArrayList<Boolean>()
+        val acquires = AtomicInteger()
+        val releases = AtomicInteger()
+        val activeLeases = AtomicInteger()
+        val leaseSeenActive = CopyOnWriteArrayList<Boolean>()
+        val hangStarted = CountDownLatch(1)
+        val hangCancelled = CountDownLatch(1)
+        val allReleased = CountDownLatch(3)
+        val wakeLease: () -> AutoCloseable = {
+            acquires.incrementAndGet()
+            activeLeases.incrementAndGet()
+            var closed = false
+            AutoCloseable {
+                if (!closed) {
+                    closed = true
+                    activeLeases.decrementAndGet()
+                    releases.incrementAndGet()
+                    allReleased.countDown()
+                }
+            }
+        }
+        val synth = MultiSegmentSynthesizer(
+            spoolDir = temp.newFolder(),
+            cacheEnabled = false,
+            retryPolicy = RetryPolicy(maxAttemptsPerVoice = 2),
+            silenceBetweenSegmentsMs = 0,
+            wakeLease = wakeLease,
+            engineCall = { _, request, listener ->
+                freshFlags += request.preferFreshConnection
+                leaseSeenActive += (activeLeases.get() > 0)
+                when (request.text) {
+                    "retry" -> {
+                        if (!request.preferFreshConnection) {
+                            listener.onError(SynthesisError.NETWORK_FAILED, "stale socket")
+                        } else {
+                            listener.onStart(24_000, 2, 1)
+                            listener.onAudio(byteArrayOf(3, 0), 0, 2)
+                            listener.onComplete()
+                        }
+                    }
+                    "fail" -> listener.onError(SynthesisError.BAD_REQUEST, "terminal")
+                    else -> hangStarted.countDown()
+                }
+                object : SynthesisHandle {
+                    override fun cancel() {
+                        if (request.text == "hang") hangCancelled.countDown()
+                    }
+                }
+            },
+        )
+        try {
+            val retryOut = Recorder()
+            synth.synthesize(listOf(PlannedSegment(PipelineSegment("retry", false, primary.systemName), primary)), 1f, 1f, 1f, retryOut)
+            assertTrue(retryOut.done.await(5, TimeUnit.SECONDS))
+            assertEquals(0, retryOut.error)
+            assertEquals(listOf(false, true), freshFlags.toList())
+
+            val failOut = Recorder()
+            synth.synthesize(listOf(PlannedSegment(PipelineSegment("fail", false, primary.systemName), primary)), 1f, 1f, 1f, failOut)
+            assertTrue(failOut.done.await(5, TimeUnit.SECONDS))
+            assertEquals(SynthesisError.BAD_REQUEST, failOut.error)
+
+            val cancelOut = Recorder()
+            val handle = synth.synthesize(
+                listOf(PlannedSegment(PipelineSegment("hang", false, primary.systemName), primary)),
+                1f, 1f, 1f, cancelOut,
+            )
+            assertTrue(hangStarted.await(5, TimeUnit.SECONDS))
+            handle.cancel()
+            assertTrue(hangCancelled.await(5, TimeUnit.SECONDS))
+            assertTrue(allReleased.await(5, TimeUnit.SECONDS))
+            assertEquals(3, acquires.get())
+            assertEquals(3, releases.get())
+            assertEquals(0, activeLeases.get())
+            assertTrue(leaseSeenActive.all { it })
+        } finally {
+            synth.shutdown()
         }
     }
 }

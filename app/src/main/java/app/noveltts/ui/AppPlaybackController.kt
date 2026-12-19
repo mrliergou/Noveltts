@@ -357,7 +357,7 @@ internal class AppPlaybackController(
     private fun playbackListener(generation: Long, isPreview: Boolean, finished: AtomicBoolean, requestId: String, writtenFrames: AtomicLong): SynthesisListener =
         object : SynthesisListener {
             private val firstWritten = AtomicBoolean(false)
-            private val playbackStarted = System.nanoTime()
+            private val playbackStarted = app.noveltts.engine.ElapsedClock.nanos()
             override fun onStart(sampleRateHz: Int, audioFormat: Int, channelCount: Int) {
                 if (generation != playbackGeneration.get()) return
                 val track = runCatching { createAudioTrack(sampleRateHz, audioFormat, channelCount) }.getOrElse {
@@ -387,7 +387,7 @@ internal class AppPlaybackController(
                     writtenFrames.addAndGet(count / 2L)
                     if (firstWritten.compareAndSet(false, true)) {
                         app.noveltts.engine.DiagnosticsLog.debug(app.noveltts.engine.Category.SPEECH,
-                            "请求 $requestId 首次写入 AudioTrack", "elapsed=${(System.nanoTime() - playbackStarted) / 1_000_000}ms · format=24000/PCM16/mono")
+                            "请求 $requestId 首次写入 AudioTrack", "elapsed=${(app.noveltts.engine.ElapsedClock.nanos() - playbackStarted) / 1_000_000}ms · format=24000/PCM16/mono")
                         scope.launch {
                             // Observe playback separately: a successful write only means PCM was queued.
                             while (generation == playbackGeneration.get()) {
@@ -397,7 +397,7 @@ internal class AppPlaybackController(
                                 } ?: return@launch
                                 if (played > 0) {
                                     app.noveltts.engine.DiagnosticsLog.debug(app.noveltts.engine.Category.SPEECH,
-                                        "请求 $requestId 播放头首次推进", "elapsed=${(System.nanoTime() - playbackStarted) / 1_000_000}ms · observedFrames=$played")
+                                        "请求 $requestId 播放头首次推进", "elapsed=${(app.noveltts.engine.ElapsedClock.nanos() - playbackStarted) / 1_000_000}ms · observedFrames=$played")
                                     return@launch
                                 }
                                 delay(5)

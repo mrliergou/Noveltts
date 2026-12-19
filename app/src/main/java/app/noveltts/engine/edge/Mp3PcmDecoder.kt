@@ -5,6 +5,7 @@ import android.media.MediaCodec
 import android.media.MediaFormat
 import app.noveltts.engine.api.AudioBudget
 import app.noveltts.engine.api.PcmAudio
+import app.noveltts.engine.ElapsedClock
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -24,7 +25,7 @@ internal object Mp3PcmDecoder {
     ) : AutoCloseable {
         private val framer = Mp3FrameFramer()
         private val bufferInfo = MediaCodec.BufferInfo()
-        private val deadline = deadlineNanos ?: (System.nanoTime() + TimeUnit.SECONDS.toNanos(180))
+        private val deadline = deadlineNanos ?: (ElapsedClock.nanos() + TimeUnit.SECONDS.toNanos(180))
         private var codec: MediaCodec? = null
         private var sampleRate = PcmAudio.TARGET_SAMPLE_RATE
         private var channels = 1
@@ -251,7 +252,7 @@ internal object Mp3PcmDecoder {
 
         private fun checkActive() {
             if (cancelled() || Thread.currentThread().isInterrupted) throw IOException("已取消解码")
-            if (System.nanoTime() > deadline) throw IOException("解码超时")
+            if (ElapsedClock.nanos() > deadline) throw IOException("解码超时")
         }
     }
 

@@ -28,9 +28,13 @@ Status: implemented
 
 ## Existing decisions
 
+[锁屏防挂起与 Edge 连接池收敛](../bug-fix/2026-12-19-lockscreen-suspend-wakelock-and-edge-pool.md)将单端点空闲连接上限收敛为 1、空闲 TTL 缩短至 15 秒、复用首帧收紧至 3.5 秒，并规定外层重试跳过复用池。
+
 [流式等待与转发队列](../bug-fix/2026-12-16-streaming-timeouts-and-forward-queue.md)补充新连接首帧时限与超时恢复。
 
 [转发与系统 TTS 停声排查](../testing/2026-12-16-http-and-system-tts-stall-investigation.md)区分复用首帧检查与单次合成截止时间，记录进程可运行性的证据要求。
+
+[Android 安装包体积与 16 KB 提案](../../proposed/process/2026-12-16-android-apk-size-and-16kb.md)覆盖收缩构建中的 RuleWire 类名、规则缓存与子进程重连验证。
 
 按 Edge、MP3、流式、延迟、规则缓存、`:rules` 检索活跃笔记：
 

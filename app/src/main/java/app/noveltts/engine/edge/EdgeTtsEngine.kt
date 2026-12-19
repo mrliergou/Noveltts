@@ -11,6 +11,7 @@ import app.noveltts.data.settings.SettingsStore
 import app.noveltts.data.voicepack.VoiceDescriptor
 import app.noveltts.engine.Category
 import app.noveltts.engine.DiagnosticsLog
+import app.noveltts.engine.ElapsedClock
 import app.noveltts.engine.EngineAdapter
 import app.noveltts.engine.api.AudioBudget
 import app.noveltts.engine.api.ResourceLimitException
@@ -39,8 +40,29 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 
 internal class EdgeFirstFrame(reused: Boolean, private val sentNanos: Long) {
-    val limitMs = if (reused) 5_000L else 10_000L
+    val limitMs = if (reused) 3_500L else 10_000L
     fun remainingMs(now: Long) = (limitMs - TimeUnit.NANOSECONDS.toMillis(now - sentNanos)).coerceAtLeast(0)
+}
+
+internal object EdgeConnectionPolicy {
+    private const val IDLE_TTL_MS = 15_000L
+    private const val MAX_LIFETIME_MS = 240_000L
+
+    fun expired(ageMs: Long, idleMs: Long): String? = when {
+        ageMs > MAX_LIFETIME_MS -> "max-age"
+        idleMs > IDLE_TTL_MS -> "idle-expired"
+        else -> null
+    }
+
+    fun retireOnReturn(ageMs: Long) = ageMs > MAX_LIFETIME_MS - 5_000L
+
+    // HTTP 升级响应提供墙钟时间。时钟跳变时只保留单调时钟测得的总时长。
+    fun handshake(openMs: Long, startMs: Long, sentMs: Long, receivedMs: Long): String {
+        val stages = if (sentMs >= startMs && receivedMs >= sentMs && receivedMs - startMs <= openMs + 1) {
+            " preSend=${sentMs - startMs}ms upgrade=${receivedMs - sentMs}ms"
+        } else ""
+        return "open=${openMs}ms$stages"
+    }
 }
 
 /** Microsoft Edge Read Aloud 非官方在线引擎（支持 WebSocket 连接复用与 MP3 流式增量解码）。 */
@@ -86,7 +108,7 @@ class EdgeTtsEngine(
             return handle
         }
         val timedRequest = if (request.deadlineNanos != null) request else request.copy(
-            deadlineNanos = System.nanoTime() + synthesisTimeoutMillis(
+            deadlineNanos = ElapsedClock.nanos() + synthesisTimeoutMillis(
                 request.text.length,
                 (request.options?.timeoutSec ?: settings.requestTimeoutSec) * 1000L,
             ) * 1_000_000L,
@@ -143,7 +165,7 @@ class EdgeTtsEngine(
     ) {
         val endpointKey = normalizeEndpoint(request.options?.edgeEndpoint)
         val ssml = buildSsml(descriptor, request)
-        var tryReused = true
+        var tryReused = !request.preferFreshConnection
 
         while (true) {
             if (cancelled.get() || closed.get()) return
@@ -155,6 +177,9 @@ class EdgeTtsEngine(
             if (!reused) request.timing.enter("edge-opening")
             val socket = pooled ?: openSocketWithClockRetry(endpointKey, request, cancelled, pendingHandshake, pendingOpenLatch)
             if (reused) {
+                val now = ElapsedClock.nanos()
+                DiagnosticsLog.key(Category.ENGINE, "请求 ${request.requestId} · ${request.segmentId} · edge-connection",
+                    "conn=${socket.serial} mode=reused age=${socket.ageMs(now)}ms idle=${socket.idleMs(now)}ms")
                 request.timing.mark("connected-reused")
                 request.timing.mark("connected")
             }
@@ -206,19 +231,19 @@ class EdgeTtsEngine(
                 if (!socket.send(ssmlMessage(ssml, turnId))) {
                     throw IOException("在线语音连接写入失败")
                 }
-                val firstFrame = EdgeFirstFrame(reused, System.nanoTime())
+                val firstFrame = EdgeFirstFrame(reused, ElapsedClock.nanos())
                 request.timing.enter(if (reused) "edge-wait-reused" else "edge-wait-new")
                 while (true) {
                     if (cancelled.get() || closed.get()) return
                     val remaining = request.remainingTimeoutMillis() ?: error("缺少请求截止时间")
                     if (remaining <= 0L) throw IOException("在线语音服务响应超时")
-                    val wait = if (decodeMarked) remaining else minOf(remaining, firstFrame.remainingMs(System.nanoTime()))
+                    val wait = if (decodeMarked) remaining else minOf(remaining, firstFrame.remainingMs(ElapsedClock.nanos()))
                     val event = events.poll(minOf(wait, 250L), TimeUnit.MILLISECONDS)
                     if (cancelled.get() || closed.get()) return
                     if (request.remainingTimeoutMillis() == 0L) throw IOException("在线语音服务响应超时")
                     // Use arrival time so a queued, on-time frame survives a delayed decoder wake-up.
                     if (!decodeMarked && (event == null || event is StreamEvent.Audio) &&
-                        firstFrame.remainingMs(event?.receivedNanos ?: System.nanoTime()) == 0L
+                        firstFrame.remainingMs(event?.receivedNanos ?: ElapsedClock.nanos()) == 0L
                     ) {
                         request.timing.failure("edge-first-frame-timeout · limit=${firstFrame.limitMs}ms")
                         throw IOException(if (reused) "Edge 复用连接首包响应超时" else "Edge 新连接首包响应超时")
@@ -313,6 +338,10 @@ class EdgeTtsEngine(
         val openFailure = AtomicReference<Throwable?>(null)
         val connectionId = UUID.randomUUID().toString().replace("-", "")
         val holder = AtomicReference<PooledSocket?>(null)
+        val serial = connectionSerial.incrementAndGet()
+        val startMs = System.currentTimeMillis()
+        val startNanos = ElapsedClock.nanos()
+        val logTitle = "请求 ${request.requestId} · ${request.segmentId} · edge-connection"
 
         val wsListener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -322,7 +351,11 @@ class EdgeTtsEngine(
                     opened.countDown()
                     return
                 }
-                val socket = PooledSocket(endpointKey, webSocket, System.nanoTime())
+                val now = ElapsedClock.nanos()
+                val socket = PooledSocket(endpointKey, webSocket, now, serial)
+                val stages = EdgeConnectionPolicy.handshake((now - startNanos) / 1_000_000, startMs,
+                    response.sentRequestAtMillis, response.receivedResponseAtMillis)
+                DiagnosticsLog.key(Category.ENGINE, logTitle, "conn=$serial mode=new result=open $stages")
                 holder.set(socket)
                 if (!webSocket.send(speechConfigMessage())) {
                     openFailure.compareAndSet(null, IOException("Edge 初始化配置发送失败"))
@@ -353,7 +386,7 @@ class EdgeTtsEngine(
                 if (parsed.header.contains("Content-Type") && !parsed.header.contains("audio/mpeg")) return
                 if (!turn.matchesHeader(parsed.header)) return
                 if (parsed.payload.isEmpty()) return
-                val receivedNanos = System.nanoTime()
+                val receivedNanos = ElapsedClock.nanos()
                 turn.request.timing.mark("first-compressed-frame")
                 try {
                     val currentBytes = turn.compressedBytes.get()
@@ -378,7 +411,7 @@ class EdgeTtsEngine(
                     openFailure.compareAndSet(null, error)
                     opened.countDown()
                 } else {
-                    socket.markClosed()
+                    socket.markClosed("failure")
                     removeIdleSocket(socket)
                     socket.currentTurn()?.events?.offer(StreamEvent.Failure(error))
                 }
@@ -442,6 +475,11 @@ class EdgeTtsEngine(
                 throw it
             }
             return holder.get() ?: throw IOException("在线语音连接未建立")
+        } catch (error: Exception) {
+            val result = if (cancelled.get() || closed.get()) "cancelled" else error.javaClass.simpleName
+            DiagnosticsLog.key(Category.ENGINE, logTitle,
+                "conn=$serial mode=new result=$result open=${(ElapsedClock.nanos() - startNanos) / 1_000_000}ms")
+            throw error
         } finally {
             pendingHandshake.compareAndSet(ws, null)
             pendingOpenLatch.compareAndSet(opened, null)
@@ -449,19 +487,18 @@ class EdgeTtsEngine(
     }
 
     private fun acquireIdleSocket(endpointKey: String): PooledSocket? {
-        val now = System.nanoTime()
-        val stale = mutableListOf<PooledSocket>()
+        val now = ElapsedClock.nanos()
+        val stale = mutableListOf<Pair<PooledSocket, String>>()
         val selected = synchronized(poolLock) {
             var picked: PooledSocket? = null
             val iterator = idleSockets.descendingIterator()
             while (iterator.hasNext()) {
                 val candidate = iterator.next()
-                val expired = candidate.isClosed() ||
-                    candidate.idleMs(now) > IDLE_TTL_MS ||
-                    candidate.ageMs(now) > MAX_LIFETIME_MS
-                if (expired) {
+                val reason = if (candidate.isClosed()) "closed" else
+                    EdgeConnectionPolicy.expired(candidate.ageMs(now), candidate.idleMs(now))
+                if (reason != null) {
                     iterator.remove()
-                    stale += candidate
+                    stale += candidate to reason
                 } else if (picked == null && candidate.endpointKey == endpointKey) {
                     iterator.remove()
                     picked = candidate
@@ -469,7 +506,7 @@ class EdgeTtsEngine(
             }
             picked
         }
-        stale.forEach { it.closeGracefully("idle-expired") }
+        stale.forEach { (socket, reason) -> socket.closeGracefully(reason) }
         return selected
     }
 
@@ -478,9 +515,9 @@ class EdgeTtsEngine(
             socket.closeNow()
             return
         }
-        val now = System.nanoTime()
-        if (socket.ageMs(now) > MAX_LIFETIME_MS - 5_000L) {
-            socket.closeGracefully("max-age")
+        val now = ElapsedClock.nanos()
+        if (EdgeConnectionPolicy.retireOnReturn(socket.ageMs(now))) {
+            socket.closeGracefully("return-age")
             return
         }
         socket.touchIdle(now)
@@ -580,13 +617,19 @@ class EdgeTtsEngine(
         val endpointKey: String,
         private val webSocket: WebSocket,
         private val createdAtNanos: Long,
+        val serial: Long,
     ) {
         @Volatile private var lastUsedAtNanos: Long = createdAtNanos
         private val closed = AtomicBoolean(false)
         private val turn = AtomicReference<ActiveTurn?>(null)
 
         fun isClosed(): Boolean = closed.get()
-        fun markClosed() { closed.set(true) }
+        fun markClosed(reason: String = "peer-close"): Boolean {
+            if (!closed.compareAndSet(false, true)) return false
+            DiagnosticsLog.key(Category.ENGINE, "edge-close",
+                "conn=$serial reason=$reason age=${ageMs(ElapsedClock.nanos())}ms")
+            return true
+        }
         fun ageMs(now: Long): Long = (now - createdAtNanos) / 1_000_000L
         fun idleMs(now: Long): Long = (now - lastUsedAtNanos) / 1_000_000L
         fun touchIdle(now: Long) {
@@ -599,14 +642,14 @@ class EdgeTtsEngine(
         fun send(text: String): Boolean = !closed.get() && webSocket.send(text)
 
         fun closeGracefully(reason: String) {
-            if (closed.compareAndSet(false, true)) {
+            if (markClosed(reason)) {
                 turn.set(null)
                 runCatching { webSocket.close(1000, reason) }
             }
         }
 
         fun closeNow() {
-            if (closed.compareAndSet(false, true)) {
+            if (markClosed("abort")) {
                 turn.set(null)
                 runCatching { webSocket.cancel() }
             }
@@ -634,9 +677,8 @@ class EdgeTtsEngine(
         /** Edge 朗读接口只接受来自该浏览器扩展的 Origin，缺了会 403。 */
         private const val ORIGIN = "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold"
         private const val CHUNK_BYTES = 8 * 1024
-        private const val MAX_IDLE_SOCKETS = 2
-        private const val IDLE_TTL_MS = 25_000L
-        private const val MAX_LIFETIME_MS = 240_000L
+        private const val MAX_IDLE_SOCKETS = 1
+        private val connectionSerial = AtomicLong()
         private val DATE_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern(
             "EEE MMM dd yyyy HH:mm:ss 'GMT+0000 (Coordinated Universal Time)'",
             Locale.US,

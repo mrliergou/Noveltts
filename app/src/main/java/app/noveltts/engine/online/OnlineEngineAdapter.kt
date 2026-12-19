@@ -206,7 +206,11 @@ internal class OnlineEngineAdapter(
         val current = AtomicReference<Call?>()
         fun fail(code: Int, message: String) {
             if (done.compareAndSet(false, true) && !closed) {
-                request.timing.failure("$timingPrefix-error-$code")
+                if (code == SynthesisError.CANCELLED) {
+                    request.timing.mark("$timingPrefix-cancelled", key = true)
+                } else {
+                    request.timing.failure("$timingPrefix-error-$code")
+                }
                 listener.onError(code, message)
             }
         }

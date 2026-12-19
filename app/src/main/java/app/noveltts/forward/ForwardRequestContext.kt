@@ -13,10 +13,12 @@ import java.util.concurrent.atomic.AtomicReference
 
 internal class ForwardRequestContext(
     timeoutMs: Long = 300_000,
-    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000 },
+    private val clockMs: () -> Long = { app.noveltts.engine.ElapsedClock.millis() },
 ) {
     val id: String = UUID.randomUUID().toString().take(8)
-    private val deadline = clockMs() + timeoutMs
+    private val acceptedAt = clockMs()
+    private val deadline = acceptedAt + timeoutMs
+    fun elapsedMs(): Long = clockMs() - acceptedAt
     val deadlineNanos = TimeUnit.MILLISECONDS.toNanos(deadline)
     private val failure = AtomicReference<ForwardHttpException?>()
     private val handle = AtomicReference<SynthesisHandle?>()
@@ -54,7 +56,7 @@ internal class ForwardRequestContext(
         if (completed.get()) return
         if (failure.compareAndSet(null, ForwardHttpException(status, code, message))) {
             runCatching { handle.getAndSet(null)?.cancel() }
-            DiagnosticsLog.info(Category.ENGINE, "HTTP 请求 $id 终止", "reason=$code · status=$status")
+            DiagnosticsLog.key(Category.ENGINE, "HTTP 请求 $id 终止", "reason=$code · status=$status · elapsed=${elapsedMs()}ms")
         }
     }
     fun finish() { completed.set(true); handle.set(null) }

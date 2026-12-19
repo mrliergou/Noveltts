@@ -41,6 +41,8 @@ HTTP 两次取消、Edge 响应超时及暂存超时集中在 28 ms 内。Edge �
 
 ## Existing decisions
 
+[锁屏防挂起与 Edge 连接池收敛](../bug-fix/2026-12-19-lockscreen-suspend-wakelock-and-edge-pool.md)承接 2026-12-19 一加锁屏深睡与连接池陈旧复用根因修复。
+
 [流式等待与转发队列](../bug-fix/2026-12-16-streaming-timeouts-and-forward-queue.md)承接本次排查发现的应用内等待缺陷。
 
 [真机分层验证](2026-12-01-device-pressure-and-playback-boundaries.md)约束设备与模拟结论，[在线预取](../architecture/2026-12-04-online-speech-latency.md)、[Edge 复用](../architecture/2026-12-09-edge-streaming-and-rules-ipc-cache.md)及[流式管线](../architecture/2026-12-09-unified-online-streaming-pipeline.md)分别约束交付顺序、首帧检查和诊断。四篇部分相关，保留原决定并互链。检索提案、实施和否决记录后，导入票据、通知图标、后台续读写入及页面状态归属均不涉及此次超时判断，无需替代或归档。

@@ -16,6 +16,7 @@ import app.noveltts.data.voicepack.VoiceRegistry
 import app.noveltts.engine.EngineManager
 import app.noveltts.engine.MultiSegmentSynthesizer
 import app.noveltts.engine.RetryPolicy
+import app.noveltts.service.SynthesisWakeGuard
 import java.io.File
 
 /** One owner per app player, system service or HTTP backend; never a shared synthesis session. */
@@ -32,7 +33,8 @@ class EntryDependencies private constructor(context: Context, suppliedSettings: 
     private val synthesizerDelegate = lazy {
         MultiSegmentSynthesizer(engines, spoolDir = File(app.cacheDir, "spool"),
             cacheDir = File(app.cacheDir, AudioCache.DIR_NAME),
-            cacheMaxMb = settings.cacheMaxMb, cacheEnabled = settings.cacheEnabled)
+            cacheMaxMb = settings.cacheMaxMb, cacheEnabled = settings.cacheEnabled,
+            wakeLease = { SynthesisWakeGuard.acquire(app) })
     }
     val synthesizer by synthesizerDelegate
     internal val catalog by lazy { VoiceCatalog(load = { registry.voices(settings.hasLicense()) }) }

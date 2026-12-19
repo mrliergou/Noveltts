@@ -4,6 +4,7 @@ import app.noveltts.data.backup.BackupManager
 import app.noveltts.data.config.RulesImport
 import app.noveltts.data.voicepack.VoiceDescriptor
 import app.noveltts.data.voicepack.VoicePackCatalog
+import app.noveltts.engine.DiagnosticsLog
 import app.noveltts.engine.api.SynthesisError
 import app.noveltts.engine.api.SynthesisHandle
 import java.io.ByteArrayInputStream
@@ -63,6 +64,40 @@ class ForwardProtocolTest {
         })
         assertEquals(4, guarded.read(ByteArray(4)))
         assertEquals(504, error { guarded.read(ByteArray(4)) }.status)
+    }
+
+    @Test
+    fun ttsDiagnosticsDistinguishFirstPcmFromFlushedResponse() {
+        var now = 100L
+        val ctx = ForwardRequestContext(clockMs = { now })
+        val fake = object : ForwardSynthesisBackend {
+            override fun voices() = emptyList<VoiceDescriptor>()
+            override fun synthesize(voiceId: String?, text: String, rate: Float, pitch: Float, volume: Float,
+                context: ForwardRequestContext): ForwardAudio {
+                val collector = ForwardPcmCollector(context = context)
+                now += 50
+                collector.onAudio(byteArrayOf(1, 0), 0, 2)
+                now += 20
+                collector.onAudio(byteArrayOf(2, 0), 0, 2)
+                collector.onComplete()
+                return collector.await(context)
+            }
+        }
+        val handler = TtsHttpHandler(fake) { ForwardConfig() }
+        val request = "GET /tts?text=private-body HTTP/1.1\r\nHost: 127.0.0.1:1233\r\n\r\n"
+        val output = ByteArrayOutputStream()
+        handler.handle(input(request), output, ctx)
+        assertTrue(output.toString("UTF-8").startsWith("HTTP/1.1 200"))
+        val entries = DiagnosticsLog.entries().filter { it.message.contains(ctx.id) }
+        assertEquals(3, entries.size)
+        assertTrue(entries.none { it.toString().contains("private-body") })
+        assertEquals("elapsed=50ms", entries[1].detail)
+        assertEquals("status=200 bytes=4 elapsed=70ms", entries.last().detail)
+        val invalid = ForwardRequestContext()
+        handler.handle(input(request.replace("private-body", "")), ByteArrayOutputStream(), invalid)
+        val errors = DiagnosticsLog.entries().filter { it.message.contains(invalid.id) }
+        assertTrue(errors.any { it.message.endsWith("处理失败") })
+        assertFalse(errors.any { it.message.endsWith("已写出音频响应") })
     }
 
     @Test

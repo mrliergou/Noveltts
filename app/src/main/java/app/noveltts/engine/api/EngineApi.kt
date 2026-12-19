@@ -16,7 +16,9 @@ data class SynthesisRequest(
     val requestId: String? = null,
     val segmentId: String? = null,
     val prefetch: Boolean = false,
-    /** Monotonic deadline shared by queueing, network, decode and the spool waiter. */
+    /** Retry path may bypass pooled connections after a network failure to avoid stale sockets. */
+    val preferFreshConnection: Boolean = false,
+    /** Elapsed-realtime deadline (including sleep) shared by queueing, network, decode and spool waiters. */
     val deadlineNanos: Long? = null,
     val timing: app.noveltts.engine.RequestTiming = app.noveltts.engine.RequestTiming(requestId, segmentId),
     /** The foreground voice check publishes success only after inspecting the returned PCM. */
@@ -32,6 +34,9 @@ interface SynthesisListener {
 
     /** 输出一块 PCM。回调返回后，[pcm] 这段缓冲区可能被复用，接收方必须自行拷贝。 */
     fun onAudio(pcm: ByteArray, offset: Int, length: Int)
+
+    /** 音效和段间静音沿用音频输出顺序，系统回调据此区分首块正文。 */
+    fun onNonSpeechAudio(pcm: ByteArray, offset: Int, length: Int) = onAudio(pcm, offset, length)
 
     fun onComplete()
 
@@ -65,5 +70,5 @@ internal fun synthesisTimeoutMillis(textLength: Int, configuredMillis: Long): Lo
         .coerceIn(configuredMillis.coerceIn(10_000L, 300_000L), 300_000L)
 }
 
-internal fun SynthesisRequest.remainingTimeoutMillis(nowNanos: Long = System.nanoTime()): Long? =
+internal fun SynthesisRequest.remainingTimeoutMillis(nowNanos: Long = app.noveltts.engine.ElapsedClock.nanos()): Long? =
     deadlineNanos?.let { java.util.concurrent.TimeUnit.NANOSECONDS.toMillis((it - nowNanos).coerceAtLeast(0L)) }
