@@ -1,6 +1,6 @@
 # 项目目标与路线图
 
-更新于 2026-12-16。本文维护总目标、产品边界与中长期候选方向。技术决策理由与备选方案见 `.agents/notes/`，已实现能力概览见 [README](../README.md)，模块与交互契约见 [架构说明](ARCHITECTURE.md)。
+更新于 2026-12-21。本文维护总目标、产品边界与中长期候选方向。技术决策理由与备选方案见 `.agents/notes/`，已实现能力概览见 [README](../README.md)，模块与交互契约见 [架构说明](ARCHITECTURE.md)。
 
 ## 总目标
 
@@ -20,8 +20,8 @@
 ## 版本路线
 
 - **1.3.1** 集中完成当前功能的真机验收、问题修复和稳定发布。
-- **1.4.0** 建立[独立引擎扩展体系](../.agents/notes/proposed/architecture/2026-12-16-independent-engine-adapters.md)，完成现有在线与离线适配器整合，推进[安装包瘦身和 16 KB 兼容](../.agents/notes/proposed/process/2026-12-16-android-apk-size-and-16kb.md)。在未安装 MultiTTS 的设备上直接导入现成语音包并完成合成。优先验证百度 BDeTTS，具体音库按模型与授权实测结果列入支持范围。
-- **1.4.x** 持续扩展可独立使用的离线引擎，按真实样本处理搜狗、讯飞等兼容需求。
+- **1.4.0** 推进[安装包瘦身和 16 KB 兼容](../.agents/notes/proposed/process/2026-12-16-android-apk-size-and-16kb.md)，并保持现有在线后端与微软 Embedded 离线包的适配回归。**离线引擎方向已于 2026-12-21 放弃**：不再新增离线引擎、适配现成离线语音包或推进自制离线音色包，[独立引擎扩展体系提案](../.agents/notes/rejected/architecture/2026-12-16-independent-engine-adapters.md)已否决；[ZipVoice 试点](../.agents/notes/rejected/architecture/2026-12-21-open-offline-clone-engine-and-voice-pack.md)与[轻量 VITS 微调](../.agents/notes/rejected/architecture/2026-12-21-lightweight-vits-local-model-voice-pack.md)均已放弃。
+- **1.4.x** 按实际需求扩展在线服务与现有适配器（见 D-01）；不再新增离线引擎或自制离线音色包。
 
 替换草稿测试的书籍语境差异保留为 [实现细节](ARCHITECTURE.md#角色配置的作用域)，不列为优先候选；正常听书无需复制段落到测试框。第三方标点与多音字规则按实际样本评估格式和引擎适配，不因未测组合扩大功能范围。
 

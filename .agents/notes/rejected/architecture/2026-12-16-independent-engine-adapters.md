@@ -1,6 +1,8 @@
 # Agent Note: 1.4.0 独立引擎扩展体系与现成语音包适配
 
-Status: proposed
+Status: rejected — 2026-12-21 用户放弃离线引擎方向：ZipVoice 试听不可听、VITS 微调耗时过高（见下方两篇 rejected 笔记），现成离线包又受厂商 SDK 授权绑定、4 KB 对齐不兼容 16 KB 页与不可再分发限制；不再新增离线引擎或适配现成离线包，微软 Embedded 离线包与现有在线后端保持现状。
+
+> 2026-12-21 后续：本提案整体否决。离线方向的所有路线（ZipVoice 零样本、VITS 微调、现成离线包适配）均已放弃，见 [ZipVoice 试点被否](2026-12-21-open-offline-clone-engine-and-voice-pack.md) 与 [轻量 VITS 本地模型语音包被否](2026-12-21-lightweight-vits-local-model-voice-pack.md)；只保留现有在线后端、微软 Embedded 离线包回归与[安装包瘦身/16 KB](../../proposed/process/2026-12-16-android-apk-size-and-16kb.md)工作。
 
 ## Problem
 
@@ -20,7 +22,7 @@ MultiTTS 停更后，用户仍希望沿用已经制作好的语音包。用户�
 ### 实施顺序
 
 1. 盘点现成语音包，按引擎、格式、模型版本、可用音色、授权和实测结果建立兼容记录。先用微软离线与已有在线包核对现状，记录 1.3.1 的 APK、安装占用、冷启动首音和连续切声表现。
-2. 按[体积与 16 KB 研究](../process/2026-12-16-android-apk-size-and-16kb.md)分步验证 Release 覆盖升级、R8、资源收缩和原生库裁剪。含微软离线能力的 arm64 完整包以 40–45 MB 为优化目标，新增运行库单列增量。保留各阶段对照包，便于定位回归。
+2. 按[体积与 16 KB 研究](../../proposed/process/2026-12-16-android-apk-size-and-16kb.md)分步验证 Release 覆盖升级、R8、资源收缩和原生库裁剪。含微软离线能力的 arm64 完整包以 40–45 MB 为优化目标，新增运行库单列增量。保留各阶段对照包，便于定位回归。
 3. 逐一核对微软 Embedded、Edge、MiMo、Azure、百度在线、思必驰和通用 HTTPS 的注册、合成与取消。保留在线流式、额度保护和失败重试边界。按实际重复职责精简调度、合成和资源管理代码。
 4. 独立验证微软新版 SDK 的旧模型授权、包内许可证就近加载及全局回退。逐库检查 ELF 与 ZIP 对齐，并在 4 KB 和 16 KB 环境实测。新版无法使用旧模型时，保留已验证的组合并明确大页兼容缺口。
 5. 首选百度 `bdetts` 番茄畅听离线包。核对可合法使用与分发的运行库、模型版本和授权适用范围，再验证单音色冷合成、断网切声、连续对白及三入口。百度在线 `bdotts` 单独验收。搜狗、讯飞按真实离线样本和可取得的 SDK 排期。若候选受阻，记录具体缺口，继续验证其他候选。
@@ -28,7 +30,7 @@ MultiTTS 停更后，用户仍希望沿用已经制作好的语音包。用户�
 
 ### 相关决策
 
-与[通用在线流式管线](../../implemented/architecture/2026-12-09-unified-online-streaming-pipeline.md)、[离线许可证](../../implemented/feature/2026-12-06-pack-embedded-license.md)和[体积与 16 KB 研究](../process/2026-12-16-android-apk-size-and-16kb.md)部分重叠。各篇继续维护协议、授权读取与构建实验，本篇维护扩展边界和兼容验收。音色整理、人物分配、替换规则、测试资料和历史精简笔记继续按原作用域生效。旧架构收敛与状态归属提案保留既有否决结论。
+与[通用在线流式管线](../../implemented/architecture/2026-12-09-unified-online-streaming-pipeline.md)、[放宽原版在线语音包入库限制与 http-audio 声明式规则](../../implemented/feature/2026-12-19-relax-voicepack-import-and-http-audio-rules.md)、[离线许可证](../../implemented/feature/2026-12-06-pack-embedded-license.md)和[体积与 16 KB 研究](../../proposed/process/2026-12-16-android-apk-size-and-16kb.md)部分重叠。各篇继续维护协议、入库放宽、授权读取与构建实验，本篇维护扩展边界和兼容验收。音色整理、人物分配、替换规则、测试资料和历史精简笔记继续按原作用域生效。旧架构收敛与状态归属提案保留既有否决结论。
 
 ## Alternatives considered
 
