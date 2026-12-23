@@ -2,7 +2,9 @@ package app.noveltts.engine
 
 import android.content.Context
 import app.noveltts.data.settings.SettingsStore
+import app.noveltts.data.voicepack.SupportedOriginalEngines
 import app.noveltts.data.voicepack.VoiceDescriptor
+import app.noveltts.domain.sha256Hex
 import app.noveltts.engine.api.EngineRequestOptions
 import app.noveltts.engine.api.SynthesisError
 import app.noveltts.engine.api.SynthesisHandle
@@ -28,14 +30,11 @@ class EngineManager(
 
     fun requestOptions(): EngineRequestOptions = settings.synthesisSnapshot().options
 
-    fun cacheRevision(voice: VoiceDescriptor, options: EngineRequestOptions): String {
-        val adapter = when (voice.engineCode) {
-            EdgeTtsEngine.CODE -> "edge:${app.noveltts.engine.edge.EdgeGec.SEC_MS_GEC_VERSION}:frames2:${options.edgeEndpoint}"
-            MicrosoftEmbeddedEngine.CODE -> "embedded:1.37.0:pcm2"
-            else -> "online:pcm1:${voice.engineCode}:${voice.style.orEmpty()}"
-        }
-        return "${voice.contentRevision}|$adapter"
-    }
+    internal fun adapterFor(engineCode: String): EngineAdapter? =
+        byCode[engineCode] ?: if (SupportedOriginalEngines.isEdgeCompatible(engineCode)) byCode[EdgeTtsEngine.CODE] else null
+
+    fun cacheRevision(voice: VoiceDescriptor, options: EngineRequestOptions): String =
+        cacheRevisionFor(voice, options)
 
     fun speak(
         descriptor: VoiceDescriptor,
@@ -58,7 +57,7 @@ class EngineManager(
             )
             return NoopHandle
         }
-        val adapter = byCode[descriptor.engineCode]
+        val adapter = adapterFor(descriptor.engineCode)
         if (adapter == null) {
             DiagnosticsLog.error(Category.ENGINE, "引擎未注册：${descriptor.engineCode}")
             listener.onError(SynthesisError.BAD_REQUEST, "不支持的引擎：${descriptor.engineCode}")
@@ -90,6 +89,59 @@ class EngineManager(
 
     private object NoopHandle : SynthesisHandle {
         override fun cancel() = Unit
+    }
+
+    companion object {
+        /** 协议无关的缓存修订键：对在线音色纳入远端标识、指令、连接指纹与账号世代摘要（零明文）。 */
+        fun cacheRevisionFor(voice: VoiceDescriptor, options: EngineRequestOptions?): String {
+            val adapter = when {
+                SupportedOriginalEngines.isEdgeCompatible(voice.engineCode) ->
+                    "edge:${app.noveltts.engine.edge.EdgeGec.SEC_MS_GEC_VERSION}:frames2:${options?.edgeEndpoint.orEmpty()}"
+                voice.engineCode == MicrosoftEmbeddedEngine.CODE -> "embedded:1.37.0:pcm2"
+                else -> "online:pcm2:${onlineFingerprint(voice)}"
+            }
+            return "${voice.contentRevision}|$adapter"
+        }
+
+        private fun onlineFingerprint(voice: VoiceDescriptor): String {
+            val builder = StringBuilder()
+            fun field(value: String) {
+                builder.append(value.length).append(':').append(value).append('|')
+            }
+            field(voice.engineCode)
+            field(voice.voiceCode)
+            field(voice.providerVoiceId)
+            field(voice.style.orEmpty())
+            field(voice.speechInstruction.trim())
+            field(voice.accountStamp.orEmpty())
+            val conn = voice.connection
+            if (conn == null) {
+                field("")
+            } else {
+                field(conn.origin)
+                field(conn.path)
+                field(conn.method)
+                field(conn.auth)
+                field(conn.model.orEmpty())
+                field(conn.format)
+                field(conn.bodyEncoding)
+                field(conn.inverseRate.toString())
+                field(canonicalValue(conn.fields))
+            }
+            return builder.toString().sha256Hex()
+        }
+
+        private fun canonicalValue(value: Any?): String = when (value) {
+            null -> "null"
+            is Map<*, *> -> value.entries
+                .map { (k, v) -> k.toString() to canonicalValue(v) }
+                .sortedBy { it.first }
+                .joinToString(prefix = "{", postfix = "}", separator = ",") { (k, v) ->
+                    "${k.length}:$k=$v"
+                }
+            is Iterable<*> -> value.joinToString(prefix = "[", postfix = "]", separator = ",") { canonicalValue(it) }
+            else -> "${value.javaClass.simpleName}:$value"
+        }
     }
 }
 

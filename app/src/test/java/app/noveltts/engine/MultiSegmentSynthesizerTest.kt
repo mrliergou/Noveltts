@@ -16,9 +16,11 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -655,6 +657,344 @@ class MultiSegmentSynthesizerTest {
             assertEquals(3, releases.get())
             assertEquals(0, activeLeases.get())
             assertTrue(leaseSeenActive.all { it })
+        } finally {
+            synth.shutdown()
+        }
+    }
+
+    @Test
+    fun edgeCompatibleEnginesStreamIncrementallyAndShareEdgeHealthBucket() {
+        for (code in listOf("mstrans", "clipchamp")) {
+            val voice = VoiceDescriptor(
+                systemName = "noveltts:p:$code:zh-CN-XiaoxiaoNeural",
+                packId = "p",
+                packName = "P",
+                engineCode = code,
+                voiceCode = "zh-CN-XiaoxiaoNeural",
+                param = "zh-CN-XiaoxiaoNeural",
+                displayName = "晓晓",
+                localeTag = "zh-CN",
+                gender = 0,
+                isOnline = true,
+                sampleRate = 24_000,
+                defaultSpeed = 1f,
+                defaultPitch = 1f,
+                defaultVolume = 1f,
+                description = "",
+                licenseRequired = false,
+                usable = true,
+                modelDirectory = null,
+            )
+            val firstChunkDelivered = CountDownLatch(1)
+            val releaseComplete = CountDownLatch(1)
+            val done = CountDownLatch(1)
+            val synth = MultiSegmentSynthesizer(
+                spoolDir = temp.newFolder("spool-$code"),
+                silenceBetweenSegmentsMs = 0,
+                engineCall = { _, _, listener ->
+                    val worker = Thread {
+                        listener.onStart(24_000, 2, 1)
+                        listener.onAudio(byteArrayOf(1, 0, 2, 0), 0, 4)
+                        releaseComplete.await(5, TimeUnit.SECONDS)
+                        listener.onAudio(byteArrayOf(3, 0, 4, 0), 0, 4)
+                        listener.onComplete()
+                    }.apply { start() }
+                    object : SynthesisHandle { override fun cancel() { worker.interrupt() } }
+                },
+            )
+            try {
+                synth.synthesize(
+                    listOf(PlannedSegment(PipelineSegment("流式测试", false, voice.systemName), voice)),
+                    1f, 1f, 1f,
+                    object : SynthesisListener {
+                        override fun onStart(sampleRateHz: Int, audioFormat: Int, channelCount: Int) = Unit
+                        override fun onAudio(pcm: ByteArray, offset: Int, length: Int) {
+                            if (length > 0) firstChunkDelivered.countDown()
+                        }
+                        override fun onComplete() { done.countDown() }
+                        override fun onError(code: Int, message: String?) { done.countDown() }
+                    },
+                )
+                // Audio must reach consumer BEFORE producer finishes (growing-spool streaming).
+                assertTrue("$code should deliver incrementally", firstChunkDelivered.await(5, TimeUnit.SECONDS))
+                assertEquals(1L, releaseComplete.count)
+                releaseComplete.countDown()
+                assertTrue(done.await(5, TimeUnit.SECONDS))
+            } finally {
+                releaseComplete.countDown()
+                synth.shutdown()
+            }
+
+            EngineHealth.record(code, 0)
+            assertEquals(0, EngineHealth.state.value["edgetts"]?.code)
+            assertNull(EngineHealth.state.value[code])
+        }
+    }
+
+    @Test
+    fun authenticatedOnlineVoicesUseControlledPersistentCacheAndHonorGates() {
+        val baseConnection = app.noveltts.data.voicepack.OnlineConnection(
+            origin = "https://api.xiaomimimo.com",
+            auth = "bearer",
+            path = "/v1/chat/completions",
+            method = "POST",
+            fields = mapOf("b" to 2, "a" to "x"),
+            format = "pcm",
+            model = "mimo-v2-tts",
+            bodyEncoding = "json",
+        )
+        fun mimoVoice(
+            stamp: String = "pool-stamp-1",
+            usable: Boolean = true,
+            draftPreview: Boolean = false,
+            instruction: String = "温柔一点",
+            connection: app.noveltts.data.voicepack.OnlineConnection = baseConnection,
+            revision: String = "rev-1",
+        ) = VoiceDescriptor(
+            systemName = "noveltts:svc-mimo:mimo-tts:default",
+            packId = "svc-mimo",
+            packName = "小米 MiMo",
+            engineCode = "mimo-tts",
+            voiceCode = "default",
+            param = "default",
+            displayName = "MiMo 默认 · 小米 MiMo",
+            localeTag = "zh-CN",
+            gender = 0,
+            isOnline = true,
+            sampleRate = 24_000,
+            defaultSpeed = 1f,
+            defaultPitch = 1f,
+            defaultVolume = 1f,
+            description = "",
+            licenseRequired = false,
+            usable = usable,
+            modelDirectory = null,
+            contentRevision = revision,
+            connection = connection,
+            accountStamp = stamp,
+            providerVoiceId = "default",
+            serviceId = "svc-mimo",
+            speechInstruction = instruction,
+            draftPreview = draftPreview,
+        )
+
+        // 协议与凭据隔离：字段键序不同应产出同一指纹；任一关键维度变化须产生不同修订键且不含明文。
+        val reorderedFields = baseConnection.copy(fields = mapOf("a" to "x", "b" to 2))
+        val revBase = EngineManager.cacheRevisionFor(mimoVoice(), null)
+        assertEquals(revBase, EngineManager.cacheRevisionFor(mimoVoice(connection = reorderedFields), null))
+        assertFalse(revBase.contains("pool-stamp-1"))
+        assertFalse(revBase.contains("温柔一点"))
+        assertTrue(revBase != EngineManager.cacheRevisionFor(mimoVoice(stamp = "pool-stamp-2"), null))
+        assertTrue(revBase != EngineManager.cacheRevisionFor(mimoVoice(instruction = "激昂一点"), null))
+        assertTrue(revBase != EngineManager.cacheRevisionFor(mimoVoice(revision = "rev-2"), null))
+        assertTrue(revBase != EngineManager.cacheRevisionFor(mimoVoice(connection = baseConnection.copy(model = "mimo-v3")), null))
+        assertTrue(revBase != EngineManager.cacheRevisionFor(mimoVoice(connection = baseConnection.copy(origin = "https://other.example")), null))
+        assertTrue(revBase != EngineManager.cacheRevisionFor(mimoVoice(connection = baseConnection.copy(path = "/v2/tts")), null))
+        assertTrue(revBase != EngineManager.cacheRevisionFor(mimoVoice(connection = baseConnection.copy(fields = mapOf("a" to "y", "b" to 2))), null))
+
+        val cacheDir = temp.newFolder("auth-cache")
+        val calls = AtomicInteger(0)
+        val accountValid = AtomicBoolean(true)
+        val failMidStream = AtomicBoolean(false)
+        val synth = MultiSegmentSynthesizer(
+            spoolDir = temp.newFolder("auth-spool"),
+            cacheDir = cacheDir,
+            cacheEnabled = true,
+            silenceBetweenSegmentsMs = 0,
+            engineCall = { _, _, listener ->
+                calls.incrementAndGet()
+                listener.onStart(24_000, 2, 1)
+                listener.onAudio(ByteArray(8 * 1024) { 7 }, 0, 8 * 1024)
+                if (failMidStream.get()) {
+                    listener.onError(SynthesisError.NETWORK_FAILED, "中途断流")
+                } else {
+                    listener.onComplete()
+                }
+                object : SynthesisHandle { override fun cancel() = Unit }
+            },
+            accountCheck = { accountValid.get() },
+        )
+        try {
+            val v = mimoVoice()
+            // 1. 中途断流的残缺音频不得入缓存
+            failMidStream.set(true)
+            val failed = Recorder()
+            synth.synthesize(listOf(PlannedSegment(PipelineSegment("断流句子", false, v.systemName), v)), 1f, 1f, 1f, failed)
+            assertTrue(failed.done.await(5, TimeUnit.SECONDS))
+            assertEquals(SynthesisError.NETWORK_FAILED, failed.error)
+            assertEquals(1, calls.get())
+
+            // 2. 完整合成写入缓存，第二次相同请求零上游调用直接命中
+            failMidStream.set(false)
+            val first = Recorder()
+            synth.synthesize(listOf(PlannedSegment(PipelineSegment("断流句子", false, v.systemName), v)), 1f, 1f, 1f, first)
+            assertTrue(first.done.await(5, TimeUnit.SECONDS))
+            assertEquals(0, first.error)
+            assertEquals(2, calls.get())
+
+            val second = Recorder()
+            synth.synthesize(listOf(PlannedSegment(PipelineSegment("断流句子", false, v.systemName), v)), 1f, 1f, 1f, second)
+            assertTrue(second.done.await(5, TimeUnit.SECONDS))
+            assertEquals(0, second.error)
+            assertEquals(2, calls.get())
+
+            // 3. 草稿试听必须绕过缓存
+            val draft = mimoVoice(draftPreview = true)
+            val draftOut = Recorder()
+            synth.synthesize(listOf(PlannedSegment(PipelineSegment("断流句子", false, draft.systemName), draft)), 1f, 1f, 1f, draftOut)
+            assertTrue(draftOut.done.await(5, TimeUnit.SECONDS))
+            assertEquals(3, calls.get())
+
+            // 4. 不可用或账号变更后绝不命中历史缓存
+            val disabledOut = Recorder()
+            val unusableVoice = mimoVoice(usable = false)
+            synth.synthesize(listOf(PlannedSegment(PipelineSegment("断流句子", false, unusableVoice.systemName), unusableVoice)), 1f, 1f, 1f, disabledOut)
+            assertTrue(disabledOut.done.await(5, TimeUnit.SECONDS))
+            assertEquals(4, calls.get())
+
+            accountValid.set(false)
+            val revokedOut = Recorder()
+            synth.synthesize(listOf(PlannedSegment(PipelineSegment("断流句子", false, v.systemName), v)), 1f, 1f, 1f, revokedOut)
+            assertTrue(revokedOut.done.await(5, TimeUnit.SECONDS))
+            assertEquals(401, revokedOut.error)
+            assertEquals(5, calls.get())
+
+            // 5. 缓存流式回放期间触发凭据变更立即 401 中断
+            accountValid.set(true)
+            val midRevoke = CountDownLatch(1)
+            val midErr = AtomicInteger(0)
+            synth.synthesize(
+                listOf(PlannedSegment(PipelineSegment("断流句子", false, v.systemName), v)),
+                1f, 1f, 1f,
+                object : SynthesisListener {
+                    override fun onStart(sampleRateHz: Int, audioFormat: Int, channelCount: Int) = Unit
+                    override fun onAudio(pcm: ByteArray, offset: Int, length: Int) {
+                        accountValid.set(false)
+                        app.noveltts.data.voicepack.VoicePackEvents.invalidate()
+                    }
+                    override fun onComplete() { midRevoke.countDown() }
+                    override fun onError(code: Int, message: String?) { midErr.set(code); midRevoke.countDown() }
+                },
+            )
+            assertTrue(midRevoke.await(5, TimeUnit.SECONDS))
+            assertEquals(401, midErr.get())
+            assertEquals(5, calls.get())
+
+            // 6. 关闭全局缓存开关后，即使命中同键缓存也不读缓存、重新走上游
+            accountValid.set(true)
+            synth.configureCache(enabled = false, maxMb = 32)
+            val bypassedOut = Recorder()
+            synth.synthesize(listOf(PlannedSegment(PipelineSegment("断流句子", false, v.systemName), v)), 1f, 1f, 1f, bypassedOut)
+            assertTrue(bypassedOut.done.await(5, TimeUnit.SECONDS))
+            assertEquals(0, bypassedOut.error)
+            assertEquals(6, calls.get())
+        } finally {
+            synth.shutdown()
+        }
+    }
+
+    @Test
+    fun nonIncrementalDeliveryRetriesMidStreamFailureWithFreshConnection() {
+        val edgeVoice = VoiceDescriptor(
+            systemName = "noveltts:p:edgetts:zh-CN-YunxiNeural",
+            packId = "p",
+            packName = "Edge",
+            engineCode = "edgetts",
+            voiceCode = "zh-CN-YunxiNeural",
+            param = "zh-CN-YunxiNeural",
+            displayName = "云希",
+            localeTag = "zh-CN",
+            gender = 1,
+            isOnline = true,
+            sampleRate = 24_000,
+            defaultSpeed = 1f,
+            defaultPitch = 1f,
+            defaultVolume = 1f,
+            description = "",
+            licenseRequired = false,
+            usable = true,
+            modelDirectory = null,
+        )
+        val freshFlags = CopyOnWriteArrayList<Boolean>()
+        val synth = MultiSegmentSynthesizer(
+            spoolDir = temp.newFolder("http-spool"),
+            retryPolicy = RetryPolicy(maxAttemptsPerVoice = 2, allowStandbyVoice = false),
+            silenceBetweenSegmentsMs = 0,
+            engineCall = { _, request, listener ->
+                freshFlags += request.preferFreshConnection
+                listener.onStart(24_000, 2, 1)
+                if (freshFlags.size == 1) {
+                    // 首块已产出，但流中途断连：HTTP 整段缓冲模式尚未向客户端写字节，应原地换新连重试。
+                    listener.onAudio(byteArrayOf(1, 0, 2, 0), 0, 4)
+                    listener.onError(SynthesisError.NETWORK_FAILED, "Edge 音频流中途停顿超时")
+                } else {
+                    listener.onAudio(byteArrayOf(9, 0, 8, 0, 7, 0, 6, 0), 0, 8)
+                    listener.onComplete()
+                }
+                object : SynthesisHandle { override fun cancel() = Unit }
+            },
+        )
+        try {
+            val out = Recorder()
+            synth.synthesize(
+                listOf(PlannedSegment(PipelineSegment("转发整句缓冲重试", false, edgeVoice.systemName), edgeVoice)),
+                1f, 1f, 1f,
+                out,
+                incrementalDelivery = false,
+            )
+            assertTrue(out.done.await(5, TimeUnit.SECONDS))
+            assertEquals(0, out.error)
+            assertEquals(listOf(false, true), freshFlags.toList())
+            assertEquals(8, out.pcm.size())
+        } finally {
+            synth.shutdown()
+        }
+    }
+
+    @Test
+    fun cancellingDuringPrefetchWaitDoesNotReportPlanThreadError() {
+        val seg1Started = CountDownLatch(1)
+        val seg2Entered = CountDownLatch(1)
+        val releaseSeg1 = CountDownLatch(1)
+        val synth = MultiSegmentSynthesizer(
+            spoolDir = temp.newFolder("cancel-prefetch"),
+            silenceBetweenSegmentsMs = 0,
+            engineCall = { _, request, listener ->
+                if (request.text == "第一段") {
+                    listener.onStart(24_000, 2, 1)
+                    listener.onAudio(byteArrayOf(1, 0, 2, 0), 0, 4)
+                    seg1Started.countDown()
+                    releaseSeg1.await(5, TimeUnit.SECONDS)
+                    listener.onComplete()
+                    object : SynthesisHandle { override fun cancel() { releaseSeg1.countDown() } }
+                } else {
+                    seg2Entered.countDown()
+                    object : SynthesisHandle {
+                        override fun cancel() {
+                            listener.onError(SynthesisError.CANCELLED, "cancelled")
+                        }
+                    }
+                }
+            },
+        )
+        try {
+            val out = Recorder()
+            val handle = synth.synthesize(
+                listOf(
+                    PlannedSegment(PipelineSegment("第一段", false, primary.systemName), primary),
+                    PlannedSegment(PipelineSegment("第二段", false, primary.systemName), primary),
+                ),
+                1f, 1f, 1f,
+                out,
+                lookahead = true,
+            )
+            assertTrue(seg1Started.await(5, TimeUnit.SECONDS))
+            releaseSeg1.countDown()
+            assertTrue(seg2Entered.await(5, TimeUnit.SECONDS))
+            handle.cancel()
+            // 取消路径不得向 listener 报告计划线程异常，也不得阻塞。
+            assertFalse(out.done.await(300, TimeUnit.MILLISECONDS))
+            assertEquals(0, out.error)
         } finally {
             synth.shutdown()
         }

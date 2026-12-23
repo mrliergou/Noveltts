@@ -315,6 +315,15 @@ class SettingsStore(context: Context) {
             preferences.edit().putBoolean(KEY_FORWARD_ENABLED, value).apply()
         }
 
+    /** 转发活跃期是否使用静音媒体通道防止 OEM 后台进程冻结（默认关闭）。 */
+    var forwardFreezeGuard: Boolean
+        get() = synchronized(CONFIGURATION_LOCK) {
+            preferences.getBoolean(KEY_FORWARD_FREEZE_GUARD, DEFAULT_FORWARD_FREEZE_GUARD)
+        }
+        set(value) = synchronized(CONFIGURATION_LOCK) {
+            preferences.edit().putBoolean(KEY_FORWARD_FREEZE_GUARD, value).apply()
+        }
+
     /** 转发端口（1024-65535），默认 8080。 */
     var forwardPort: Int
         get() = synchronized(CONFIGURATION_LOCK) {
@@ -491,6 +500,7 @@ class SettingsStore(context: Context) {
         const val DEFAULT_CHAPTER_SFX_VOLUME = 60
         const val DEFAULT_LOG_VERBOSITY = "BASIC"
         const val DEFAULT_FORWARD_ENABLED = false
+        const val DEFAULT_FORWARD_FREEZE_GUARD = false
         const val DEFAULT_FORWARD_PORT = 8080
         const val FORWARD_BIND_LOOPBACK = "127.0.0.1"
         const val FORWARD_BIND_ALL = "0.0.0.0"
@@ -564,6 +574,7 @@ class SettingsStore(context: Context) {
         private const val KEY_LOG_VERBOSITY = "logVerbosity"
         private const val KEY_LOG_DISK_MIB = "logDiskMiB"
         private const val KEY_FORWARD_ENABLED = "forwardEnabled"
+        private const val KEY_FORWARD_FREEZE_GUARD = "forwardFreezeGuard"
         private const val KEY_FORWARD_PORT = "forwardPort"
         private const val KEY_FORWARD_BIND = "forwardBind"
         private const val KEY_FORWARD_TOKEN = "forwardToken"

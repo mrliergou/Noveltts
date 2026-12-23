@@ -23,6 +23,7 @@ import app.noveltts.ui.books.needsVoiceReview
 import app.noveltts.ui.packs.PackAction
 import app.noveltts.ui.packs.allEnginesUnsupported
 import app.noveltts.ui.packs.packAction
+import app.noveltts.ui.packs.unlistedVoiceReason
 import app.noveltts.ui.rules.replacementScopeLabel
 import app.noveltts.ui.settings.SettingsDetailPage
 import app.noveltts.ui.settings.ambienceSummary
@@ -92,6 +93,16 @@ class UiStateAndNavigationTest {
         val unsupported = VoicePack("p", "包", voices = listOf(PackVoice("v", "音色", engineCode = "unknown")))
         assertTrue(unsupported.allEnginesUnsupported())
         assertFalse(unsupported.copy(engines = listOf(PackEngine("unknown", "已接入", true))).allEnginesUnsupported())
+    }
+
+    @Test
+    fun unlistedVoiceReasonDoesNotBlameBaiduMappingForUnsupportedMixedEngines() {
+        val baidu = VoicePack("p", "包", engines = listOf(PackEngine("bdotts", "百度", true)))
+        assertEquals("百度映射", baidu.unlistedVoiceReason("百度映射", "未接入"))
+        assertEquals("未接入", baidu.copy(engines = baidu.engines + PackEngine("msctts", "讯飞", false))
+            .unlistedVoiceReason("百度映射", "未接入"))
+        assertEquals("未接入", baidu.copy(engines = listOf(PackEngine("edgetts", "Edge", true)))
+            .unlistedVoiceReason("百度映射", "未接入"))
     }
 
     @Test

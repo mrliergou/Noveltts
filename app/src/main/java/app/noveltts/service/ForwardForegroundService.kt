@@ -37,6 +37,10 @@ class ForwardForegroundService : Service() {
     private var pendingNotify = false
     private var lastRendered: FormattedNotification? = null
     private lateinit var server: ForwardServer
+    private lateinit var settingsStore: SettingsStore
+    private val freezeGuard = ForwardFreezeGuard {
+        mainHandler.post { if (!destroyed) syncOwners() }
+    }
     private var pendingCommands = 0
     private var lastStartId = 0
     private var destroyed = false
@@ -65,11 +69,16 @@ class ForwardForegroundService : Service() {
             },
         )
         app.noveltts.data.backup.ConfigurationRecovery.recover(this)
-        SettingsStore(this).attachDiagnostics()
-        server = ForwardServer(this) { scheduleNotificationUpdate(immediate = false) }
+        settingsStore = SettingsStore(this).also { it.attachDiagnostics() }
+        server = ForwardServer(
+            context = this,
+            onActivityChanged = { scheduleNotificationUpdate(immediate = false) },
+            onSynthesisActivity = { onSynthesisRequestActivity() },
+        )
         scope.launch(Dispatchers.Main) {
             BgmCoordinator.state.collect { state ->
                 val mode = state.independent
+                syncFreezeGuard()
                 if (mode != foregroundMusic) {
                     syncOwners()
                 } else if (mode.active) {
@@ -81,6 +90,7 @@ class ForwardForegroundService : Service() {
             while (true) {
                 delay(1000)
                 commandsLock.withLock {
+                    syncFreezeGuard()
                     val current = ForwardController.state.value
                     if (current.running && !current.applying) {
                         ForwardController.publish(
@@ -200,6 +210,7 @@ class ForwardForegroundService : Service() {
     // 主线程统一判定，停止监听不能带走仍在独立播放的歌单，反之亦然。
     private fun syncOwners() {
         if (destroyed || pendingCommands > 0) return
+        syncFreezeGuard()
         if (server.isRunning || music.active) {
             promote()
         } else if (stopSelfResult(lastStartId)) {
@@ -209,8 +220,29 @@ class ForwardForegroundService : Service() {
         }
     }
 
+    private fun onSynthesisRequestActivity() {
+        if (destroyed || !::server.isInitialized || !::settingsStore.isInitialized) return
+        freezeGuard.onRequestActivity(
+            enabled = settingsStore.forwardFreezeGuard,
+            forwardRunning = server.isRunning,
+            independentMusicPlaying = music == IndependentBgm.PLAYING,
+            nowMs = SystemClock.elapsedRealtime(),
+        )
+    }
+
+    private fun syncFreezeGuard() {
+        if (destroyed || !::server.isInitialized || !::settingsStore.isInitialized) return
+        freezeGuard.sync(
+            enabled = settingsStore.forwardFreezeGuard,
+            forwardRunning = server.isRunning,
+            independentMusicPlaying = music == IndependentBgm.PLAYING,
+            nowMs = SystemClock.elapsedRealtime(),
+        )
+    }
+
     override fun onDestroy() {
         destroyed = true
+        freezeGuard.shutdown()
         cancelPendingNotify()
         scope.cancel()
         if (music.active) BgmCoordinator.setIndependent(this, IndependentBgm.OFF)
@@ -341,12 +373,13 @@ class ForwardForegroundService : Service() {
         lastRendered = formatted
         throttle.markEmitted(SystemClock.elapsedRealtime())
         val notification = buildNotification(formatted)
+        val needsMedia = foregroundMusic.active || freezeGuard.isActive
         if (Build.VERSION.SDK_INT >= 34) {
             val forwarding = server.isRunning || ForwardController.state.value.applying || !foregroundMusic.active
-            val media = if (foregroundMusic.active) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0
+            val media = if (needsMedia) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0
             val forward = if (forwarding) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0
             startForeground(NOTIFICATION_ID, notification, media or forward)
-        } else if (Build.VERSION.SDK_INT >= 29 && foregroundMusic.active) {
+        } else if (Build.VERSION.SDK_INT >= 29 && needsMedia) {
             startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
         } else {
             startForeground(NOTIFICATION_ID, notification)

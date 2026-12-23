@@ -196,13 +196,15 @@ class BackupManagerTest {
         assertEquals(UnattributedPolicy.DEFAULT.name, BackupSettings.normalize(mapOf("unattributedDialogue" to "future"))["unattributedDialogue"])
 
         val saved = mapOf("themeMode" to "DARK", "themeColor" to "ROSE", "pureBlackDark" to true, "keepAwake" to true,
-            "bgmStopWithForward" to false, "bgmRememberPosition" to true,
+            "bgmStopWithForward" to false, "bgmRememberPosition" to true, "forwardFreezeGuard" to true,
             "bgmPlayMode" to "SHUFFLE", "chapterSfxVolume" to 180,
             "packSpeedMultiplier" to 1.25f, "onlineServiceSpeedMultiplier" to 0.85f)
         assertTrue(SettingsStore.DEFAULT_BGM_STOP_WITH_FORWARD)
         assertFalse(SettingsStore.DEFAULT_BGM_REMEMBER_POSITION)
+        assertFalse(SettingsStore.DEFAULT_FORWARD_FREEZE_GUARD)
         assertFalse("bgmRememberPosition" in BackupSettings.normalize(mapOf("bgmEnabled" to true)))
         assertFalse("bgmStopWithForward" in BackupSettings.normalize(mapOf("bgmEnabled" to true)))
+        assertFalse("forwardFreezeGuard" in BackupSettings.normalize(mapOf("bgmEnabled" to true)))
         val exportedSaved = BackupManager.exportJson(RuleSet(), RuleSet(), saved)
         assertEquals(saved, BackupSettings.normalize(BackupManager.parse(exportedSaved).settings))
         // Missing pureBlackDark in older backups must stay absent so local preference is not overwritten.

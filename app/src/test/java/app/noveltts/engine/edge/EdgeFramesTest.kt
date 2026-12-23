@@ -9,11 +9,25 @@ import org.junit.Test
 class EdgeFramesTest {
 
     @Test fun connectionRotationPreservesAgeAndIdleThresholds() {
+        assertEquals(2, EdgeConnectionPolicy.MAX_IDLE_SOCKETS)
         assertNull(EdgeConnectionPolicy.expired(240_000, 15_000))
         assertEquals("max-age", EdgeConnectionPolicy.expired(240_001, 4_000))
         assertEquals("idle-expired", EdgeConnectionPolicy.expired(90_000, 15_001))
         assertTrue(!EdgeConnectionPolicy.retireOnReturn(235_000))
         assertTrue(EdgeConnectionPolicy.retireOnReturn(235_001))
+    }
+
+    @Test fun streamStallDeadlineResetsOnNewFramesAndExpiresAtEightSeconds() {
+        val t0 = 5_000_000_000L
+        val stall = EdgeStreamStall(t0)
+        assertEquals(8_000L, stall.limitMs)
+        assertEquals(1L, stall.remainingMs(t0 + 7_999_999_999L))
+        assertEquals(0L, stall.remainingMs(t0 + 8_000_000_000L))
+        // 收到新帧后重新计 8 秒，乱序旧时间戳不回退。
+        stall.onFrame(t0 + 4_000_000_000L)
+        stall.onFrame(t0 + 2_000_000_000L)
+        assertEquals(4_000L, stall.remainingMs(t0 + 8_000_000_000L))
+        assertEquals(0L, stall.remainingMs(t0 + 12_000_000_000L))
     }
 
     @Test fun handshakeRejectsInconsistentWallClockStages() {

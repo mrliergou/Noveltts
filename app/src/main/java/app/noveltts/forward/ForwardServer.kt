@@ -53,6 +53,7 @@ internal data class ForwardActivitySnapshot(
 class ForwardServer(
     context: Context,
     private val onActivityChanged: (() -> Unit)? = null,
+    private val onSynthesisActivity: (() -> Unit)? = null,
 ) {
     private val app = context.applicationContext
     private val settings = SettingsStore(app)
@@ -80,15 +81,21 @@ class ForwardServer(
         sentence = lastSentence,
         lastActiveAtMs = lastActiveAtMs,
     )
+    private fun reportSynthesisStarted() {
+        lastActiveAtMs = System.currentTimeMillis()
+        onSynthesisActivity?.invoke()
+    }
     private fun reportSynthesisProgress(speaker: String, voiceName: String, sentence: String) {
         lastSpeaker = speaker
         lastVoiceName = voiceName
         lastSentence = sentence
         lastActiveAtMs = System.currentTimeMillis()
+        onSynthesisActivity?.invoke()
         onActivityChanged?.invoke()
     }
     private fun reportSynthesisFinished() {
         lastActiveAtMs = System.currentTimeMillis()
+        onSynthesisActivity?.invoke()
         onActivityChanged?.invoke()
     }
 
@@ -114,6 +121,7 @@ class ForwardServer(
             val backend = engineBackend ?: EngineForwardBackend(
                 context = app,
                 settings = settings,
+                onRequestStarted = ::reportSynthesisStarted,
                 onSegmentActive = ::reportSynthesisProgress,
                 onRequestFinished = ::reportSynthesisFinished,
             ).also { engineBackend = it }
@@ -238,6 +246,7 @@ internal fun watchForwardConnection(input: InputStream, context: ForwardRequestC
 internal class EngineForwardBackend(
     context: Context,
     private val settings: SettingsStore,
+    private val onRequestStarted: () -> Unit = {},
     private val onSegmentActive: (speaker: String, voiceName: String, sentence: String) -> Unit = { _, _, _ -> },
     private val onRequestFinished: () -> Unit = {},
 ) : ForwardSynthesisBackend {
@@ -257,6 +266,7 @@ internal class EngineForwardBackend(
         context: ForwardRequestContext,
     ): ForwardAudio {
         context.ensureActive()
+        onRequestStarted()
         val prepareStarted = ElapsedClock.nanos()
         val (snapshot, config, rolesDigest) = rules.withConfigurationLock {
             val config = settings.synthesisSnapshot()
@@ -323,6 +333,7 @@ internal class EngineForwardBackend(
                     override fun onPlaybackComplete(index: Int) = Unit
                 },
                 maxBatchChars = config.maxSegmentChars,
+                incrementalDelivery = false,
             )
         }
         context.attach(handle)

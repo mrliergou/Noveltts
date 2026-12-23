@@ -52,9 +52,13 @@ URL 支持 HTTPS 域名、包含路径的基地址或完整 `chat/completions` �
 
 默认请求为 `POST https://api.xiaomimimo.com/v1/chat/completions`，头部使用 `api-key`。可选 `user` 消息放风格指令，`assistant` 消息放待朗读正文，`audio.voice` 指定真实音色 ID。官方完整地址与预置模型 `mimo-v2.5-tts` 使用 `stream=true`、`audio.format=pcm16`；兼容地址和其他模型保留 `stream=false` 的 WAV 路径。不会开启自动改写正文。
 
-流式响应逐事件读取 `choices[0].delta.audio.data` 的 Base64 PCM16（24 kHz、单声道），保持连续变速状态，三入口共用有界临时文件边写边播；正常结束后记录用量。首音前失败保留已配置的备用策略，部分音频已交付后失败不重新朗读整段。兼容路径读取 `choices[0].message.audio.data` 的 Base64 WAV，完整解码后回放。异常 JSON、业务错误、截断、空音频、无效编码与超限均返回失败，不能静默漏读。
+流式响应逐事件读取 `choices[0].delta.audio.data` 的 Base64 PCM16（24 kHz、单声道），保持连续变速状态，应用内朗读与系统 TTS 可边写边播。HTTP 转发收齐整句后返回完整 WAV。正常结束后记录用量。首音前失败保留已配置的备用策略，部分音频已交付后失败不重新朗读整段。兼容路径读取 `choices[0].message.audio.data` 的 Base64 WAV，完整解码后回放。异常 JSON、业务错误、截断、空音频、无效编码与超限均返回失败，不能静默漏读。
 
-网络取消与账号/服务版本检查复用在线后端；修改参数、换 Key、停用或删除服务后，旧请求后续音频不得交付。需账号的语音不进入持久音频缓存，也不自动重发收费请求。诊断记录额度检查、DNS/连接/TLS、响应头等待、流读取、解码及变速阶段；外层超时保存当时阶段和字节量，不记录正文、Key 或响应内容。流式减少完整响应等待，但不保证上游首块速度；实现及验证边界见[流式播放笔记](../.agents/notes/implemented/architecture/2026-12-05-mimo-streaming-and-stage-timing.md)。
+网络取消与账号/服务版本检查复用在线后端；修改参数、换 Key、停用或删除服务后，旧请求后续音频不得交付。合成器不会因中途断流自动重发需账号的收费请求。
+
+开启音频缓存后，需账号的音色也可复用完整合成的音频。缓存按音色、账号修订、模型、连接配置、指令、正文及合成参数隔离。命中前校验账号，回放中账号变更时重新核验。草稿试听和音色校验绕过缓存。缓存被清理或首次请求尚未写入时，重复请求仍可能调用上游。见[认证在线音色缓存](../.agents/notes/implemented/architecture/2026-12-19-authenticated-online-audio-cache.md)。
+
+诊断记录额度检查、DNS/连接/TLS、响应头等待、流读取、解码及变速阶段；外层超时保存当时阶段和字节量，不记录正文、Key 或响应内容。流式减少完整响应等待，但不保证上游首块速度；实现及验证边界见[流式播放笔记](../.agents/notes/implemented/architecture/2026-12-05-mimo-streaming-and-stage-timing.md)。
 
 官方参考：[语音生成 API](https://mimo.mi.com/docs/zh-CN/api/audio/tts-post)、[语音合成指南](https://mimo.mi.com/docs/zh-CN/quick-start/usage-guide/audio/speech-synthesis-v2.5)、[模型列表](https://mimo.mi.com/docs/api/models/get-model-list)。模型价格与活动以用户账号控制台为准，应用不假设永久免费。
 

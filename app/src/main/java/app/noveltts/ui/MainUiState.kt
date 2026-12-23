@@ -259,6 +259,7 @@ data class MainUiState(
     val chapterSfxVolume: Int = SettingsStore.DEFAULT_CHAPTER_SFX_VOLUME,
     val chapterSfxHasCustom: Boolean = false,
     val forwardEnabled: Boolean = SettingsStore.DEFAULT_FORWARD_ENABLED,
+    val forwardFreezeGuard: Boolean = SettingsStore.DEFAULT_FORWARD_FREEZE_GUARD,
     val forwardPort: Int = SettingsStore.DEFAULT_FORWARD_PORT,
     val forwardBind: String = SettingsStore.DEFAULT_FORWARD_BIND,
     val forwardToken: String = "",

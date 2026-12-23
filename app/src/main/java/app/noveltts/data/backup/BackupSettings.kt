@@ -26,6 +26,7 @@ internal object BackupSettings {
         "bgmEnabled" to settings.bgmEnabled,
         "bgmStopWithForward" to settings.bgmStopWithForward,
         "bgmRememberPosition" to settings.bgmRememberPosition,
+        "forwardFreezeGuard" to settings.forwardFreezeGuard,
         "bgmVolume" to settings.bgmVolume,
         "bgmPlayMode" to settings.bgmPlayMode,
         "chapterSfxEnabled" to settings.chapterSfxEnabled,

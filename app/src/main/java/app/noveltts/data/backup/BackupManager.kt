@@ -128,6 +128,7 @@ object BackupManager {
         "bgmEnabled" to SettingType.BOOLEAN,
         "bgmStopWithForward" to SettingType.BOOLEAN,
         "bgmRememberPosition" to SettingType.BOOLEAN,
+        "forwardFreezeGuard" to SettingType.BOOLEAN,
         "bgmVolume" to SettingType.INT,
         "bgmPlayMode" to SettingType.STRING,
         "chapterSfxEnabled" to SettingType.BOOLEAN,

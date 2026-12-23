@@ -726,6 +726,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     chapterSfxVolume = settings.chapterSfxVolume,
                     chapterSfxHasCustom = app.noveltts.audio.ChapterSfx.customFile(getApplication()).isFile,
                     forwardEnabled = settings.forwardEnabled,
+                    forwardFreezeGuard = settings.forwardFreezeGuard,
                     forwardPort = settings.forwardPort,
                     forwardBind = settings.forwardBind,
                     forwardToken = settings.forwardToken,
@@ -968,6 +969,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         value,
         setter = { settings.bgmStopWithForward = it },
         render = { state, v -> state.copy(bgmStopWithForward = v) },
+    )
+
+    fun setForwardFreezeGuard(value: Boolean) = saveBoolSetting(
+        value,
+        setter = { settings.forwardFreezeGuard = it },
+        render = { state, v -> state.copy(forwardFreezeGuard = v) },
     )
 
     fun setIndependentBgm(enabled: Boolean) {

@@ -44,7 +44,20 @@ internal class EdgeFirstFrame(reused: Boolean, private val sentNanos: Long) {
     fun remainingMs(now: Long) = (limitMs - TimeUnit.NANOSECONDS.toMillis(now - sentNanos)).coerceAtLeast(0)
 }
 
+internal class EdgeStreamStall(private var lastFrameNanos: Long, val limitMs: Long = LIMIT_MS) {
+    fun onFrame(receivedNanos: Long) {
+        if (receivedNanos > lastFrameNanos) lastFrameNanos = receivedNanos
+    }
+
+    fun remainingMs(now: Long) = (limitMs - TimeUnit.NANOSECONDS.toMillis(now - lastFrameNanos)).coerceAtLeast(0)
+
+    companion object {
+        const val LIMIT_MS = 8_000L
+    }
+}
+
 internal object EdgeConnectionPolicy {
+    const val MAX_IDLE_SOCKETS = 2
     private const val IDLE_TTL_MS = 15_000L
     private const val MAX_LIFETIME_MS = 240_000L
 
@@ -232,12 +245,17 @@ class EdgeTtsEngine(
                     throw IOException("在线语音连接写入失败")
                 }
                 val firstFrame = EdgeFirstFrame(reused, ElapsedClock.nanos())
+                var streamStall: EdgeStreamStall? = null
                 request.timing.enter(if (reused) "edge-wait-reused" else "edge-wait-new")
                 while (true) {
                     if (cancelled.get() || closed.get()) return
                     val remaining = request.remainingTimeoutMillis() ?: error("缺少请求截止时间")
                     if (remaining <= 0L) throw IOException("在线语音服务响应超时")
-                    val wait = if (decodeMarked) remaining else minOf(remaining, firstFrame.remainingMs(ElapsedClock.nanos()))
+                    val wait = if (!decodeMarked) {
+                        minOf(remaining, firstFrame.remainingMs(ElapsedClock.nanos()))
+                    } else {
+                        minOf(remaining, requireNotNull(streamStall).remainingMs(ElapsedClock.nanos()))
+                    }
                     val event = events.poll(minOf(wait, 250L), TimeUnit.MILLISECONDS)
                     if (cancelled.get() || closed.get()) return
                     if (request.remainingTimeoutMillis() == 0L) throw IOException("在线语音服务响应超时")
@@ -248,13 +266,23 @@ class EdgeTtsEngine(
                         request.timing.failure("edge-first-frame-timeout · limit=${firstFrame.limitMs}ms")
                         throw IOException(if (reused) "Edge 复用连接首包响应超时" else "Edge 新连接首包响应超时")
                     }
+                    val stall = streamStall
+                    if (decodeMarked && stall != null && (event == null || event is StreamEvent.Audio) &&
+                        stall.remainingMs(event?.receivedNanos ?: ElapsedClock.nanos()) == 0L
+                    ) {
+                        request.timing.failure("edge-stream-stall · limit=${stall.limitMs}ms")
+                        throw IOException("Edge 音频流中途停顿超时")
+                    }
                     when (event) {
                         null -> continue
                         StreamEvent.Cancelled -> return
                         is StreamEvent.Audio -> {
                             if (!decodeMarked) {
                                 decodeMarked = true
+                                streamStall = EdgeStreamStall(event.receivedNanos)
                                 request.timing.enter("decode-start")
+                            } else {
+                                streamStall?.onFrame(event.receivedNanos)
                             }
                             decoder.feed(event.payload)
                         }
@@ -677,7 +705,7 @@ class EdgeTtsEngine(
         /** Edge 朗读接口只接受来自该浏览器扩展的 Origin，缺了会 403。 */
         private const val ORIGIN = "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold"
         private const val CHUNK_BYTES = 8 * 1024
-        private const val MAX_IDLE_SOCKETS = 1
+        private const val MAX_IDLE_SOCKETS = EdgeConnectionPolicy.MAX_IDLE_SOCKETS
         private val connectionSerial = AtomicLong()
         private val DATE_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern(
             "EEE MMM dd yyyy HH:mm:ss 'GMT+0000 (Coordinated Universal Time)'",

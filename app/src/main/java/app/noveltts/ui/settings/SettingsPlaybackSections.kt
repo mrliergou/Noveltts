@@ -710,6 +710,17 @@ internal fun ExternalCallSettings(state: MainUiState, viewModel: MainViewModel) 
             if (running) Text("处理中 ${state.forwardActiveRequests} · 排队 ${state.forwardQueuedRequests}（最多 9 条）",
                 style = MaterialTheme.typography.labelSmall, color = Muted)
             state.forwardError?.let { Text(it, color = Accent, style = MaterialTheme.typography.bodySmall) }
+            InsetDivider(startIndent = 0.dp)
+            ToggleSettingRow(
+                title = "防后台冻结保活（静音通道）",
+                checked = state.forwardFreezeGuard,
+                onCheckedChange = viewModel::setForwardFreezeGuard,
+                subtitle = if (state.forwardFreezeGuard) {
+                    "转发活跃时以静音媒体通道保活，空闲 5 分钟自动停用（不抢音频焦点）；仍建议在系统电池设置中允许后台运行"
+                } else {
+                    "适用于一加 / OPPO / vivo 等易冻结后台转发的机型，默认关闭"
+                },
+            )
         }
     }
 

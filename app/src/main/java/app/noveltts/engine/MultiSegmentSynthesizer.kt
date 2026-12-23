@@ -83,6 +83,7 @@ class MultiSegmentSynthesizer(
     private val wakeLease: (() -> AutoCloseable)? = null,
     private val engineCall: (VoiceDescriptor, SynthesisRequest, SynthesisListener) -> SynthesisHandle =
         { voice, request, listener -> requireNotNull(engines).speak(voice, request, listener) },
+    private val accountCheck: (VoiceDescriptor) -> Boolean = { voice -> engines?.accountCurrent(voice) != false },
 ) {
     @Volatile
     private var retryPolicy: RetryPolicy = retryPolicy
@@ -187,6 +188,8 @@ class MultiSegmentSynthesizer(
         /** Online short sentences only; zero keeps individual requests for controlled comparisons. */
         maxBatchChars: Int = OnlineSynthesisBatches.MAX_CHARS,
         requestDeadlineNanos: Long? = null,
+        /** 是否对支持流式的后端启用首块即交付；整句缓冲型调用方（如 HTTP 转发）关闭后可在中途断流时自动重试。 */
+        incrementalDelivery: Boolean = true,
     ): SynthesisHandle {
         val capturedOptions = options ?: engines?.requestOptions()
         val originalSegments = segments.toList()
@@ -209,8 +212,8 @@ class MultiSegmentSynthesizer(
         val job = Job(batches.map { it.planned }, rate, pitch, volume, listener, progress, spoolDir,
             playback, retryPolicy, silenceMs, spoolTimeoutMs, capturedOptions, cache?.enabled == true,
             segments.flatMap { listOfNotNull(it.voice, it.standbyVoice) }.distinctBy { it.systemName }.associate { voice -> voice.systemName to
-                if (engines != null && capturedOptions != null) engines.cacheRevision(voice, capturedOptions) else voice.contentRevision }, requestId,
-            lookahead && batches.size > 1, requestDeadlineNanos)
+                if (engines != null && capturedOptions != null) engines.cacheRevision(voice, capturedOptions) else EngineManager.cacheRevisionFor(voice, capturedOptions) }, requestId,
+            lookahead && batches.size > 1, requestDeadlineNanos, incrementalDelivery)
         DiagnosticsLog.debug(Category.SPEECH, "请求 $requestId 批次规划",
             "${segments.size} 原片段 → ${batches.size} 合成批次 · lookahead=${job.lookahead}")
         jobs.add(job)
@@ -273,6 +276,10 @@ class MultiSegmentSynthesizer(
                     "${job.segments.size} 段 · 队列等待 ${job.elapsedMs()} ms")
                 block()
             }.onFailure { error ->
+                if (error is InterruptedException && stopped(job)) {
+                    Thread.currentThread().interrupt()
+                    return@onFailure
+                }
                 DiagnosticsLog.error(Category.SPEECH, "合成计划线程异常", error.message?.take(200))
                 failJob(job, 0, SynthesisError.SYNTHESIS_FAILED, error.message ?: "合成线程异常")
             } } finally {
@@ -306,7 +313,7 @@ class MultiSegmentSynthesizer(
     private sealed interface Prepared {
         fun release() {}
 
-        class Cached(val lease: CacheReadLease) : Prepared {
+        class Cached(val lease: CacheReadLease, val voice: VoiceDescriptor) : Prepared {
             override fun release() { runCatching { lease.close() } }
         }
 
@@ -394,7 +401,12 @@ class MultiSegmentSynthesizer(
         }
 
         fun await(): Prepared {
-            done.await()
+            try {
+                done.await()
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return Prepared.Stopped
+            }
             return synchronized(this) { result.also { result = null } } ?: Prepared.Stopped
         }
 
@@ -439,13 +451,13 @@ class MultiSegmentSynthesizer(
                     return false
                 }
                 is Prepared.Cached -> {
-                    announce(job, index, job.segments[index].voice, job.segments[index].segment.fallbackReason)
-                    if (!streamCached(job, index, prepared.lease)) return false
+                    announce(job, index, prepared.voice, job.segments[index].segment.fallbackReason)
+                    if (!streamCached(job, index, prepared)) return false
                     if (stopped(job)) return false
                     job.playback?.onPlaybackComplete(index)
                 }
                 is Prepared.Spooled -> {
-                    if (engines?.accountCurrent(prepared.voice) == false) {
+                    if (prepared.voice.requiresAccount && !accountCheck(prepared.voice)) {
                         failJob(job, index, 401, "账号已变更，请重新开始朗读")
                         return false
                     }
@@ -495,7 +507,7 @@ class MultiSegmentSynthesizer(
                     preferFreshConnection = attempt > 1,
                 )
                 val attemptStarted = ElapsedClock.nanos()
-                val growing = supportsIncrementalDelivery(voice)
+                val growing = job.incrementalDelivery && supportsIncrementalDelivery(voice)
                 val running = startSpool(job, request, voice)
                 val outcome = try {
                     if (growing && running.awaitReady()) {
@@ -560,7 +572,7 @@ class MultiSegmentSynthesizer(
     }
 
     private fun supportsIncrementalDelivery(voice: VoiceDescriptor): Boolean =
-        voice.engineCode == app.noveltts.engine.edge.EdgeTtsEngine.CODE ||
+        app.noveltts.data.voicepack.SupportedOriginalEngines.isEdgeCompatible(voice.engineCode) ||
             app.noveltts.engine.online.OnlineEngineAdapter.supportsStreaming(voice.connection)
 
     private fun pauseBeforeRetry(job: Job, millis: Long): Boolean {
@@ -568,7 +580,12 @@ class MultiSegmentSynthesizer(
         while (!stopped(job)) {
             val remaining = deadline - ElapsedClock.nanos()
             if (remaining <= 0) return true
-            Thread.sleep(minOf(25L, (remaining / 1_000_000L).coerceAtLeast(1L)))
+            try {
+                Thread.sleep(minOf(25L, (remaining / 1_000_000L).coerceAtLeast(1L)))
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
         }
         return false
     }
@@ -627,7 +644,7 @@ class MultiSegmentSynthesizer(
             while (!stopped(job)) {
                 if (prepared.voice.requiresAccount && accountRevision != app.noveltts.data.voicepack.VoicePackEvents.revision) {
                     accountRevision = app.noveltts.data.voicepack.VoicePackEvents.revision
-                    if (engines?.accountCurrent(prepared.voice) == false) {
+                    if (!accountCheck(prepared.voice)) {
                         failJob(job, index, 401, "账号已变更")
                         return false
                     }
@@ -668,7 +685,7 @@ class MultiSegmentSynthesizer(
             while (!job.cancelled.get() && !job.failed.get() && !closed.get()) {
                 if (prepared.voice.requiresAccount && accountRevision != app.noveltts.data.voicepack.VoicePackEvents.revision) {
                     accountRevision = app.noveltts.data.voicepack.VoicePackEvents.revision
-                    if (engines?.accountCurrent(prepared.voice) == false) {
+                    if (!accountCheck(prepared.voice)) {
                         failJob(job, index, 401, "账号已变更")
                         return
                     }
@@ -684,12 +701,16 @@ class MultiSegmentSynthesizer(
      * 查缓存：命中就拿住读 lease（回放结束才释放，期间不会被淘汰）。
      * 文件被系统清理或截断时删掉这条缓存并返回 null，调用方照常走合成/重试路径。
      */
-    private fun isCacheable(voice: VoiceDescriptor): Boolean = !voice.requiresAccount && !voice.draftPreview
+    private fun isCacheable(voice: VoiceDescriptor): Boolean = !voice.draftPreview
 
     private fun cachedFor(job: Job, planned: PlannedSegment): Prepared.Cached? {
         val cache = this.cache ?: return null
-        if (!job.cacheEnabled || !isCacheable(planned.voice)) return null
-        val key = cacheKeyOf(buildRequest(job, planned, planned.voice), job)
+        val voice = planned.voice
+        if (!job.cacheEnabled || !isCacheable(voice)) return null
+        if (voice.requiresAccount && (!voice.usable || !accountCheck(voice))) return null
+        val request = buildRequest(job, planned, voice)
+        if (request.voiceCheck) return null
+        val key = cacheKeyOf(request, job)
         val lease = cache.acquireRead(key) ?: return null
         val length = lease.file.length()
         if (!lease.file.isFile || length <= 0L || length > app.noveltts.engine.api.AudioBudget.SPOOL || length % BYTES_PER_FRAME != 0L) {
@@ -698,14 +719,22 @@ class MultiSegmentSynthesizer(
             return null
         }
         DiagnosticsLog.debug(Category.SPEECH, "请求 ${job.requestId} · ${planned.segment.id} 缓存命中")
-        return Prepared.Cached(lease)
+        return Prepared.Cached(lease, voice)
     }
 
-    /** 回放缓存文件；读取出错时按失败结束任务并返回 false。 */
-    private fun streamCached(job: Job, index: Int, lease: CacheReadLease): Boolean {
-        val stream = lease.input
+    /** 回放缓存文件；读取出错或认证账号变更时按失败结束任务并返回 false。 */
+    private fun streamCached(job: Job, index: Int, prepared: Prepared.Cached): Boolean {
+        val stream = prepared.lease.input
         val buffer = ByteArray(SPOOL_CHUNK_BYTES)
+        var accountRevision = -1L
         while (!stopped(job)) {
+            if (prepared.voice.requiresAccount && accountRevision != app.noveltts.data.voicepack.VoicePackEvents.revision) {
+                accountRevision = app.noveltts.data.voicepack.VoicePackEvents.revision
+                if (!accountCheck(prepared.voice)) {
+                    failJob(job, index, 401, "账号已变更")
+                    return false
+                }
+            }
             val read = try {
                 stream.read(buffer)
             } catch (error: Exception) {
@@ -723,7 +752,7 @@ class MultiSegmentSynthesizer(
     /** 合成成功且未取消时把 spool 音频复制进缓存；任何异常都只当这次没缓存。 */
     private fun storeInCache(job: Job, request: SynthesisRequest, spool: File) {
         val cache = this.cache ?: return
-        if (!job.cacheEnabled || job.cancelled.get() || job.failed.get() || closed.get()) return
+        if (!job.cacheEnabled || request.voiceCheck || job.cancelled.get() || job.failed.get() || closed.get()) return
         if (spool.length() <= 0L) return
         val key = cacheKeyOf(request, job)
         val tmp = runCatching { cache.beginWrite(key) }.getOrNull() ?: return
@@ -1039,6 +1068,8 @@ class MultiSegmentSynthesizer(
         /** 当前段回放期间提前准备下一段。 */
         val lookahead: Boolean,
         private val requestDeadlineNanos: Long?,
+        /** 是否对流式后端提前返回 Growing；整句缓冲型入口关闭后允许中途断流重试。 */
+        val incrementalDelivery: Boolean = true,
     ) {
         private val createdAt = ElapsedClock.nanos()
         fun elapsedMs(): Long = (ElapsedClock.nanos() - createdAt) / 1_000_000

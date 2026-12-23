@@ -27,6 +27,7 @@ Status: implemented
 - [Edge TTS 流式解码、连接复用与规则规划缓存](../architecture/2026-12-09-edge-streaming-and-rules-ipc-cache.md)：**部分重叠并收敛连接池参数**（由 2 条空闲连接 / 25 秒空闲 TTL / 5 秒复用首帧调整为 1 条 / 15 秒 / 3.5 秒，并增加重试跳过复用池契约；保留其流式解码与规则缓存设计并互链）。
 - [听书停声排查保留请求关键事件并区分正文交付](2026-12-17-playback-diagnostic-timeline.md)：**部分重叠并互链**（本轮真机根因定位直接依赖该篇落地的 `system-first-speech`、连接序号、关闭原因与握手墙钟回退证据；其诊断机制不变）。
 - [「阅读」转发与系统 TTS 长时间停声的分段排查](../testing/2026-12-16-http-and-system-tts-stall-investigation.md)：**部分重叠并互链**（沿用其分阶段取证边界与真机验收原则；本次新增 CPU 深睡时钟差作为系统 TTS 锁屏短卡顿与十秒级停顿的实证补充）。
+- [HTTP 转发防冻结静音保活、Edge 中途停顿恢复与连接池槽位回调](2026-12-20-forward-freeze-protection-and-edge-stall-recovery.md)：**后续部分重叠并翻转两条重访参数（互链）**。该篇保留本篇的 `ElapsedClock`、`SynthesisWakeGuard`、`IDLE_TTL_MS = 15_000`、复用首帧 `3_500 ms` 与 `preferFreshConnection = true` 核心决定；基于 beta.10 真机跨夜实测，按下方重访条件新增 HTTP 转发可选静音通道保活，并将 `MAX_IDLE_SOCKETS` 回调为 `2` 以消除系统 TTS 双并发预取的 69 次 `pool-evict`。
 - 其余命中笔记（如 `2026-12-04-online-speech-latency.md`、`2026-12-09-unified-online-streaming-pipeline.md`、`2026-12-11-codebase-audit-reliability-and-hotpath-fixes.md`、`2026-12-15-independent-background-music.md` 与 `rejected/architecture/2026-12-01-state-ownership-and-duplication.md`）均不涉及锁屏唤醒锁、单调时钟域或 Edge 池参数取舍，判定无关，无需归档或修改。
 
 ## Alternatives considered
