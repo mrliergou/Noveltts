@@ -1,5 +1,6 @@
 package app.noveltts.data.voicepack
 
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.yaml.snakeyaml.LoaderOptions
 import org.yaml.snakeyaml.Yaml
@@ -19,6 +20,7 @@ data class OnlineConnection(
     val inverseRate: Boolean = false,
     val model: String? = null,
     val timeoutSec: Int? = null,
+    val bodyEncoding: String = "json",
 )
 
 data class DeviceAuthSpec(val devicePath: String, val tokenPath: String, val clientId: String, val scope: String)
@@ -32,11 +34,24 @@ object OnlinePack {
     const val AISPEECH = "http_aispeech"
     const val BAIDU = "bdotts"
     const val MIMO = "mimo-tts"
+    private val ALLOWED_PLACEHOLDERS = setOf("text", "providerVoiceId", "rate", "pitch", "volume")
+
     val baidu = OnlineConnection("https://tsn.baidu.com", "baidu-token", "/text2audio")
     val aispeech = OnlineConnection("https://dds.dui.ai", "none", "/runtime/v1/synthesize", "GET",
         mapOf("text" to "{text}", "voiceId" to "{providerVoiceId}", "speed" to "{rate}",
             "volume" to 100, "audioType" to "mp3", "mp3Quality" to "high", "sampleRate" to 16000),
         "mp3", inverseRate = true)
+
+    fun azure(region: String = "eastasia"): OnlineConnection {
+        require(region.matches(Regex("[a-z][a-z0-9]{1,31}"))) { "Azure 区域无效" }
+        return OnlineConnection(
+            "https://$region.tts.speech.microsoft.com",
+            "azure-key",
+            "/cognitiveservices/v1",
+            catalog = SpeakerCatalogSpec("/cognitiveservices/voices/list", "",
+                mapOf("id" to "ShortName", "name" to "LocalName", "locale" to "Locale", "styles" to "StyleList")),
+        )
+    }
 
     fun parse(text: String): VoicePack {
         val options = LoaderOptions().apply {
@@ -61,10 +76,7 @@ object OnlinePack {
                 val cfg = if ("connection" in root) root["connection"].obj() else emptyMap<String, Any>()
                 cfg.only("region")
                 val region = if ("region" in cfg) cfg.str("region") else "eastasia"
-                require(region.matches(Regex("[a-z][a-z0-9]{1,31}"))) { "Azure 区域无效" }
-                OnlineConnection("https://$region.tts.speech.microsoft.com", "azure-key", "/cognitiveservices/v1",
-                    catalog = SpeakerCatalogSpec("/cognitiveservices/voices/list", "",
-                        mapOf("id" to "ShortName", "name" to "LocalName", "locale" to "Locale", "styles" to "StyleList")))
+                azure(region)
             }
             "edgetts" -> null.also { require("connection" !in root) { "Edge 使用应用配置" } }
             else -> throw IllegalArgumentException("未接入的在线提供商")
@@ -113,12 +125,52 @@ object OnlinePack {
         }.distinct()
     }
 
+    internal fun isAllowedOrigin(url: HttpUrl): Boolean =
+        url.isHttps || (url.scheme == "http" && isLocalOrLanHost(url.host))
+
+    internal fun isLocalOrLanHost(host: String): Boolean {
+        val normalized = host.lowercase(Locale.ROOT)
+        if (normalized == "localhost" || normalized == "::1") return true
+        if (normalized.endsWith(".local") && normalized.length > ".local".length &&
+            !normalized.startsWith(".") && ".." !in normalized) return true
+        val parts = normalized.split('.')
+        if (parts.size != 4) return false
+        val octets = parts.map { it.toIntOrNull() ?: return false }
+        if (octets.any { it !in 0..255 }) return false
+        return when (octets[0]) {
+            127, 10 -> true
+            172 -> octets[1] in 16..31
+            192 -> octets[1] == 168
+            else -> false
+        }
+    }
+
+    internal fun extractPlaceholders(template: String): Set<String> {
+        val found = LinkedHashSet<String>()
+        var index = 0
+        while (index < template.length) {
+            when (template[index]) {
+                '}' -> throw IllegalArgumentException("占位符语法无效")
+                '{' -> {
+                    val end = template.indexOf('}', index + 1)
+                    require(end > index + 1) { "占位符语法无效" }
+                    val token = template.substring(index + 1, end)
+                    require('{' !in token && token in ALLOWED_PLACEHOLDERS) { "未知占位符" }
+                    found += token
+                    index = end + 1
+                }
+                else -> index++
+            }
+        }
+        return found
+    }
+
     private fun http(cfg: Map<*, *>): OnlineConnection {
         cfg.only("origin", "auth", "synthesis", "catalog", "device")
         val origin = try { cfg.str("origin").toHttpUrl() }
         catch (_: IllegalArgumentException) { throw IllegalArgumentException("origin 不是合法的 URL") }
-        require(origin.isHttps && origin.username.isEmpty() && origin.password.isEmpty() &&
-            origin.encodedPath == "/" && origin.query == null && origin.fragment == null) { "需要 HTTPS 服务来源" }
+        require(isAllowedOrigin(origin) && origin.username.isEmpty() && origin.password.isEmpty() &&
+            origin.encodedPath == "/" && origin.query == null && origin.fragment == null) { "需要 HTTPS 服务来源，或本机/局域网 HTTP 来源" }
         val auth = cfg.str("auth")
         require(auth in setOf("none", "bearer", "device-code")) { "不支持的认证方式" }
         require(("device" in cfg) == (auth == "device-code")) { "device-code 需要专用授权配置" }
@@ -127,23 +179,27 @@ object OnlinePack {
             DeviceAuthSpec(path(it.str("devicePath")), path(it.str("tokenPath")), it.str("clientId"), it.str("scope"))
         }
         val synth = cfg["synthesis"].obj()
-        synth.only("path", "method", "query", "json", "response")
+        synth.only("path", "method", "query", "json", "form", "response")
         val method = synth.str("method")
         require(method == "GET" || method == "POST") { "需要 GET 或 POST" }
-        val fieldKey = if (method == "GET") "query" else "json"
-        require((if (method == "GET") "json" else "query") !in synth) { "请求方法与字段不匹配" }
+        val presentKeys = listOf("query", "json", "form").filter { it in synth }
+        require(presentKeys.size == 1) { "请求参数节点必须且只能包含 query、json 或 form 之一" }
+        val fieldKey = presentKeys.single()
+        require((method == "GET" && fieldKey == "query") || (method == "POST" && (fieldKey == "json" || fieldKey == "form"))) {
+            "请求方法与字段不匹配"
+        }
+        val bodyEncoding = if (fieldKey == "form") "form" else "json"
+        val usedPlaceholders = HashSet<String>()
         val fields = synth[fieldKey].obj().map { (k, v) ->
             require(k is String && k.matches(Regex("[A-Za-z0-9_.-]{1,96}"))) { "无效的请求字段名" }
             require(!k.matches(Regex("authorization|cookie|password|secret|client_secret|api[-_]?key|access[-_]?token|refresh[-_]?token|subscription[-_]?key", RegexOption.IGNORE_CASE))) {
                 "凭据不能放在请求字段中"
             }
             require(v is String || v is Boolean || (v is Number && v.toDouble().isFinite())) { "请求参数仅支持字符串、数字或布尔值" }
-            if (v is String && ('{' in v || '}' in v)) {
-                require(v in setOf("{text}", "{providerVoiceId}", "{rate}", "{pitch}", "{volume}")) { "未知占位符" }
-            }
+            if (v is String) usedPlaceholders += extractPlaceholders(v)
             k to v
         }.toMap()
-        require("{text}" in fields.values && "{providerVoiceId}" in fields.values) { "缺少正文或音色占位符" }
+        require("text" in usedPlaceholders && "providerVoiceId" in usedPlaceholders) { "缺少正文或音色占位符" }
         val response = synth["response"].obj()
         response.only("format")
         val format = response.str("format")
@@ -156,7 +212,7 @@ object OnlinePack {
                 listOf("id", "name", "locale").associateWith { mapping.str(it) })
         }
         return OnlineConnection(origin.toString().removeSuffix("/"), auth, path(synth.str("path")), method,
-            fields, format, catalog, device)
+            fields, format, catalog, device, bodyEncoding = bodyEncoding)
     }
 
     private fun path(value: String): String {

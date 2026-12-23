@@ -10,11 +10,29 @@ import org.yaml.snakeyaml.constructor.SafeConstructor
  * 这里刻意不返回 [VoicePack]/[PackVoice]（它们带 `org.json` 依赖，在纯 JVM 单测里不可用），
  * 而是返回 [ParsedPack] 这组普通数据类，方便对真实包结构做单元测试。
  */
+object SupportedOriginalEngines {
+    const val EDGE = "edgetts"
+    const val MSTRANS = "mstrans"
+    const val CLIPCHAMP = "clipchamp"
+    const val MICROSOFT = "microsoft"
+    const val AISPEECH = "http_aispeech"
+    const val BAIDU = "bdotts"
+    const val AZURE = "azure-speech"
+
+    val EDGE_COMPATIBLE = setOf(EDGE, MSTRANS, CLIPCHAMP)
+    val ONLINE = setOf(EDGE, MSTRANS, CLIPCHAMP, AISPEECH, BAIDU, AZURE)
+    val ALL = ONLINE + MICROSOFT
+
+    fun isSupported(code: String): Boolean = code in ALL
+    fun isEdgeCompatible(code: String): Boolean = code in EDGE_COMPATIBLE
+    fun isOnline(code: String): Boolean = code in ONLINE
+}
+
 data class ParsedEngine(
     val code: String,
     val name: String,
 ) {
-    val supported: Boolean get() = code == "edgetts" || code == "microsoft"
+    val supported: Boolean get() = SupportedOriginalEngines.isSupported(code)
 }
 
 data class ParsedVoice(
@@ -93,7 +111,7 @@ object PackYaml {
                     val code = item.string("code")
                         .ifBlank { item.string("param") }
                         .ifBlank { "voice-$index" }
-                    val online = item.intOrNull("type") == 1 || engineCode == "edgetts"
+                    val online = item.intOrNull("type") == 1 || SupportedOriginalEngines.isOnline(engineCode)
                     add(
                         ParsedVoice(
                             engineCode = engineCode,

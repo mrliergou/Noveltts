@@ -29,14 +29,19 @@ class VoiceRegistry(
         val installed = packs()
         installed.forEach { pack ->
             val packDir = store.directoryOf(pack.id)
-            val account = pack.connection?.takeIf { it.auth != "none" }?.let { accounts.stamp(pack.id, it) }
-            val needsAccount = pack.connection?.auth?.let { it != "none" } == true && account == null
+            val accountCache = HashMap<OnlineConnection, String?>()
             pack.voices.forEach { voice ->
                 val engineCode = voice.engineCode ?: return@forEach
                 val engine = pack.engines.firstOrNull { it.code == engineCode }
                 if (engine?.supported != true) return@forEach
+                val voiceConnection = pack.connectionFor(engineCode)
+                if (voiceConnection != null && voiceConnection.auth != "none" && voiceConnection !in accountCache) {
+                    accountCache[voiceConnection] = accounts.stamp(pack.id, voiceConnection)
+                }
+                val account = accountCache[voiceConnection]
+                val needsAccount = voiceConnection?.auth?.let { it != "none" } == true && account == null
                 val providerId = when {
-                    pack.id == OriginalPackParser.BAIDU_ORIGINAL -> OriginalPackParser.baiduPer[voice.code] ?: return@forEach
+                    pack.isOriginal && engineCode == OnlinePack.BAIDU -> OriginalPackParser.resolveBaiduPer(voice) ?: return@forEach
                     pack.format == VoicePackFormat.ONLINE_YAML -> voice.param
                     else -> voice.code
                 }
@@ -45,7 +50,7 @@ class VoiceRegistry(
                 val packLicense = if (licenseRequired) embeddedLicenseFile(packDir, modelDir) else null
                 val modelReady = !licenseRequired || modelDir?.isDirectory == true
                 val hasLicense = !licenseRequired || packLicense != null || licenseConfigured
-                val status = if (voice.isOnline) OnlineVoiceAccess.status(pack, account, voice.code) else null
+                val status = if (voice.isOnline) OnlineVoiceAccess.status(pack, account, engineCode, voice.code) else null
                 val usable = status != 401 && status != 403 && status != OnlineVoiceAccess.PROBE_FAILED &&
                     !needsAccount && modelReady && hasLicense
                 val reason = when {
@@ -81,7 +86,7 @@ class VoiceRegistry(
                         licenseFile = packLicense,
                         unusableReason = reason,
                         contentRevision = pack.contentRevision,
-                        connection = pack.connection,
+                        connection = voiceConnection,
                         accountStamp = account,
                         styles = voice.styles,
                         style = voice.style,
@@ -99,7 +104,7 @@ class VoiceRegistry(
             val connection = service.connection()
             val stamp = accounts.servicePoolStamp(service)
             service.voices.forEach { voice ->
-                val status = OnlineVoiceAccess.status(service.id, service.revision, stamp, voice.id)
+                val status = OnlineVoiceAccess.status(service.id, service.revision, stamp, service.provider, voice.id)
                 add(service.voiceDescriptor(voice, stamp, status, connection))
             }
         }

@@ -30,7 +30,7 @@ Status: implemented
 
 ## Consequences
 
-[1.4.0 独立引擎扩展提案](../../proposed/architecture/2026-12-16-independent-engine-adapters.md)保留微软许可证查找顺序，其他离线模型按各自运行库的授权要求验证。
+微软许可证查找顺序继续由本篇维护；[1.4.0 独立引擎扩展提案](../../rejected/architecture/2026-12-16-independent-engine-adapters.md)已否决，其他离线模型不再新增适配。
 
 [Android 安装包体积与 16 KB 提案](../../proposed/process/2026-12-16-android-apk-size-and-16kb.md)将旧模型和现有许可证的实际合成列为 SDK 升级验收项。
 

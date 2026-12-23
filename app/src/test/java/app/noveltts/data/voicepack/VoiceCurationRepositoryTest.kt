@@ -150,5 +150,5 @@ class VoiceCurationRepositoryTest {
         val service = OnlineService(id = "service-draft-evidence")
         val descriptor = service.voiceDescriptor(service.voices.first(), "account", null).copy(draftPreview = true)
         assertFalse(OnlineVoiceAccess.record(descriptor, 200))
-        assertNull(OnlineVoiceAccess.status(service.id, service.revision, "account", descriptor.voiceCode))
+        assertNull(OnlineVoiceAccess.status(service.id, service.revision, "account", descriptor.engineCode, descriptor.voiceCode))
     }}

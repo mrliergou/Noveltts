@@ -880,4 +880,47 @@ class OnlineHttpsTest {
             assertTrue(usageKeys.isEmpty())
         } finally { adapter.shutdown() }
     }
+
+    @Test fun loopbackHttpPostFormWithInlineTemplatesSynthesizesWav() {
+        val localServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val captured = java.util.concurrent.atomic.AtomicReference<Map<String, String>>()
+        val capturedContentType = java.util.concurrent.atomic.AtomicReference<String>()
+        localServer.createContext("/tts") { exchange ->
+            try {
+                capturedContentType.set(exchange.requestHeaders.getFirst("Content-Type"))
+                captured.set(formFields(exchange.requestBody.bufferedReader().readText()))
+                val audio = wav()
+                exchange.responseHeaders.add("Content-Type", "audio/wav")
+                exchange.sendResponseHeaders(200, audio.size.toLong())
+                exchange.responseBody.use { it.write(audio) }
+            } finally {
+                exchange.close()
+            }
+        }
+        localServer.executor = workers
+        localServer.start()
+        val localOrigin = "http://127.0.0.1:${localServer.address.port}"
+        val conn = OnlineConnection(
+            origin = localOrigin,
+            auth = "none",
+            path = "/tts",
+            method = "POST",
+            fields = mapOf("msg" to "say:{text}", "spk" to "zh-{providerVoiceId}", "spd" to "{rate}"),
+            format = "wav",
+            bodyEncoding = "form",
+        )
+        val adapter = OnlineEngineAdapter(OnlinePack.HTTP, onlineClient, { null }, { true })
+        try {
+            val res = Result()
+            adapter.synthesize(voice(conn), SynthesisRequest("本机测试", rate = 1.5f), res)
+            res.await()
+            assertEquals(0, res.error)
+            assertTrue(res.bytes > 0)
+            assertTrue(capturedContentType.get().orEmpty().startsWith("application/x-www-form-urlencoded"))
+            assertEquals(mapOf("msg" to "say:本机测试", "spk" to "zh-remote", "spd" to "1.5"), captured.get())
+        } finally {
+            adapter.shutdown()
+            localServer.stop(0)
+        }
+    }
 }

@@ -36,10 +36,22 @@ foreach ($voice in $pack.voices) {
 }
 if ($pack.provider -eq 'http-audio') {
     $origin = [Uri]::new($pack.connection.origin, [UriKind]::Absolute)
-    if ($origin.Scheme -ne 'https' -or $origin.UserInfo -or $origin.AbsolutePath -ne '/' -or $origin.Query -or $origin.Fragment) { throw '需要 HTTPS 来源' }
+    $hostLower = $origin.DnsSafeHost.ToLowerInvariant()
+    $isLocalOrLan = $hostLower -eq 'localhost' -or $hostLower -eq '::1' -or
+        ($hostLower.EndsWith('.local') -and $hostLower.Length -gt 6 -and -not $hostLower.StartsWith('.') -and -not $hostLower.Contains('..'))
+    if (-not $isLocalOrLan -and $hostLower -match '^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$') {
+        $a = [int]$Matches[1]; $b = [int]$Matches[2]; $c = [int]$Matches[3]; $d = [int]$Matches[4]
+        if ($a -le 255 -and $b -le 255 -and $c -le 255 -and $d -le 255) {
+            $isLocalOrLan = $a -eq 127 -or $a -eq 10 -or ($a -eq 172 -and $b -ge 16 -and $b -le 31) -or ($a -eq 192 -and $b -eq 168)
+        }
+    }
+    $allowedOrigin = $origin.Scheme -eq 'https' -or ($origin.Scheme -eq 'http' -and $isLocalOrLan)
+    if (-not $allowedOrigin -or $origin.UserInfo -or $origin.AbsolutePath -ne '/' -or $origin.Query -or $origin.Fragment) { throw '需要 HTTPS 来源，或本机/局域网 HTTP 来源' }
     $synth = $pack.connection.synthesis
-    $fields = if ($synth.method -ceq 'GET') { $synth.query } else { $synth.json }
-    if ($fields.Values -cnotcontains '{text}' -or $fields.Values -cnotcontains '{providerVoiceId}') { throw '请求必须包含正文与发音人占位符' }
+    $fields = if ($synth.method -ceq 'GET') { $synth.query } elseif ($synth.Contains('form')) { $synth.form } else { $synth.json }
+    $hasText = @($fields.Values | Where-Object { $_ -is [string] -and $_.Contains('{text}') }).Count -gt 0
+    $hasVoice = @($fields.Values | Where-Object { $_ -is [string] -and $_.Contains('{providerVoiceId}') }).Count -gt 0
+    if (-not $hasText -or -not $hasVoice) { throw '请求必须包含正文与发音人占位符' }
     foreach ($name in $fields.Keys) {
         if ($name -match '^(authorization|cookie|password|secret|client_secret|api[-_]?key|access[-_]?token|refresh[-_]?token|subscription[-_]?key)$') { throw '凭据由用户在应用内连接，不能写进包' }
     }

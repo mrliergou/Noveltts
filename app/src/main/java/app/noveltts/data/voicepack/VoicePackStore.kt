@@ -67,10 +67,12 @@ class VoicePackStore(context: Context) {
         if (!VoicePack.isValidId(id)) return false
         return synchronized(INSTALL_LOCK) {
             val directory = File(root, id)
-            val connection = runCatching { readPack(directory).connection }.getOrNull()
+            val connections = runCatching { readPack(directory).allConnections() }.getOrDefault(emptyList())
             directory.deleteRecursively().also { removed ->
                 if (removed) {
-                    if (connection != null && connection.auth != "none") OnlineAccounts(appContext).save(id, connection, null)
+                    connections.filter { it.auth != "none" }.forEach { connection ->
+                        OnlineAccounts(appContext).save(id, connection, null)
+                    }
                     OnlineVoiceAccess.clear(id)
                     VoicePackEvents.invalidate()
                 }

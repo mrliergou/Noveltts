@@ -82,11 +82,28 @@ class BaiduPackCheckTest {
         try {
             assertTrue(OnlineVoiceAccess.record(voice,OnlineVoiceAccess.PROBE_FAILED))
             assertFalse(OnlineVoiceAccess.record(voice,422))
-            assertEquals(OnlineVoiceAccess.PROBE_FAILED,OnlineVoiceAccess.status(pack,"session","a"))
-            assertNull(OnlineVoiceAccess.status(pack,"other","a"));assertNull(OnlineVoiceAccess.status(pack,"session","b"))
-            assertNull(OnlineVoiceAccess.status(pack.copy(contentRevision="v2"),"session","a"))
+            assertEquals(OnlineVoiceAccess.PROBE_FAILED,OnlineVoiceAccess.status(pack,"session",voice.engineCode,"a"))
+            assertNull(OnlineVoiceAccess.status(pack,"other",voice.engineCode,"a"))
+            assertNull(OnlineVoiceAccess.status(pack,"session",voice.engineCode,"b"))
+            assertNull(OnlineVoiceAccess.status(pack.copy(contentRevision="v2"),"session",voice.engineCode,"a"))
             OnlineVoiceAccess.record(voice,200)
-            assertEquals(200,OnlineVoiceAccess.status(pack,"session","a"))
+            assertEquals(200,OnlineVoiceAccess.status(pack,"session",voice.engineCode,"a"))
+        } finally {OnlineVoiceAccess.clear("p")}
+    }
+
+    @Test fun probeEvidenceIsScopedByEngineEvenWhenVoiceCodesMatch() {
+        val pack=VoicePack(id="p",name="p",contentRevision="rev")
+        val edge=voice.copy(systemName="noveltts:p:edgetts:a",engineCode="edgetts",connection=null,accountStamp=null)
+        val clipchamp=voice.copy(systemName="noveltts:p:clipchamp:a",engineCode="clipchamp",connection=null,accountStamp=null)
+        OnlineVoiceAccess.clear("p")
+        try {
+            assertTrue(OnlineVoiceAccess.record(clipchamp,403))
+            assertEquals(403,OnlineVoiceAccess.status(pack,null,clipchamp.engineCode,clipchamp.voiceCode))
+            assertNull(OnlineVoiceAccess.status(pack,null,edge.engineCode,edge.voiceCode))
+
+            assertTrue(OnlineVoiceAccess.record(clipchamp,401))
+            assertEquals(401,OnlineVoiceAccess.status(pack,null,clipchamp.engineCode,clipchamp.voiceCode))
+            assertNull(OnlineVoiceAccess.status(pack,null,edge.engineCode,edge.voiceCode))
         } finally {OnlineVoiceAccess.clear("p")}
     }
 }

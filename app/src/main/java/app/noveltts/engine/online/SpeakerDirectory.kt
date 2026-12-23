@@ -88,8 +88,13 @@ internal object SpeakerDirectory {
                     .put("fields", JSONObject(cat.fields))) }
                 c.device?.let { d -> cfg.put("device", JSONObject().put("devicePath", d.devicePath).put("tokenPath", d.tokenPath)
                     .put("clientId", d.clientId).put("scope", d.scope)) }
+                val synthFieldKey = when {
+                    c.method == "GET" -> "query"
+                    c.bodyEncoding == "form" -> "form"
+                    else -> "json"
+                }
                 cfg.put("synthesis", JSONObject().put("path", c.path).put("method", c.method)
-                    .put(if (c.method == "GET") "query" else "json", JSONObject(c.fields))
+                    .put(synthFieldKey, JSONObject(c.fields))
                     .put("response", JSONObject().put("format", c.format)))
             }
             json.put("connection", cfg)

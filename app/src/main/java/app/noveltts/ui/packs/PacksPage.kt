@@ -340,8 +340,9 @@ private fun PackListRow(
 ) {
     var showMore by remember(pack.id) { mutableStateOf(false) }
     val context = androidx.compose.ui.platform.LocalContext.current
-    val hasOnlineConfig = pack.format == VoicePackFormat.ONLINE_YAML || pack.connection?.auth == "baidu-token"
-    val hasRecheck = pack.isOriginal && pack.connection != null
+    val hasOnlineConfig = pack.format == VoicePackFormat.ONLINE_YAML ||
+        pack.allConnections().any { it.auth != "none" }
+    val hasRecheck = pack.isOriginal && pack.allConnections().isNotEmpty()
 
     var expanded by rememberSaveable(pack.id, pack.contentRevision) { mutableStateOf(false) }
     val focus = remember { FocusRequester() }
@@ -424,7 +425,7 @@ private fun PackListRow(
         }
         Column(modifier = Modifier.padding(end = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             if (!unsupported && network.total < pack.voices.size) {
-                val reason = if (pack.connection?.auth == "baidu-token") "发音人映射待核对" else "尚未接入"
+                val reason = pack.unlistedVoiceReason("发音人映射待核对", "尚未接入")
                 Text("${pack.voices.size - network.total} 个音色$reason", style = MaterialTheme.typography.bodySmall, color = Muted)
             }
             unavailable.forEach { (reason, count) ->
@@ -472,6 +473,10 @@ internal enum class PackAction { IMPORT, MODEL, LICENSE, ACCOUNT, HIDDEN, CHECK,
 internal fun VoicePack.allEnginesUnsupported() = voices.isNotEmpty() && voices.all { voice ->
     engines.none { it.code == voice.engineCode && it.supported }
 }
+
+internal fun VoicePack.unlistedVoiceReason(baiduMapping: String, unsupported: String): String =
+    if (engines.any { it.code == app.noveltts.data.voicepack.OnlinePack.BAIDU && it.supported } &&
+        engines.none { !it.supported }) baiduMapping else unsupported
 
 internal fun packAction(voices: List<VoiceDescriptor>, hasOnlineConfig: Boolean): PackAction {
     if (voices.isEmpty()) return PackAction.IMPORT

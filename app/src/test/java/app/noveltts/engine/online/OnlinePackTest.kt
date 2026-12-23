@@ -43,10 +43,105 @@ class OnlinePackTest {
         val row = doc.getJSONArray("voices").getJSONObject(0)
         doc.getJSONArray("voices").put(row)
         val cases = listOf(doc.toString(), text.replace("https://", "http://"), text.replace("speech.example.org", "user@bad.test"),
-            text.replace("/synthesize", "//other.test"), text.replace("{text}", "{secret}"), text.replace("{text}", "prefix{text}"),
+            text.replace("/synthesize", "//other.test"), text.replace("{text}", "{secret}"), text.replace("{text}", "prefix{text"),
+            text.replace("{text}", "bad}text"), text.replace("{text}", "{{text}}"),
+            text.replace("https://speech.example.org", "http://localhost.evil.com"),
+            text.replace("https://speech.example.org", "http://172.32.0.1:8080"),
             text.replace("\"schemaVersion\": 1", "\"schemaVersion\": 2"), text.replace("\"rate\": \"{rate}\"", "\"apiKey\": \"private\""),
             text.replace("\"provider\":", "\"ignored\": 42, \"provider\":"), text.replace("\"schemaVersion\": 1", "\"schemaVersion\": 2, \"schemaVersion\": 1"))
         cases.forEachIndexed { i, input -> assertTrue("invalid case $i", runCatching { OnlinePack.parse(input) }.isFailure) }
+    }
+
+    @Test fun localAndLanHttpOriginsAreAllowedWhilePublicHttpRemainsBlocked() {
+        val text = example("http-audio").replace("\"auth\": \"none\"", "\"auth\": \"bearer\"")
+        for (allowed in listOf(
+            "http://localhost:8080",
+            "http://127.0.0.1:9880",
+            "http://[::1]:5000",
+            "http://10.0.0.5:8080",
+            "http://172.16.0.1:8080",
+            "http://172.31.255.254:8080",
+            "http://192.168.1.100:5000",
+            "http://tts-nas.local:8080",
+        )) {
+            val pack = OnlinePack.parse(text.replace("https://speech.example.org", allowed))
+            val conn = pack.connection!!
+            assertEquals(allowed, conn.origin)
+            val req = OnlineRequests.synthesis(conn, "tok", "v1", "zh-CN", SynthesisRequest("你好"))
+            assertEquals("http", req.url.scheme)
+            assertEquals("Bearer tok", req.header("Authorization"))
+        }
+        for (blocked in listOf(
+            "http://speech.example.org",
+            "http://172.15.0.1:8080",
+            "http://172.32.0.1:8080",
+            "http://192.169.1.1:8080",
+            "http://11.0.0.1:8080",
+            "http://local.example.org",
+            "http://.local",
+        )) {
+            assertTrue("should block $blocked", runCatching {
+                OnlinePack.parse(text.replace("https://speech.example.org", blocked))
+            }.isFailure)
+        }
+    }
+
+    @Test fun postFormAndInlineTemplatesParseRenderAndRoundTrip() {
+        val doc = JSONObject(example("http-audio"))
+        val connObj = doc.getJSONObject("connection")
+        connObj.put("origin", "http://192.168.1.20:8080")
+        val synth = connObj.getJSONObject("synthesis")
+        synth.remove("json")
+        synth.put("form", JSONObject()
+            .put("prompt", "say:{text}")
+            .put("speaker", "zh-{providerVoiceId}")
+            .put("speed", "r={rate}")
+            .put("pitch", "{pitch}")
+            .put("flag", true))
+        val pack = OnlinePack.parse(doc.toString())
+        val conn = pack.connection!!
+        assertEquals("form", conn.bodyEncoding)
+        // Ensure user text containing placeholder-like syntax is never re-interpolated.
+        val req = SynthesisRequest("测试 & {rate} \$1", rate = 1.25f, pitch = 0.75f)
+        val http = OnlineRequests.synthesis(conn, "tok", "xiaoxiao", "zh-CN", req)
+        assertEquals("application/x-www-form-urlencoded", http.body!!.contentType()!!.toString())
+        val decoded = body(http).split('&').associate {
+            java.net.URLDecoder.decode(it.substringBefore('='), "UTF-8") to
+                java.net.URLDecoder.decode(it.substringAfter('='), "UTF-8")
+        }
+        assertEquals("say:测试 & {rate} \$1", decoded["prompt"])
+        assertEquals("zh-xiaoxiao", decoded["speaker"])
+        assertEquals("r=1.25", decoded["speed"])
+        assertEquals("0.75", decoded["pitch"])
+        assertEquals("true", decoded["flag"])
+
+        val out = ByteArrayOutputStream()
+        SpeakerDirectory.export(pack, pack.voices, out)
+        val reparsed = ZipInputStream(out.toByteArray().inputStream()).use {
+            it.nextEntry
+            OnlinePack.parse(it.readBytes().decodeToString())
+        }
+        assertEquals("form", reparsed.connection!!.bodyEncoding)
+        assertEquals(conn.fields, reparsed.connection.fields)
+
+        // Exact numeric placeholder in JSON keeps numeric JSON type; inline template becomes string.
+        val jsonDoc = JSONObject(example("http-audio"))
+        jsonDoc.getJSONObject("connection").getJSONObject("synthesis").getJSONObject("json")
+            .put("text", "prefix:{text}")
+            .put("voice", "v-{providerVoiceId}")
+        val jsonConn = OnlinePack.parse(jsonDoc.toString()).connection!!
+        val jsonBody = JSONObject(body(OnlineRequests.synthesis(jsonConn, "tok", "abc", "zh-CN", req)))
+        assertEquals("prefix:测试 & {rate} \$1", jsonBody.getString("text"))
+        assertEquals("v-abc", jsonBody.getString("voice"))
+        assertEquals(1.25, jsonBody.getDouble("rate"), 0.001)
+
+        // Reject mixing form with json or using form on GET.
+        val mixed = JSONObject(doc.toString())
+        mixed.getJSONObject("connection").getJSONObject("synthesis").put("json", JSONObject().put("text", "{text}").put("v", "{providerVoiceId}"))
+        assertTrue(runCatching { OnlinePack.parse(mixed.toString()) }.isFailure)
+        val getForm = JSONObject(doc.toString())
+        getForm.getJSONObject("connection").getJSONObject("synthesis").put("method", "GET")
+        assertTrue(runCatching { OnlinePack.parse(getForm.toString()) }.isFailure)
     }
 
     @Test fun typedJsonAndSafeGet() {
@@ -151,14 +246,21 @@ class OnlinePackTest {
             java.util.zip.ZipFile(original!!).use { zip ->
                 for (name in listOf("config.yaml","engines.yaml")) zip.getInputStream(zip.getEntry(name)).use { input -> File(dir,name).outputStream().use { input.copyTo(it) } }
             }
-            val pack=OriginalPackParser.parse(dir)
-            assertEquals(OriginalPackParser.BAIDU_ORIGINAL,pack.id)
-            assertEquals(OnlinePack.baidu,pack.connection)
-            val mapped=pack.voices.mapNotNull { OriginalPackParser.baiduPer[it.code] }
-            assertEquals(72,pack.voices.size); assertEquals(16,mapped.size);assertEquals(11,mapped.toSet().size)
+            val pack = OriginalPackParser.parse(dir)
+            assertEquals(OriginalPackParser.BAIDU_ORIGINAL, pack.id)
+            assertTrue(pack.engines.single().supported)
+            assertEquals(OnlinePack.baidu, pack.connection)
+            assertEquals(OnlinePack.baidu, pack.connectionFor(OnlinePack.BAIDU))
+            val resolved = pack.voices.mapNotNull { OriginalPackParser.resolveBaiduPer(it) }
+            assertEquals(72, pack.voices.size)
+            assertEquals(72, resolved.size)
+            assertTrue(resolved.all { it.matches(Regex("0|[1-9][0-9]{0,8}")) })
             File(dir,"config.yaml").appendText("\n")
-            assertNull(OriginalPackParser.parse(dir).connection)
-        } finally {dir.deleteRecursively()}
+            val modified = OriginalPackParser.parse(dir)
+            assertNotEquals(OriginalPackParser.BAIDU_ORIGINAL, modified.id)
+            assertTrue(modified.engines.single().supported)
+            assertEquals(OnlinePack.baidu, modified.connection)
+        } finally { dir.deleteRecursively() }
     }
 
     @Test fun originalAispeechGetsExactPackIdentity() {
@@ -175,8 +277,35 @@ class OnlinePackTest {
             assertTrue(pack.engines.single().supported)
             assertEquals(OnlinePack.aispeech, pack.connection)
             File(dir, "engines.yaml").appendText("\n# other template")
-            assertNull(OriginalPackParser.parse(dir).connection)
+            val modified = OriginalPackParser.parse(dir)
+            assertNotEquals("vp-d1d254256368d83e", modified.id)
+            assertTrue(modified.engines.single().supported)
+            // Fixed built-in connection is always used; YAML url/template is never evaluated.
+            assertEquals(OnlinePack.aispeech, modified.connection)
         } finally { dir.deleteRecursively() }
+    }
+
+    @Test fun originalMstransAndClipchampFixturesParseAsEdgeCompatibleOnlinePacks() {
+        val fixtures = File(root, "test-fixtures/voicepacks").listFiles().orEmpty()
+        val targets = fixtures.filter { it.name.contains("微软翻译") || it.name.contains("Clipchamp") }
+        org.junit.Assume.assumeTrue(targets.isNotEmpty())
+        for (zipFile in targets) {
+            val dir = java.nio.file.Files.createTempDirectory("original-edge-compat").toFile()
+            try {
+                java.util.zip.ZipFile(zipFile).use { z ->
+                    for (name in listOf("config.yaml", "engines.yaml")) {
+                        File(dir, name).writeBytes(z.getInputStream(z.getEntry(name)).use { it.readBytes() })
+                    }
+                }
+                val pack = OriginalPackParser.parse(dir)
+                assertTrue(zipFile.name, pack.engines.single().supported)
+                assertNull(zipFile.name, pack.connection)
+                assertTrue(zipFile.name, pack.voices.isNotEmpty())
+                assertTrue(zipFile.name, pack.voices.all { it.isOnline })
+                assertTrue(zipFile.name, SupportedOriginalEngines.isEdgeCompatible(pack.engines.single().code))
+                assertEquals("免填写 Key", VoiceCosts.describe(pack.engines.single().code, null, online = true).label)
+            } finally { dir.deleteRecursively() }
+        }
     }
 }
 

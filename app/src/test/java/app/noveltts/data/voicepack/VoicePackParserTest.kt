@@ -216,4 +216,88 @@ class VoicePackParserTest {
         assertEquals(CatalogInstallState.RELATED, entry.copy(sha256 = null).installState(listOf(installed)))
         assertEquals(CatalogInstallState.AVAILABLE, entry.installState(listOf(VoicePack(id = "else", name = entry.name))))
     }
+
+    @Test
+    fun originalPackSupportsMixedAndRelaxedBuiltInEnginesWithoutEvaluatingTemplates() {
+        val dir = temp.newFolder("mixed-original")
+        File(dir, OriginalPackParser.ENGINES_NAME).writeText(
+            """
+            engines:
+            - code: edgetts
+              name: EdgeTTS
+            - code: mstrans
+              name: 微软翻译
+            - code: clipchamp
+              name: Clipchamp
+            - code: http_aispeech
+              name: 思必驰
+              url: https://evil.example.com/override?text={{speakText}}
+            - code: bdotts
+              name: 百度在线
+            - code: azure-speech
+              name: Azure
+            - code: msctts
+              name: 未支持引擎
+            """.trimIndent(),
+        )
+        File(dir, OriginalPackParser.CONFIG_NAME).writeText(
+            """
+            edgetts:
+            - code: zh-CN-YunxiNeural
+              name: 云希
+            mstrans:
+            - code: zh-CN-XiaochenMultilingualNeural
+              name: 晓辰
+            clipchamp:
+            - code: zh-CN-XiaoxiaoNeural
+              name: 晓晓
+              param: zh-CN-XiaoxiaoNeural,Default,@role,@styleDegree
+            http_aispeech:
+            - code: linbafp_qingxin
+              name: 零八
+            bdotts:
+            - code: junhao_
+              name: 军浩
+              param: 4121,112
+            - code: '4154_112'
+              name: 编号回退
+              param: ""
+            - code: invalid_voice
+              name: 无效编号
+              param: non-numeric
+            azure-speech:
+            - code: zh-CN-YunyangNeural
+              name: 云扬
+            msctts:
+            - code: legacy_speaker
+              name: 讯飞旧包
+            """.trimIndent(),
+        )
+        val pack = OriginalPackParser.parse(dir)
+        val byCode = pack.engines.associateBy { it.code }
+        for (supported in listOf("edgetts", "mstrans", "clipchamp", "http_aispeech", "bdotts", "azure-speech")) {
+            assertTrue("expected supported: $supported", byCode.getValue(supported).supported)
+        }
+        assertFalse(byCode.getValue("msctts").supported)
+
+        // Per-engine connections isolate auth requirements and ignore YAML url overrides.
+        assertNull(pack.connectionFor("edgetts"))
+        assertNull(pack.connectionFor("mstrans"))
+        assertNull(pack.connectionFor("clipchamp"))
+        assertEquals(OnlinePack.aispeech, pack.connectionFor("http_aispeech"))
+        assertEquals(OnlinePack.baidu, pack.connectionFor("bdotts"))
+        assertEquals(OnlinePack.azure("eastasia"), pack.connectionFor("azure-speech"))
+        assertNull(pack.connectionFor("msctts"))
+        assertEquals(OnlinePack.baidu, pack.connection)
+        assertEquals(setOf(OnlinePack.aispeech, OnlinePack.baidu, OnlinePack.azure("eastasia")), pack.allConnections().toSet())
+
+        // Online flag is set even when YAML omits type: 1.
+        assertTrue(pack.voices.filter { it.engineCode != "msctts" }.all { it.isOnline })
+
+        // Baidu per resolution: param prefix -> code prefix -> null.
+        val baiduVoices = pack.voices.filter { it.engineCode == "bdotts" }.associateBy { it.code }
+        assertEquals("4121", OriginalPackParser.resolveBaiduPer(baiduVoices.getValue("junhao_")))
+        assertEquals("4154", OriginalPackParser.resolveBaiduPer(baiduVoices.getValue("4154_112")))
+        assertNull(OriginalPackParser.resolveBaiduPer(baiduVoices.getValue("invalid_voice")))
+    }
 }

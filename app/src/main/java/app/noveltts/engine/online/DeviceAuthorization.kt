@@ -2,6 +2,7 @@ package app.noveltts.engine.online
 
 import app.noveltts.data.JsonInput
 import app.noveltts.data.voicepack.OnlineConnection
+import app.noveltts.data.voicepack.OnlinePack
 import app.noveltts.data.voicepack.PackInput
 import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -28,7 +29,8 @@ internal class DeviceAuthorization(private val client: OkHttpClient = onlineClie
         val result = form(c.origin + spec.devicePath, mapOf("client_id" to spec.clientId, "scope" to spec.scope))
         val uri = result.getString("verification_uri").toHttpUrl()
         val origin = c.origin.toHttpUrl()
-        require(uri.isHttps && uri.username.isEmpty() && uri.password.isEmpty() &&
+        require(OnlinePack.isAllowedOrigin(uri) && uri.scheme == origin.scheme &&
+            uri.username.isEmpty() && uri.password.isEmpty() &&
             uri.host == origin.host && uri.port == origin.port) { "验证页面必须属于已配置服务" }
         val ttl = result.getLong("expires_in")
         require(ttl in 1..86400)

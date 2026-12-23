@@ -460,7 +460,7 @@ internal fun SourceVoicesPage(
 
             if (declared.isNotEmpty()) {
                 item(key = "unlisted") {
-                    val reason = if (pack?.connection?.auth == "baidu-token") "百度音色映射待核对" else "暂未支持的音色"
+                    val reason = pack?.unlistedVoiceReason("百度音色映射待核对", "暂未支持的音色") ?: "暂未支持的音色"
                     InsetGroupedSection(title = "$reason（${declared.size}）") {
                         declared.forEachIndexed { index, v ->
                             if (index > 0) InsetDivider(startIndent = 16.dp)

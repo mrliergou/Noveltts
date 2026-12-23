@@ -10,7 +10,8 @@ object EngineHealth {
     private val current = MutableStateFlow<Map<String, EngineHealthResult>>(emptyMap())
     val state = current.asStateFlow()
     fun record(engine: String, code: Int) {
-        if (engine !in setOf("edgetts", "microsoft") || code == app.noveltts.engine.api.SynthesisError.CANCELLED) return
-        current.update { it + (engine to EngineHealthResult(code, System.currentTimeMillis())) }
+        val bucket = if (app.noveltts.data.voicepack.SupportedOriginalEngines.isEdgeCompatible(engine)) "edgetts" else engine
+        if (bucket !in setOf("edgetts", "microsoft") || code == app.noveltts.engine.api.SynthesisError.CANCELLED) return
+        current.update { it + (bucket to EngineHealthResult(code, System.currentTimeMillis())) }
     }
 }

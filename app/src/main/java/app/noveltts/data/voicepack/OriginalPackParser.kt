@@ -16,6 +16,7 @@ object OriginalPackParser {
     const val ENGINES_NAME = "engines.yaml"
 
     internal const val BAIDU_ORIGINAL = "vp-639b7e24aca392b8"
+    private val BAIDU_PER_PATTERN = Regex("0|[1-9][0-9]{0,8}")
     // Only mappings whose number AND speaker name matched the public Baidu catalog.
     internal val baiduPer = mapOf(
         "along_" to "4114", "tac_sub_m8" to "4115", "miduo" to "4103", "duxiaotai" to "4007",
@@ -23,6 +24,22 @@ object OriginalPackParser {
         "4154_112" to "4154", "4117_112" to "4117", "4105_12" to "4105", "0_111" to "0",
         "4103_112" to "4103", "20100_112" to "20100", "4132_112" to "4132", "4007_112" to "4007",
     )
+
+    internal fun connectionForEngine(engineCode: String): OnlineConnection? = when (engineCode) {
+        OnlinePack.AISPEECH -> OnlinePack.aispeech
+        OnlinePack.BAIDU -> OnlinePack.baidu
+        OnlinePack.AZURE -> OnlinePack.azure()
+        else -> null
+    }
+
+    internal fun resolveBaiduPer(voice: PackVoice): String? {
+        baiduPer[voice.code]?.let { return it }
+        val fromParam = voice.param.substringBefore(',').trim()
+        if (BAIDU_PER_PATTERN.matches(fromParam)) return fromParam
+        val fromCode = voice.code.substringBefore('_').trim()
+        if (BAIDU_PER_PATTERN.matches(fromCode)) return fromCode
+        return null
+    }
 
     fun isOriginalPack(directory: File): Boolean =
         File(directory, CONFIG_NAME).isFile && File(directory, ENGINES_NAME).isFile
@@ -56,16 +73,16 @@ object OriginalPackParser {
         val parsed = PackYaml.parse(configBytes.toString(Charsets.UTF_8), enginesBytes.toString(Charsets.UTF_8))
 
         val id = packId(configBytes, enginesBytes)
-        // This exact legacy manifest was checked against the anonymous endpoint. Its template is never evaluated.
-        val aispeech = id == "vp-d1d254256368d83e" && parsed.engines.singleOrNull()?.code == OnlinePack.AISPEECH
-        val baidu = id == BAIDU_ORIGINAL && parsed.engines.singleOrNull()?.code == OnlinePack.BAIDU
+        // Built-in online engines always bind to fixed safe connections; templates in engines.yaml are never evaluated.
         val engines = parsed.engines.map { engine ->
             PackEngine(
                 code = engine.code,
                 name = engine.name,
-                supported = engine.supported || aispeech || baidu,
+                supported = engine.supported,
             )
         }
+        val engineConnections = engines.mapNotNull { connectionForEngine(it.code) }.distinct()
+        val primaryConnection = engineConnections.firstOrNull { it.auth != "none" } ?: engineConnections.firstOrNull()
 
         val voices = parsed.voices.map { voice ->
             PackVoice(
@@ -87,7 +104,7 @@ object OriginalPackParser {
 
         return VoicePack(
             id = id,
-            connection = when { aispeech -> OnlinePack.aispeech; baidu -> OnlinePack.baidu; else -> null },
+            connection = primaryConnection,
             name = "${parsed.displayName} 语音包",
             version = "1.0.0",
             author = "原版语音包",

@@ -11,7 +11,7 @@ enum class VoicePackFormat {
 data class PackEngine(
     val code: String,
     val name: String,
-    val supported: Boolean = code == "edgetts" || code == "microsoft",
+    val supported: Boolean = SupportedOriginalEngines.isSupported(code),
 )
 
 data class PackVoice(
@@ -47,6 +47,15 @@ data class VoicePack(
     val connection: OnlineConnection? = null,
 ) {
     val isOriginal: Boolean get() = format == VoicePackFormat.ORIGINAL_YAML
+
+    fun connectionFor(engineCode: String): OnlineConnection? =
+        if (isOriginal) OriginalPackParser.connectionForEngine(engineCode) else connection
+
+    fun allConnections(): List<OnlineConnection> = if (isOriginal) {
+        engines.mapNotNull { OriginalPackParser.connectionForEngine(it.code) }.distinct()
+    } else {
+        listOfNotNull(connection)
+    }
 
     companion object {
         private val ID_PATTERN = Regex("^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")

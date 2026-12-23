@@ -7,11 +7,12 @@
 | `engineCode` | 后端 | 能否合成 |
 | --- | --- | --- |
 | `edgetts` | Edge Read Aloud（在线） | 可以，需要联网 |
-| `http_aispeech` | 思必驰样包接口（在线） | 原包 56 个发音人中有 55 个在 Android 上返回非静音 PCM，佚佚 `anonyg` 在该次测试中返回 400 |
-| `azure-speech` | Azure Speech REST（在线） | 已接入区域密钥、目录和合成，需用目标资源验收 |
-| `http-audio` | 用户指定 HTTPS 服务（在线） | 回环 HTTPS 验证目录、合成及设备码流程；每项真实服务需按权限与音频格式核对 |
+| `mstrans`、`clipchamp` | 路由至 Edge Read Aloud（在线） | 可直接导入原版双 YAML 包，按微软短名交由 Edge 后端合成；不执行包内 `extendUI` 风格脚本，个别 Edge 端点不支持的旧短名可在包内批测或隐藏 |
+| `http_aispeech` | 思必驰内置接口（在线） | 支持原版双 YAML 与 `online.yaml`，始终绑定内置安全连接、不执行包内 URL 模板；原包 56 个发音人中有 55 个在 Android 上返回非静音 PCM，佚佚 `anonyg` 在该次测试中返回 400 |
+| `azure-speech` | Azure Speech REST（在线） | 已接入区域密钥、目录和合成（原版双 YAML 默认 `eastasia`，`online.yaml` 可配区域），需用目标资源验收 |
+| `http-audio` | 用户指定声明式 HTTP(S) 服务（在线） | 公网强制 HTTPS，本机与私有局域网允许 HTTP；支持 `GET query`、`POST json`、`POST form` 与内联占位符模板 |
 | `microsoft` | 微软 Embedded Speech（离线） | 可以，需要包内带 `microsoft/<voiceCode>` 模型目录，并提供包内 `license.txt` 或全局许可证 |
-| `bdotts` | 百度短文本在线合成 | 已接入，需连接自己的百度语音合成资源与对应音库权限 |
+| `bdotts` | 百度短文本在线合成 | 支持原版双 YAML 与 `online.yaml`，原版包按映射表或 `param`/`code` 首位数字自动提取 `per`；需连接自己的百度语音合成资源与对应音库权限 |
 | `xfpeiyin`、`bdetts` 等 | — | 不支持合成；可在包详情看到声明，但音色不会注册给系统 |
 
 ## 原版双 YAML 语音包（推荐）
@@ -58,7 +59,7 @@ microsoft:
 | `name` | 否 | 显示名，缺省用 `code` |
 | `locale` | 否 | 缺省按 `code` 推断，再缺省 `zh-CN` |
 | `gender` | 否 | `1` 男，`2` 女，其他不标注 |
-| `type` | 否 | `1` 视为在线；`edgetts` 下的音色一律视为在线 |
+| `type` | 否 | `1` 视为在线；已接入的在线引擎（`edgetts`、`mstrans`、`clipchamp`、`http_aispeech`、`bdotts`、`azure-speech`）下的音色一律视为在线 |
 | `speed` / `pitch` / `volume` | 否 | 该音色的默认倍率，缺省 `1.0` |
 | `desc` / `note` / `avatar` | 否 | 描述、备注、头像，仅用于展示 |
 
@@ -77,6 +78,8 @@ engines:
 ```
 
 `type` 仅用于展示；原版 `url/header/param/extendUI` 等脚本或扩展字段不执行。解析前会先剥离 `!!org.nobody.multitts...` 等 Java 类型标签，再用 SnakeYAML `SafeConstructor` 解析为普通集合，不加载任何外部类。
+
+同一个原版双 YAML 语音包允许声明多个引擎；应用按引擎独立判定是否支持并分别解析内置连接与账号状态，未支持引擎的音色会被跳过而不影响同包内已支持引擎的正常注册与朗读。
 
 ### 离线许可证自动读取顺序
 
@@ -207,10 +210,10 @@ ZIP 根目录只放 `online.yaml`。可以使用 YAML 或 JSON 语法。包声�
 
 1. 从原清单导出引擎、code、名称、语言、合成参数和默认倍率。保留原始行，另列目标服务 ID、目录来源及核对结果。旧包的显示名可能是别名，多条记录也可能使用同一服务 ID。缺少语言时填 `und`。
 2. 对照目标服务公布的音色表或账号目录。只有编号吻合、名称冲突的行留待试听；同一个品牌下的不同服务也分别核对账号权益、语言和风格。确认目标基础音色后，可按服务 ID 去重，导出本页制包工具使用的 CSV。
-3. 核对服务如何接收正文和凭据、如何返回音频。符合下节 HTTPS 契约的服务可以直接用 `http-audio`。表单、签名、WebSocket、任务轮询或 JSON 中的 Base64 音频需要专用后端，或由作者有权使用的网关完成协议转换。
+3. 核对服务如何接收正文和凭据、如何返回音频。符合下节声明式 HTTP(S) 契约的服务（含 `GET query`、`POST json`、`POST form`、内联占位符模板及本机/局域网 HTTP）可以直接用 `http-audio`。签名、WebSocket、任务轮询或 JSON 中的 Base64 音频仍需要专用后端，或由作者有权使用的网关完成协议转换。
 4. 从旧双清单迁移到新在线格式时，用独立的 `packId` 试制，保留原包及既有角色绑定。将目标服务 ID 写入 `providerVoiceId`；对倍率和风格逐项核实，目标服务未核实时使用新包默认值并在制作记录注明。先核对清单读回，再用同一句话比较实际发音人、调参和停止重播，最后按下文顺序核对三个入口。
 
-### 接一个新的 HTTPS 服务
+### 接一个新的声明式 HTTP(S) 服务
 
 ```yaml
 connection:
@@ -227,10 +230,11 @@ connection:
     response: { format: wav }
 ```
 
-- 先用服务方公布的接口、账号和短句取得真实音频及代表性发音人 ID。POST 使用 `json`，GET 使用 `query`，均按字段编码。正文和发音人占位符必填，另可用语速、音调、音量。未映射的音量在本地处理，未映射的语速或音调由服务固定。连接只访问指定 HTTPS 来源。
+- 先用服务方公布的接口、账号和短句取得真实音频及代表性发音人 ID。`GET` 使用 `query`，`POST` 可二选一使用 `json` 或 `form`（`application/x-www-form-urlencoded`），三者互斥。字段值支持独占占位符（JSON 下 `{rate}`/`{pitch}`/`{volume}` 保留原生数字类型）或带固定前后缀的内联模板（如 `"zh-{providerVoiceId}"`、`"say:{text}"`），所有字段合计须包含 `{text}` 与 `{providerVoiceId}`，未知或未闭合花括号会被拒绝。未映射的音量在本地处理，未映射的语速或音调由服务固定。
+- 公网主机强制使用 `https://`；仅回环与私有局域网主机（`localhost`、`::1`、`127.0.0.0/8`、`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`*.local`）允许明文 `http://`，运行时复验来源且禁止协议降级。
 - 返回体直接给 PCM16 RIFF/WAV（单或双声道，8–192 kHz）或 MP3。应用将音频归一化为 24 kHz 单声道 PCM16。需要 WebSocket、签名、SDK、排队轮询或二次下载的服务应实现专用适配器，再登记 provider。
 - 目录可省略，作者可维护静态清单或 CSV。若响应直接为数组，`items` 留空；对象中嵌套的数组和字段可用点分路径。刷新通过服务签发的同一账号读取。重名通过服务 ID 区分，重复服务 ID、缺字段和非法语言会拒绝本次刷新。
-- 原版思必驰清单通过已核对的旧包 ID 识别，保留原音色 ID。2026-11-27 的 Android 验证对 56 项分别发送同一句中文，55 项得到可解码、非静音且指纹互异的音频。佚佚 `anonyg` 当次返回 400。零八另遇过 429，稍后补测恢复。制作可用清单时记录日期、服务 ID、结果与参数，遇限流暂停并单列复验。其他旧引擎分别核对服务接口与权限。
+- 原版思必驰清单按 `http_aispeech` 引擎代码直接识别并始终绑定内置连接（不求值包内 URL 模板），保留原音色 ID。Android 实测原包 56 项分别发送同一句中文，55 项得到可解码、非静音且指纹互异的音频，佚佚 `anonyg` 当次返回 400，零八遇 429 后补测恢复。制作可用清单时记录日期、服务 ID、结果与参数，遇限流暂停并单列复验。其他旧引擎分别核对服务接口与权限。
 
 ### 账号与登录
 
@@ -262,7 +266,7 @@ device:
 
 ### 百度短文本合成
 
-使用 `provider: bdotts`，按字符串填入官方发音人编号，例如度小美的 `"0"`、阿龙的 `"4114"`。示例含这两个候选，可以用同一制包命令传入自己的 CSV。已核对的 BDoTTS 原版包保留原 ID，72 条声明中有 16 条能映射至 11 个官方编号，其余在包内显示「百度发音人映射待核对」。[百度示例](../examples/online/baidu-zh.json) · [官方音色目录](https://cloud.baidu.com/doc/SPEECH/s/Rluv3uq3d)
+使用 `provider: bdotts`，按字符串填入官方发音人编号，例如度小美的 `"0"`、阿龙的 `"4114"`。示例含这两个候选，可以用同一制包命令传入自己的 CSV。原版双 YAML 的 `bdotts` 包按引擎直接识别并保留原 ID：先匹配既有发音人映射表，再依次从 `param` 首个逗号前或 `code` 首个下划线前提取数字 `per`（常见原版包 72 条声明全部可解析），仅无法提取合法数字的条目显示「发音人映射待核对」。[百度示例](../examples/online/baidu-zh.json) · [官方音色目录](https://cloud.baidu.com/doc/SPEECH/s/Rluv3uq3d)
 
 新格式包在「在线服务与制包」连接凭据，原版包使用「连接百度语音账号」。可填写自己的 Access Token，也可用已开通语音合成的应用 API Key 和 Secret Key 向百度换取令牌。应用只保存经 Keystore 加密的令牌。到期时在包卡重新连接。不同音库可能需要分别开通。502 可能来自令牌或音库额度，批测会暂停并提示核对。[百度短文本接口](https://cloud.baidu.com/doc/SPEECH/s/mlbxh7xie) · [服务错误码](https://cloud.baidu.com/doc/SPEECH/s/Zlbxew2qk)
 

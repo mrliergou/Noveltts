@@ -189,7 +189,7 @@ internal fun OnlinePackDialog(pack: VoicePack, overrides: Map<String, VoiceOverr
                 onChanged()
                 message = "已清除上次权限结果，可以重新试听"
             }) { Text("重新检查音色权限") }
-            if (connection?.catalog != null) {
+            if (!pack.isOriginal && connection?.catalog != null) {
                 TextButton(enabled = !busy && challenge == null, onClick = { runTask {
                     val (stamp, list) = withContext(Dispatchers.IO) {
                         val stamp = accounts.stamp(pack.id, connection)
