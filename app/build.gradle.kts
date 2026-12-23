@@ -12,8 +12,8 @@ android {
         minSdk = 26
         targetSdk = 35
         testInstrumentationRunner = "app.noveltts.rules.RulesProcessProbe"
-        versionCode = 29
-        versionName = "1.3.1-beta.10"
+        versionCode = 30
+        versionName = "1.3.1-beta.11"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -26,8 +26,20 @@ android {
     buildTypes {
         getByName("release") {
             isDebuggable = false
-            // RuleWire persists class names; enable shrinking only with verified keep rules.
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
+        }
+        // 与 release 共享 R8、资源收缩与原生库裁剪，仅保留可调试标志与 debug 签名，
+        // 供真机实测期无缝覆盖升级并继续通过 adb run-as 采集原始 JSONL 诊断日志。
+        create("beta") {
+            initWith(getByName("release"))
+            isDebuggable = true
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += listOf("release", "debug")
         }
     }
 
@@ -43,10 +55,25 @@ android {
             excludes += "/META-INF/*.RSA"
         }
         jniLibs {
+            // 仅保留 TTS 合成所需原生库，排除应用未使用的离线语音识别（SR）与关键词唤醒（KWS）库（约 -15.3 MB）。
+            excludes += listOf(
+                "**/libMicrosoft.CognitiveServices.Speech.extension.embedded.sr.so",
+                "**/libMicrosoft.CognitiveServices.Speech.extension.embedded.sr.runtime.so",
+                "**/libMicrosoft.CognitiveServices.Speech.extension.kws.so",
+                "**/libMicrosoft.CognitiveServices.Speech.extension.kws.ort.so",
+            )
             // 可选：自行放入微软 Embedded Speech 原生库（不可提交）时，与 AAR 同名库冲突以本地为准。
+            // 必须使用精确白名单而非 extension.*.so 通配符，避免通配 pickFirsts 将上方排除的 SR/KWS 库重新带入 APK。
             pickFirsts += listOf(
                 "**/libMicrosoft.CognitiveServices.Speech.core.so",
-                "**/libMicrosoft.CognitiveServices.Speech.extension.*.so",
+                "**/libMicrosoft.CognitiveServices.Speech.extension.audio.sys.so",
+                "**/libMicrosoft.CognitiveServices.Speech.extension.codec.so",
+                "**/libMicrosoft.CognitiveServices.Speech.extension.embedded.tts.so",
+                "**/libMicrosoft.CognitiveServices.Speech.extension.embedded.tts.runtime.so",
+                "**/libMicrosoft.CognitiveServices.Speech.extension.lu.so",
+                "**/libMicrosoft.CognitiveServices.Speech.extension.onnxruntime.so",
+                "**/libMicrosoft.CognitiveServices.Speech.extension.silk_codec.so",
+                "**/libMicrosoft.CognitiveServices.Speech.extension.telemetry.so",
                 "**/libMicrosoft.CognitiveServices.Speech.java.bindings.so",
                 "**/libc++_shared.so",
             )

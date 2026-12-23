@@ -22,14 +22,15 @@
 ./gradlew --console=plain :app:testDebugUnitTest :app:compileDebugAndroidTestKotlin
 ```
 
-- 打包应用 APK：`:app:assembleDebug`；构建仪器探针 APK：`:app:assembleDebugAndroidTest`。
+- `:app:assembleDebug` 用于日常开发。`:app:assembleBeta` 采用 debug 签名，可用 `adb run-as` 取证。`:app:assembleRelease` 生成不可调试的发布构建。beta 和 release 都启用 R8 与资源收缩，使用 `app/proguard-rules.pro`。4 个微软 SR/KWS 原生库在模块打包配置中统一排除。
+- `:app:assembleDebugAndroidTest` 生成的仪器探针配套 debug 宿主。不要直接在 R8 beta 上运行该探针，宿主裁剪 Kotlin 符号后可能触发 `NoClassDefFoundError` 或 `NoSuchMethodError`。beta 可用外部 `app.noveltts.checker/.UiProbe` 和真实朗读请求核对界面、进程及诊断。详见[瘦身验证记录](../.agents/notes/implemented/process/2026-12-20-r8-shrinking-and-native-lib-trimming.md)。
 - 定点单测：附加 `--tests <类名>`（如 `--tests app.noveltts.domain.SpeakerAttributionTest`）。
 - **离线微软音色可选原生库**：仓库不分发微软专有 `.so`，无 `app/src/main/jniLibs/` 时仍可正常编译打包并运行全部在线音源；如需微软 Embedded 离线合成，请将版本配对（`1.37.0`）的 `arm64-v8a` 原生库自行放入被忽略的 `app/src/main/jniLibs/arm64-v8a/`。
 - **签名保护与 CI**：`*.jks`、`*.keystore` 与 `signing.properties` 已加入 `.gitignore`，严禁提交；GitHub Actions（[ci.yml](../.github/workflows/ci.yml)）在 `push`（`main`）与 PR 时自动执行 `npm run verify-notes` 及 `./gradlew :app:testDebugUnitTest :app:compileDebugAndroidTestKotlin :app:assembleDebug`。
 
 ## 按改动选择回归
 
-单元测试位于 `app/src/test/java/app/noveltts/`（51 个常规套件 + 1 个显式启用的本机样本评估套件），仪器探针位于 `app/src/androidTest/java/app/noveltts/rules/`：
+单元测试位于 `app/src/test/java/app/noveltts/`（67 个常规套件 + 1 个显式启用的本机样本评估套件），仪器探针位于 `app/src/androidTest/java/app/noveltts/rules/`：
 
 | 改动领域 | 对应测试套件 |
 | --- | --- |
@@ -42,7 +43,7 @@
 | 语音包解析、包内 `license.txt` 与筛选 | `VoicePackParserTest`、`VoiceFiltersAndOverridesTest`、`VoiceCatalogTest`、`OnlinePackTest` |
 | 在线服务、MiMo 流式、本地变速与限额 | `OnlineServiceTest`、`SavedServiceKeyTest`、`OnlineUsageGuardTest`、`MimoSpeechTest`、`MimoStreamTest`、`PcmSpeedProcessorTest`、`BaiduPackCheckTest`、`OnlineHttpsTest` |
 | 多段合成、预取合并、调度重试与缓存 | `MultiSegmentSynthesizerTest`、`SynthesizerPrefetchAndBatchTest`、`BackendSchedulerAndRetryTest`、`AudioCacheTest` |
-| 系统 TTS 回调与 HTTP 转发 | `SynthesisCallbackPumpTest`、`OnlineSystemPrefetchTest`、`TtsLanguageProtocolTest`、`ForwardProtocolTest`、`ForwardServerTest`、真机探针 `AuditDeviceProbe` |
+| 系统 TTS 回调与 HTTP 转发 | `SynthesisCallbackPumpTest`、`OnlineSystemPrefetchTest`、`TtsLanguageProtocolTest`、`ForwardProtocolTest`、`ForwardServerTest`、`ForwardFreezeGuardTest`、真机探针 `AuditDeviceProbe` |
 | 备份恢复、身份边界、续读与日志脱敏 | `BackupManagerTest`、`RestoreTransactionTest`、`VoiceIdentityBoundaryTest`、`IdentityPreferencesTest`、`ReadingSnapshotTest`、`JsonInputTest`、`DiagnosticsLogTest` |
 | 页面状态、导航、主题、更新检查与 Edge | `UiStateAndNavigationTest`、`ImportConflictPresentationTest`、`ThemeTest`、`BgmVolumeTest`、`AppUpdateCheckerTest`、`EdgeGecTest`、`EdgeFramesTest` |
 

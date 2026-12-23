@@ -40,3 +40,5 @@ app/src/main/jniLibs/
 /docs/archive/
 /.ccg/
 .ace-tool/
+/.workbuddy/
+/voice-clone/
