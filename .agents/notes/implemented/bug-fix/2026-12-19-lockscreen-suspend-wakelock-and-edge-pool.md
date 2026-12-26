@@ -21,6 +21,8 @@ Status: implemented
 
 ## Existing decisions
 
+[HTTP 转发弱网恢复](2026-12-25-http-edge-weak-network-recovery.md)单独讨论免账号 Edge 仍有同音色重试机会时的新连接首帧等待与断连退避。
+
 按 `WakeLock`、`keepAwake`、`EdgeFirstFrame`、`IDLE_TTL`、`MAX_IDLE`、`nanoTime`、锁屏与连接池检索活跃笔记，当场审计结论如下：
 
 - [流式合成等待上限与转发队列过期处理](2026-12-16-streaming-timeouts-and-forward-queue.md)：**部分重叠并翻转其中两项保守选择**（此前决定暂不引入请求级默认唤醒锁并沿用复用首帧 5 秒；本文基于 2026-12-19 真机锁屏深睡证据改用有界请求级 `SynthesisWakeGuard` 与 3.5 秒复用首帧，两篇保留并互链）。

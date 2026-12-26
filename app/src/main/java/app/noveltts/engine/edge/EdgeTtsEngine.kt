@@ -39,8 +39,8 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 
-internal class EdgeFirstFrame(reused: Boolean, private val sentNanos: Long) {
-    val limitMs = if (reused) 3_500L else 10_000L
+internal class EdgeFirstFrame(reused: Boolean, private val sentNanos: Long, shortFreshLimit: Boolean = false) {
+    val limitMs = if (reused) 3_500L else if (shortFreshLimit) 6_000L else 10_000L
     fun remainingMs(now: Long) = (limitMs - TimeUnit.NANOSECONDS.toMillis(now - sentNanos)).coerceAtLeast(0)
 }
 
@@ -244,7 +244,7 @@ class EdgeTtsEngine(
                 if (!socket.send(ssmlMessage(ssml, turnId))) {
                     throw IOException("在线语音连接写入失败")
                 }
-                val firstFrame = EdgeFirstFrame(reused, ElapsedClock.nanos())
+                val firstFrame = EdgeFirstFrame(reused, ElapsedClock.nanos(), request.shortEdgeFirstFrame)
                 var streamStall: EdgeStreamStall? = null
                 request.timing.enter(if (reused) "edge-wait-reused" else "edge-wait-new")
                 while (true) {

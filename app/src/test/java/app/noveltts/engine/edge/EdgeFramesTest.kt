@@ -39,10 +39,16 @@ class EdgeFramesTest {
     @Test fun firstFrameDeadlineUsesTimeSinceSendAndConnectionType() {
         val sent = 2_000_000_000L
         val fresh = EdgeFirstFrame(false, sent)
+        val shortFresh = EdgeFirstFrame(false, sent, shortFreshLimit = true)
         val reused = EdgeFirstFrame(true, sent)
         assertEquals(1L, reused.remainingMs(sent + 3_499_999_999L))
         assertEquals(0L, reused.remainingMs(sent + 3_500_000_000L))
         assertEquals(6_500L, fresh.remainingMs(sent + 3_500_000_000L))
+        assertEquals(2_500L, shortFresh.remainingMs(sent + 3_500_000_000L))
+        assertEquals(0L, shortFresh.remainingMs(sent + 6_000_000_000L))
+        assertEquals(10_000L, fresh.limitMs)
+        assertEquals(6_000L, shortFresh.limitMs)
+        assertEquals(3_500L, reused.limitMs)
         assertEquals(0L, fresh.remainingMs(sent + 10_000_000_000L))
         assertEquals(0L, fresh.remainingMs(sent + 300_000_000_000L))
     }

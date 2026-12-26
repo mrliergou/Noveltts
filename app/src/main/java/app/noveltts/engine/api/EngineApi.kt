@@ -23,6 +23,8 @@ data class SynthesisRequest(
     val timing: app.noveltts.engine.RequestTiming = app.noveltts.engine.RequestTiming(requestId, segmentId),
     /** The foreground voice check publishes success only after inspecting the returned PCM. */
     val voiceCheck: Boolean = false,
+    /** HTTP-only recovery hint for eligible unauthenticated Edge attempts with a same-voice retry left. */
+    val shortEdgeFirstFrame: Boolean = false,
 )
 
 data class EngineRequestOptions(val edgeEndpoint: String, val timeoutSec: Int)

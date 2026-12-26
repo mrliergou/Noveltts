@@ -505,6 +505,7 @@ class MultiSegmentSynthesizer(
                 val request = buildRequest(job, planned, voice).copy(
                     prefetch = job.lookahead && index > 0,
                     preferFreshConnection = attempt > 1,
+                    shortEdgeFirstFrame = job.shouldUseShortEdgeFirstFrame(voice, attempt),
                 )
                 val attemptStarted = ElapsedClock.nanos()
                 val growing = job.incrementalDelivery && supportsIncrementalDelivery(voice)
@@ -1074,6 +1075,10 @@ class MultiSegmentSynthesizer(
         private val createdAt = ElapsedClock.nanos()
         fun elapsedMs(): Long = (ElapsedClock.nanos() - createdAt) / 1_000_000
         fun expired() = requestDeadlineNanos != null && ElapsedClock.nanos() - requestDeadlineNanos >= 0L
+        fun shouldUseShortEdgeFirstFrame(voice: VoiceDescriptor, attempt: Int): Boolean =
+            !incrementalDelivery && requestDeadlineNanos != null && !voice.requiresAccount &&
+                app.noveltts.data.voicepack.SupportedOriginalEngines.isEdgeCompatible(voice.engineCode) &&
+                retryPolicy.shouldRetry(SynthesisError.NETWORK_FAILED, attempt)
         fun limitDeadline(deadline: Long) =
             if (requestDeadlineNanos != null && deadline - requestDeadlineNanos > 0L) requestDeadlineNanos else deadline
         val cancelled = AtomicBoolean(false)

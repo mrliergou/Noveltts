@@ -952,6 +952,51 @@ class MultiSegmentSynthesizerTest {
     }
 
     @Test
+    fun httpBufferedUnauthenticatedEdgeShortensOnlyWhenSameVoiceRetryRemains() {
+        val edgeVoice = VoiceDescriptor(
+            systemName = "noveltts:p:edgetts:zh-CN-YunxiNeural",
+            packId = "p", packName = "Edge", engineCode = "edgetts",
+            voiceCode = "zh-CN-YunxiNeural", param = "zh-CN-YunxiNeural", displayName = "云希",
+            localeTag = "zh-CN", gender = 1, isOnline = true, sampleRate = 24_000,
+            defaultSpeed = 1f, defaultPitch = 1f, defaultVolume = 1f, description = "",
+            licenseRequired = false, usable = true, modelDirectory = null,
+        )
+        val shortLimits = CopyOnWriteArrayList<Boolean>()
+        val freshFlags = CopyOnWriteArrayList<Boolean>()
+        val synth = MultiSegmentSynthesizer(
+            spoolDir = temp.newFolder("http-edge-first-frame"),
+            retryPolicy = RetryPolicy(maxAttemptsPerVoice = 2, allowStandbyVoice = false),
+            silenceBetweenSegmentsMs = 0,
+            engineCall = { _, request, listener ->
+                shortLimits += request.shortEdgeFirstFrame
+                freshFlags += request.preferFreshConnection
+                if (freshFlags.size == 1) listener.onError(SynthesisError.NETWORK_FAILED, "injected")
+                else {
+                    listener.onStart(24_000, 2, 1)
+                    listener.onAudio(byteArrayOf(1, 0), 0, 2)
+                    listener.onComplete()
+                }
+                object : SynthesisHandle { override fun cancel() = Unit }
+            },
+        )
+        try {
+            val out = Recorder()
+            synth.synthesize(
+                listOf(PlannedSegment(PipelineSegment("HTTP 转发", false, edgeVoice.systemName), edgeVoice)),
+                1f, 1f, 1f, out,
+                requestDeadlineNanos = ElapsedClock.nanos() + TimeUnit.SECONDS.toNanos(30),
+                incrementalDelivery = false,
+            )
+            assertTrue(out.done.await(5, TimeUnit.SECONDS))
+            assertEquals(0, out.error)
+            assertEquals(listOf(true, false), shortLimits.toList())
+            assertEquals(listOf(false, true), freshFlags.toList())
+        } finally {
+            synth.shutdown()
+        }
+    }
+
+    @Test
     fun cancellingDuringPrefetchWaitDoesNotReportPlanThreadError() {
         val seg1Started = CountDownLatch(1)
         val seg2Entered = CountDownLatch(1)

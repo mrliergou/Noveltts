@@ -46,6 +46,8 @@ Status: implemented
 
 ## Existing decisions
 
+[HTTP 转发弱网恢复](../bug-fix/2026-12-25-http-edge-weak-network-recovery.md)单独讨论免账号 Edge 仍有同音色重试机会时的新连接首帧等待与断连退避。
+
 - **部分重叠并互链**：[减少在线短段请求与系统 TTS 等待](2026-12-04-online-speech-latency.md)。该篇「缓存的定位」一节当时暂缓账号在线音色持久缓存并预留了隔离维度与安全要求；本篇承接并落实该契约，并已同步更新该篇现状说明。
 - **部分重叠并互链**：[通用在线语音包流式加速管线与协议边界](2026-12-09-unified-online-streaming-pipeline.md)。沿用其 `Prepared.Growing` 增量流式交付与完成后写缓存路径，扩展 `isCacheable` 覆盖面并补齐读取鉴权门禁，已同步更新该篇表述。
 - **部分重叠并互链**：[在线服务多 Key 调度、安全容错与额度隔离](2026-12-13-online-service-key-rotation.md)。直接复用其游标无关的 `OnlineAccounts.servicePoolStamp`，避免 `ROUND_ROBIN` 轮询导致缓存频繁击穿。

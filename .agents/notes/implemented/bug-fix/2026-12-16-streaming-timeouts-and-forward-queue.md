@@ -21,6 +21,8 @@ Status: implemented
 
 ## Existing decisions
 
+[HTTP 转发弱网恢复](2026-12-25-http-edge-weak-network-recovery.md)单独讨论免账号 Edge 仍有同音色重试机会时的新连接首帧等待与断连退避。
+
 [锁屏防挂起与 Edge 连接池收敛](2026-12-19-lockscreen-suspend-wakelock-and-edge-pool.md)基于后续一加真机锁屏深睡样本，补充请求级有界 `PARTIAL_WAKE_LOCK`、全链路 `CLOCK_BOOTTIME` 计时并将 Edge 复用首帧收紧至 3.5 秒。
 
 活跃笔记按流式等待、复用首帧、暂存超时、HTTP 排队和冻结检索。[现场排查](../testing/2026-12-16-http-and-system-tts-stall-investigation.md)保留历史实验证据，[Edge 流式合成](../architecture/2026-12-09-edge-streaming-and-rules-ipc-cache.md)保留连接池与解码约定，[服务并发修复](2026-12-11-codebase-audit-reliability-and-hotpath-fixes.md)保留异常终态释放。三者部分重叠并互链。既有提案和否决项没有同类超时决定，无需归档。
