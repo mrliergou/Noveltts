@@ -157,7 +157,7 @@ flowchart TD
 | 普通偏好 / 续读 / 正文 / 筛选 | `noveltts`、`noveltts.reading`、`noveltts.text`、`noveltts.voice.filters` | 大字段分文件防抖写；`ReadingWriteQueue` 保序提交 |
 | 诊断日志 | `files/diagnostics/` | 每日脱敏 JSONL，跨日期按总字节数淘汰最旧分片，默认 2 MiB。单片为总容量的 1/16，基础最多 256 KiB，详细最多 1 MiB。实时窗口按写入顺序发布，日志页倒序展示，磁盘历史按快照每页 500 条匹配记录 |
 
-详细模式下，接收、取消、超时和关键计时独立于普通日志的每秒额度。系统 TTS 区分首次音频和首次正文交付，HTTP 区分首块合成音频与完整响应写出。Edge 记录进程内连接序号、年龄及淘汰原因。指标边界见[停声诊断](../.agents/notes/implemented/bug-fix/2026-12-17-playback-diagnostic-timeline.md)。
+详细模式下，接收、取消、超时和关键计时独立于普通日志的每秒额度。系统 TTS 区分首次音频和首次正文交付，并记录 `PlaybackForegroundService` 启动、保温调度/复用/到期、停止请求与实际释放锁；HTTP 区分首块合成音频、完整响应写出、监听启停、当前阶段和 `response-bytes-written`；Edge 记录进程内连接序号、年龄、淘汰原因及首批 PCM 后 `edge-resume-start/success/fail/cache-skip`。指标边界见[停声诊断](../.agents/notes/implemented/bug-fix/2026-12-17-playback-diagnostic-timeline.md)与[关键观测点决策](../.agents/notes/implemented/bug-fix/2026-12-26-edge-resume-fgs-and-forwarding-observability.md)。
 
 ### 配置兼容与恢复细节
 

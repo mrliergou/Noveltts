@@ -18,7 +18,7 @@ Status: implemented
 - [SynthesisCallbackPump.kt](../../../../app/src/main/java/app/noveltts/service/SynthesisCallbackPump.kt) 按预缓冲字节位置区分音效、段间静音和正文。平台接受包含首个正文字节的数据块后记录 `system-first-speech`。保留首次任意音频 `system-first-delivery` 及最长平台写入耗时。平台先停止后拒收只记首次停止。在线引擎取消按信息记录，超时和合成故障仍保留告警。
 - [MultiSegmentSynthesizer.kt](../../../../app/src/main/java/app/noveltts/engine/MultiSegmentSynthesizer.kt) 对成功写入暂存的 PCM 统计累计字节、相邻写入最大间隔及末块到终态的时间。等待首块超时可见零字节。超时的预算、迟到量、锁等待与结束耗时优先于阶段列表，避免详情截断。日志页兼容带 `limit` 的超时事件，导出保留原始字段。
 - [EdgeTtsEngine.kt](../../../../app/src/main/java/app/noveltts/engine/edge/EdgeTtsEngine.kt) 只写进程内序号、连接状态和时间，避免记录端点或认证信息。`open` 为单调时钟建连耗时，`preSend` 为 HTTP 升级请求发出前的总时间，`upgrade` 计到收到响应头。墙钟异常时略去后两项。连接年龄和关闭原因可与下一次新连接配对。保留 25 秒空闲、240 秒寿命和归还时的 5 秒余量。
-- [TtsHttpHandler.kt](../../../../app/src/main/java/app/noveltts/forward/TtsHttpHandler.kt) 将通过鉴权的合成请求、首块 PCM、完整响应写出和错误分开记录。只有写出音频并刷新成功才记录成功事件。HTTP 连接关闭本身无法证明调用方收到音频。
+- [TtsHttpHandler.kt](../../../../app/src/main/java/app/noveltts/forward/TtsHttpHandler.kt) 将通过鉴权的合成请求、首块 PCM、完整响应写出和错误分开记录。只有写出音频并刷新成功才记录成功事件。HTTP 连接关闭本身无法证明调用方收到音频。普通异常日志带请求 ID 与阶段（读取、解析、合成、音频响应写回），从而可把 Broken pipe 等断连和同请求的首块合成事件关联。
 
 ## Alternatives considered
 

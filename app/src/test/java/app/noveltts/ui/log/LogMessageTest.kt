@@ -28,4 +28,26 @@ class LogMessageTest {
         assertEquals("请求 abc · segment:0:0 · MiMo 合成已取消 · 耗时 676 ms", cancelled.displayMessage())
         assertEquals("其他事件", event.copy(message = "其他事件").displayMessage())
     }
+
+    @Test
+    fun resumeAndPlaybackKeyEventsHaveChineseLabelsAndKeepRawMessage() {
+        val cases = listOf(
+            Triple(Category.ENGINE, "请求 abc · segment:0:0 · edge-resume-start", "请求 abc · segment:0:0 · Edge 续传开始"),
+            Triple(Category.ENGINE, "请求 abc · segment:0:0 · edge-resume-success", "请求 abc · segment:0:0 · Edge 续传成功"),
+            Triple(Category.ENGINE, "请求 abc · segment:0:0 · edge-resume-fail", "请求 abc · segment:0:0 · Edge 续传失败"),
+            Triple(Category.ENGINE, "请求 abc · segment:0:0 · edge-resume-cache-skip", "请求 abc · segment:0:0 · Edge 续传跳过缓存"),
+            Triple(Category.SPEECH, "playback-service-start", "播放服务启动"),
+            Triple(Category.SPEECH, "playback-warm-schedule", "播放服务进入保温"),
+            Triple(Category.SPEECH, "playback-warm-reuse", "播放服务保温复用"),
+            Triple(Category.SPEECH, "playback-warm-expire", "播放服务保温到期"),
+            Triple(Category.SPEECH, "playback-restart-pending", "播放服务等待重启"),
+            Triple(Category.SPEECH, "playback-stop-requested", "播放服务请求停止"),
+            Triple(Category.SPEECH, "playback-stop-release-locks", "播放服务停止并释放锁"),
+        )
+        cases.forEach { (category, raw, expected) ->
+            val event = LogEntry(1L, Level.INFO, category, raw, "attempt=2")
+            assertEquals(expected, event.displayMessage())
+            assertEquals(raw, event.message)
+        }
+    }
 }

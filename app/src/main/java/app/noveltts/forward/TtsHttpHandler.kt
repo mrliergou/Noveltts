@@ -56,6 +56,8 @@ internal class TtsHttpHandler(
     fun handle(input: InputStream, output: OutputStream, context: ForwardRequestContext = ForwardRequestContext(),
         loopbackPeer: Boolean = false) {
         val requestInput = context.guardInput(input)
+        context.setStage("read-request")
+        val responseProgress = ResponseWriteProgress()
         try {
             val snapshot = config()
             val token = snapshot.token
@@ -82,7 +84,7 @@ internal class TtsHttpHandler(
                 "/tts" -> {
                     requireAuthorized(token, headers, query)
                     DiagnosticsLog.key(Category.ENGINE, "HTTP 请求 ${context.id} 收到合成请求", "elapsed=${context.elapsedMs()}ms")
-                    handleTts(output, request.method, requestInput, headers, query, context)
+                    handleTts(output, request.method, requestInput, headers, query, context, responseProgress)
                 }
                 "/legado", "/legado/import" -> {
                     requireMethod(request.method, "GET")
@@ -102,10 +104,12 @@ internal class TtsHttpHandler(
                 else -> throw ForwardHttpException(404, "not_found", "未知路径：${target.path}")
             }
         } catch (error: ForwardHttpException) {
-            DiagnosticsLog.key(Category.ENGINE, "HTTP 请求 ${context.id} 处理失败", "status=${error.status} code=${error.code}")
+            DiagnosticsLog.key(Category.ENGINE, "HTTP 请求 ${context.id} 处理失败",
+                "stage=${context.currentStage}${responseProgress.detailSuffix()} status=${error.status} code=${error.code}")
             writeJsonError(output, error.status, error.code, error.message.orEmpty(), error.allow)
         } catch (error: Exception) {
-            DiagnosticsLog.warn(Category.ENGINE, "HTTP 转发请求处理失败", error.message?.take(200))
+            DiagnosticsLog.key(Category.ENGINE, "HTTP 请求 ${context.id} 处理失败",
+                "stage=${context.currentStage}${responseProgress.detailSuffix()} error=${error.javaClass.simpleName} · ${error.message?.take(160).orEmpty()}")
             writeJsonError(output, 500, "internal_error", "服务内部错误")
         }
     }
@@ -150,7 +154,9 @@ internal class TtsHttpHandler(
         headers: Map<String, String>,
         query: Map<String, String>,
         context: ForwardRequestContext,
+        responseProgress: ResponseWriteProgress,
     ) {
+        context.setStage("parse-tts-request")
         val params = when (method) {
             "POST" -> {
                 val body = ForwardProtocol.readBody(input, headers)
@@ -160,18 +166,30 @@ internal class TtsHttpHandler(
             "GET" -> ForwardProtocol.parseTtsQuery(query)
             else -> throw ForwardHttpException(405, "method_not_allowed", "/tts 只支持 GET 与 POST", allow = "GET, POST")
         }
+        context.setStage("synthesize")
         context.beginSynthesis()
         val audio = backend.synthesize(params.voice, params.text, params.rate, params.pitch, params.volume, context)
         context.ensureActive()
+        context.setStage("write-audio-response")
         val header = "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\n" +
             "Content-Length: ${PcmAudio.wavTotalBytes(audio.pcm.size)}\r\nCache-Control: no-store\r\n" +
             "Content-Disposition: inline; filename=\"tts.wav\"\r\nConnection: close\r\n\r\n"
-        output.write(header.toByteArray(Charsets.US_ASCII))
-        output.write(PcmAudio.wavHeader(audio.pcm.size, audio.sampleRateHz))
-        output.write(audio.pcm)
-        output.flush()
+        val headerBytes = header.toByteArray(Charsets.US_ASCII)
+        val wavHeader = PcmAudio.wavHeader(audio.pcm.size, audio.sampleRateHz)
+        responseProgress.begin(headerBytes.size.toLong() + wavHeader.size + audio.pcm.size)
+        writeCounted(output, headerBytes, responseProgress)
+        writeCounted(output, wavHeader, responseProgress)
+        writeCounted(output, audio.pcm, responseProgress)
         DiagnosticsLog.key(Category.ENGINE, "HTTP 请求 ${context.id} 已写出音频响应",
             "status=200 bytes=${audio.pcm.size} elapsed=${context.elapsedMs()}ms")
+    }
+
+    private fun writeCounted(output: OutputStream, bytes: ByteArray, progress: ResponseWriteProgress) {
+        if (bytes.isEmpty()) return
+        output.write(bytes, 0, bytes.size)
+        // Production wraps the socket in BufferedOutputStream; flush before recording so buffered bytes are not counted as sent.
+        output.flush()
+        progress.record(bytes.size)
     }
 
     private fun requireAuthorized(expected: String, headers: Map<String, String>, query: Map<String, String>) {
@@ -233,6 +251,25 @@ internal class TtsHttpHandler(
         output.write(header.toByteArray(Charsets.US_ASCII))
         if (body.isNotEmpty()) output.write(body)
         output.flush()
+    }
+
+    private class ResponseWriteProgress {
+        var writtenBytes: Long = 0L
+            private set
+        var totalBytes: Long = 0L
+            private set
+
+        fun begin(total: Long) {
+            writtenBytes = 0L
+            totalBytes = total
+        }
+
+        fun record(bytes: Int) {
+            writtenBytes += bytes
+        }
+
+        fun detailSuffix(): String = if (totalBytes == 0L) "" else
+            " response-bytes-written=$writtenBytes response-bytes-total=$totalBytes"
     }
 
     private fun reasonPhrase(status: Int): String = when (status) {

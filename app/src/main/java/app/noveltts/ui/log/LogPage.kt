@@ -140,12 +140,34 @@ private data class LogFilter(val level: LevelFilter, val category: Category?) {
     }
 }
 
+private fun eventDisplayName(event: String): String? = when (event) {
+    "edge-resume-start" -> "Edge 续传开始"
+    "edge-resume-success" -> "Edge 续传成功"
+    "edge-resume-fail" -> "Edge 续传失败"
+    "edge-resume-cache-skip" -> "Edge 续传跳过缓存"
+    "playback-service-start" -> "播放服务启动"
+    "playback-warm-schedule" -> "播放服务进入保温"
+    "playback-warm-reuse" -> "播放服务保温复用"
+    "playback-warm-expire" -> "播放服务保温到期"
+    "playback-restart-pending" -> "播放服务等待重启"
+    "playback-stop-requested" -> "播放服务请求停止"
+    "playback-stop-release-locks" -> "播放服务停止并释放锁"
+    else -> null
+}
+
 /** 保留导出的原始阶段名，界面上补充用户能直接判断的等待阶段与耗时。 */
 internal fun LogEntry.displayMessage(): String {
+    val stage = message.substringBefore(" · limit=")
+    val event = stage.substringAfterLast(" · ")
+    eventDisplayName(event)?.let { label ->
+        val elapsed = detail?.substringAfter("elapsed=", "")?.substringBefore("ms")?.toLongOrNull()
+        val prefix = stage.removeSuffix(event).removeSuffix(" · ").removeSuffix(" · null")
+        val text = if (prefix.isBlank()) label else "$prefix · $label"
+        return text + (elapsed?.let { " · 耗时 $it ms" } ?: "")
+    }
     if (category != Category.ENGINE) return message
     if (message == "edge-close") return "Edge 连接关闭"
-    val stage = message.substringBefore(" · limit=")
-    val label = when (stage.substringAfterLast(" · ")) {
+    val label = when (event) {
         "system-first-delivery" -> "首次向系统交付音频"
         "system-first-speech" -> "首次向系统交付正文语音"
         "pcm-progress" -> "语音数据写入统计"

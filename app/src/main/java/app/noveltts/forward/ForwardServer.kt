@@ -103,13 +103,13 @@ class ForwardServer(
     fun start(config: ForwardConfig): Boolean = synchronized(lock) {
         lastError = config.validationError()
         if (lastError != null) return@synchronized false
-        if (!config.enabled) { stopLocked(); return@synchronized false }
+        if (!config.enabled) { stopLocked("配置已关闭"); return@synchronized false }
         if (isRunning && runningConfig?.host == config.host && runningConfig?.port == config.port) {
             if (config != runningConfig) ForwardController.legadoImports.invalidate()
             runningConfig = config
             return@synchronized true
         }
-        stopLocked()
+        stopLocked("重新配置监听")
         var prepared: ServerSocket? = null
         try {
             prepared = ServerSocket().apply { reuseAddress = true; bind(InetSocketAddress(config.host, config.port)) }
@@ -130,26 +130,28 @@ class ForwardServer(
             socket = bound
             queue = pool
             runningConfig = config
-            acceptThread = Thread({ acceptLoop(bound, pool, handler, deadlines) }, "noveltts-http-accept").apply { isDaemon = true; start() }
-            DiagnosticsLog.info(Category.ENGINE, "HTTP 转发已启动：${config.host}:${config.port}")
+            acceptThread = Thread({ acceptLoop(bound, pool, handler, deadlines, config) }, "noveltts-http-accept").apply { isDaemon = true; start() }
+            DiagnosticsLog.key(Category.ENGINE, "HTTP 转发已启动：${config.host}:${config.port}")
             true
         } catch (error: Exception) {
             prepared?.close()
             lastError = if (error is java.net.BindException) "启动失败：端口 ${config.port} 已被占用"
             else "监听启动失败：${error.message ?: "请检查监听地址与端口"}"
-            stopLocked()
+            stopLocked("启动失败")
             DiagnosticsLog.error(Category.ENGINE, lastError.orEmpty())
             false
         }
     }
-    fun stop() = synchronized(lock) { stopLocked() }
+    fun stop() = synchronized(lock) { stopLocked("服务停止") }
     fun shutdown() {
-        stop()
+        synchronized(lock) { stopLocked("服务销毁") }
         val backend = synchronized(lock) { engineBackend.also { engineBackend = null } }
         backend?.shutdown()
     }
-    private fun stopLocked() {
+    private fun stopLocked(reason: String) {
         val activeSocket = socket
+        val stoppedConfig = runningConfig
+        val wasListening = activeSocket != null && !activeSocket.isClosed
         ForwardController.legadoImports.invalidate()
         socket = null
         activeSocket?.close()
@@ -164,10 +166,15 @@ class ForwardServer(
         queue = null
         requestDeadlines?.shutdownNow()
         requestDeadlines = null
+        if (wasListening && stoppedConfig != null) {
+            DiagnosticsLog.key(Category.ENGINE, "HTTP 转发停止监听",
+                "host=${stoppedConfig.host} · port=${stoppedConfig.port} · reason=$reason")
+        }
     }
     private fun acceptLoop(bound: ServerSocket, pool: ForwardRequestQueue, handler: TtsHttpHandler,
-        deadlines: ScheduledThreadPoolExecutor) {
+        deadlines: ScheduledThreadPoolExecutor, config: ForwardConfig) {
         var failures = 0
+        var selfStopReason: String? = null
         try {
             while (!bound.isClosed) {
                 val client = try { bound.accept().also { failures = 0 } } catch (error: IOException) {
@@ -175,10 +182,12 @@ class ForwardServer(
                     lastError = "HTTP 接收连接失败：${error.message ?: "网络连接中断"}"
                     DiagnosticsLog.warn(Category.ENGINE, lastError.orEmpty())
                     if (++failures >= 3) {
+                        selfStopReason = "接收连接失败"
                         runCatching { bound.close() }
                         return
                     }
                     try { Thread.sleep(100L * failures) } catch (_: InterruptedException) {
+                        selfStopReason = "监听线程中断"
                         Thread.currentThread().interrupt()
                         return
                     }
@@ -195,6 +204,7 @@ class ForwardServer(
                     clients.remove(client)
                     context.finish()
                     client.close()
+                    selfStopReason = "请求调度已停止"
                     return
                 }
                 if (!pool.execute { try { serve(client, handler, context) } finally { deadline.cancel(false) } }) {
@@ -209,6 +219,8 @@ class ForwardServer(
         } finally {
             if (socket === bound) {
                 runCatching { bound.close() }
+                DiagnosticsLog.key(Category.ENGINE, "HTTP 转发停止监听",
+                    "host=${config.host} · port=${config.port} · reason=${selfStopReason ?: "监听循环结束"}")
                 onServerStopped?.invoke()
             }
         }

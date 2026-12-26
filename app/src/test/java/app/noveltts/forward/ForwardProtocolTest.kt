@@ -5,8 +5,10 @@ import app.noveltts.data.config.RulesImport
 import app.noveltts.data.voicepack.VoiceDescriptor
 import app.noveltts.data.voicepack.VoicePackCatalog
 import app.noveltts.engine.DiagnosticsLog
+import app.noveltts.engine.api.PcmAudio
 import app.noveltts.engine.api.SynthesisError
 import app.noveltts.engine.api.SynthesisHandle
+import java.io.BufferedOutputStream
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.net.InetAddress
@@ -88,6 +90,7 @@ class ForwardProtocolTest {
         val output = ByteArrayOutputStream()
         handler.handle(input(request), output, ctx)
         assertTrue(output.toString("UTF-8").startsWith("HTTP/1.1 200"))
+        assertEquals("write-audio-response", ctx.currentStage)
         val entries = DiagnosticsLog.entries().filter { it.message.contains(ctx.id) }
         assertEquals(3, entries.size)
         assertTrue(entries.none { it.toString().contains("private-body") })
@@ -98,6 +101,92 @@ class ForwardProtocolTest {
         val errors = DiagnosticsLog.entries().filter { it.message.contains(invalid.id) }
         assertTrue(errors.any { it.message.endsWith("处理失败") })
         assertFalse(errors.any { it.message.endsWith("已写出音频响应") })
+    }
+
+    @Test
+    fun responseWriteFailureKeepsRequestIdStageAndWrittenBytes() {
+        val pcm = byteArrayOf(1, 0)
+        val fake = object : ForwardSynthesisBackend {
+            override fun voices() = emptyList<VoiceDescriptor>()
+            override fun synthesize(voiceId: String?, text: String, rate: Float, pitch: Float, volume: Float,
+                context: ForwardRequestContext) = ForwardAudio(24_000, pcm)
+        }
+        val request = "GET /tts?text=hello HTTP/1.1\r\nHost: 127.0.0.1:1233\r\n\r\n"
+        val responseHeader = "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\n" +
+            "Content-Length: ${PcmAudio.wavTotalBytes(pcm.size)}\r\nCache-Control: no-store\r\n" +
+            "Content-Disposition: inline; filename=\"tts.wav\"\r\nConnection: close\r\n\r\n"
+        val headerBytes = responseHeader.toByteArray(Charsets.US_ASCII)
+        val wavHeader = PcmAudio.wavHeader(pcm.size, 24_000)
+        val expectedTotal = headerBytes.size + wavHeader.size + pcm.size
+        for (failAtWrite in 1..3) {
+            val ctx = ForwardRequestContext()
+            val underlying = object : ByteArrayOutputStream() {
+                private var writes = 0
+                private var broken = false
+                var writtenBeforeFailure = 0L
+                    private set
+                override fun write(bytes: ByteArray, offset: Int, length: Int) {
+                    if (broken || ++writes == failAtWrite) {
+                        broken = true
+                        throw java.io.IOException("Broken pipe")
+                    }
+                    super.write(bytes, offset, length)
+                    writtenBeforeFailure += length
+                }
+            }
+            val output = BufferedOutputStream(underlying)
+            TtsHttpHandler(fake) { ForwardConfig() }.handle(input(request), output, ctx)
+            val expectedWritten = when (failAtWrite) {
+                1 -> 0L
+                2 -> headerBytes.size.toLong()
+                else -> (headerBytes.size + wavHeader.size).toLong()
+            }
+            assertEquals(expectedWritten, underlying.writtenBeforeFailure)
+            val failure = DiagnosticsLog.entries().last { it.message == "HTTP 请求 ${ctx.id} 处理失败" }
+            assertEquals(
+                "stage=write-audio-response response-bytes-written=$expectedWritten " +
+                    "response-bytes-total=$expectedTotal error=IOException · Broken pipe",
+                failure.detail,
+            )
+            assertEquals("write-audio-response", ctx.currentStage)
+        }
+    }
+
+    @Test
+    fun bufferedFlushFailureDoesNotCountUnflushedShortResponse() {
+        val pcm = byteArrayOf(1, 0)
+        val fake = object : ForwardSynthesisBackend {
+            override fun voices() = emptyList<VoiceDescriptor>()
+            override fun synthesize(voiceId: String?, text: String, rate: Float, pitch: Float, volume: Float,
+                context: ForwardRequestContext) = ForwardAudio(24_000, pcm)
+        }
+        val request = "GET /tts?text=hello HTTP/1.1\r\nHost: 127.0.0.1:1233\r\n\r\n"
+        val responseHeader = "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\n" +
+            "Content-Length: ${PcmAudio.wavTotalBytes(pcm.size)}\r\nCache-Control: no-store\r\n" +
+            "Content-Disposition: inline; filename=\"tts.wav\"\r\nConnection: close\r\n\r\n"
+        val headerBytes = responseHeader.toByteArray(Charsets.US_ASCII)
+        val wavHeader = PcmAudio.wavHeader(pcm.size, 24_000)
+        val expectedTotal = headerBytes.size + wavHeader.size + pcm.size
+        for (failAtFlush in 1..2) {
+            val ctx = ForwardRequestContext()
+            val underlying = object : ByteArrayOutputStream() {
+                private var flushes = 0
+                override fun flush() {
+                    if (++flushes == failAtFlush) throw java.io.IOException("Broken pipe")
+                }
+            }
+            val output = BufferedOutputStream(underlying)
+            TtsHttpHandler(fake) { ForwardConfig() }.handle(input(request), output, ctx)
+            // The component whose flush failed is not counted; only previously flushed components are included.
+            val expectedWritten = if (failAtFlush == 1) 0L else headerBytes.size.toLong()
+            val failure = DiagnosticsLog.entries().last { it.message == "HTTP 请求 ${ctx.id} 处理失败" }
+            assertEquals(
+                "stage=write-audio-response response-bytes-written=$expectedWritten " +
+                    "response-bytes-total=$expectedTotal error=IOException · Broken pipe",
+                failure.detail,
+            )
+            assertEquals("write-audio-response", ctx.currentStage)
+        }
     }
 
     @Test
@@ -161,6 +250,7 @@ class ForwardProtocolTest {
                 listener.accept().use { server ->
                     server.soTimeout = 50
                     val ctx = ForwardRequestContext()
+                    ctx.setStage("synthesize")
                     val cancellations = AtomicInteger()
                     ctx.attach(object : SynthesisHandle { override fun cancel() { cancellations.incrementAndGet() } })
                     val exec = Executors.newSingleThreadExecutor()
@@ -171,6 +261,8 @@ class ForwardProtocolTest {
                         watching.get(2, TimeUnit.SECONDS)
                         assertEquals(1, cancellations.get())
                         assertEquals(499, error { ctx.ensureActive() }.status)
+                        val terminated = DiagnosticsLog.entries().last { it.message == "HTTP 请求 ${ctx.id} 终止" }
+                        assertTrue(terminated.detail.orEmpty().contains("stage=synthesize"))
                     } finally {
                         ctx.finish(); exec.shutdownNow()
                     }

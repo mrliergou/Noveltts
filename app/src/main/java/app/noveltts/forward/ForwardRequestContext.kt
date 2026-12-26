@@ -24,8 +24,14 @@ internal class ForwardRequestContext(
     private val handle = AtomicReference<SynthesisHandle?>()
     private val completed = AtomicBoolean()
     private val started = AtomicBoolean()
+    @Volatile var currentStage: String = "read-request"
+        private set
     var onSynthesisStart: () -> Unit = {}
     val isFinished: Boolean get() = completed.get() || failure.get() != null
+
+    fun setStage(stage: String) {
+        currentStage = stage
+    }
 
     /** Check elapsed time even while a peer keeps sending data below the socket idle timeout. */
     fun guardInput(input: InputStream): InputStream = object : InputStream() {
@@ -56,7 +62,8 @@ internal class ForwardRequestContext(
         if (completed.get()) return
         if (failure.compareAndSet(null, ForwardHttpException(status, code, message))) {
             runCatching { handle.getAndSet(null)?.cancel() }
-            DiagnosticsLog.key(Category.ENGINE, "HTTP 请求 $id 终止", "reason=$code · status=$status · elapsed=${elapsedMs()}ms")
+            DiagnosticsLog.key(Category.ENGINE, "HTTP 请求 $id 终止",
+                "stage=$currentStage · reason=$code · status=$status · elapsed=${elapsedMs()}ms")
         }
     }
     fun finish() { completed.set(true); handle.set(null) }
