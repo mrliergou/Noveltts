@@ -15,7 +15,7 @@ Status: implemented
 
 ### 1. 规则仓库内容指纹缓存与 `:rules` 长连接快照复用
 
-- `RulesRepository`（`roles.json`、`replacements.json`、`gender-hints.json`）与 `BookRolesRepository`（`book-roles.json`）在配置锁内按 `(规范路径, 长度, 修改时间, CRC32)` 缓存已归一化的不可变对象，任何写入、还原、回滚或外部改写立即失效并重读，避免同毫秒等长覆写脏读。
+- `RulesRepository`（`roles.json`、`replacements.json`、`gender-hints.json`）与 `BookRolesRepository`（`book-roles.json`）在配置锁内缓存已归一化的不可变对象：距上次修改满 2 秒且 `(长度, 修改时间, fileKey)` 不变时直接零读取命中，2 秒安全窗口内或元信息变化时退回完整字节 + `CRC32` 比对，任何写入、还原、回滚或同毫秒等长外部改写均立即失效并重读（演进见[热路径配置与缓存降耗及转发服务事件驱动改造](2026-12-25-hotpath-io-cache-and-forward-power-optimization.md)）。
 - `RulesProcessClient` 在 `gate` 锁保护下复用已绑定的 `:rules` `ServiceConnection` 与 `workerPid`，空闲 60 秒后自动解绑；超时、线程中断或 Binder 死亡仍严格遵守「先 `unbindService` 再 `Process.killProcess` 并等待进程退出」的原隔离边界，绝不回落主进程执行用户正则。
 - 当正常规划请求（`validation == null`）的替换规则与分组引用未变且目标为同一 `workerPid` 时，客户端仅携带 `cachedReplacementsKey` 与 `useCachedReplacements=true`，跳过序列化整份替换表；`:rules` 内由 `CompiledReplacements` 缓存筛选分组、校验结论与编译后的 `java.util.regex.Pattern`。若 worker 重启或返回 `RuleRuntime.REPLACEMENTS_CACHE_MISS`，客户端在剩余截止时间内自动重发完整规则一次。
 

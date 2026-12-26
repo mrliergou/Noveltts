@@ -47,6 +47,7 @@ Status: implemented
 - **部分重叠并互链**：[背景音乐独立播放与关闭转发联动](../feature/2026-12-15-independent-background-music.md)。严格保持独立背景音乐的播放控制、通知文案与联动关闭语义不变，静音保活仅在独立音乐未播放时按需激活。
 - **协同实施并互链**：[认证在线音色受控持久缓存](../architecture/2026-12-19-authenticated-online-audio-cache.md)。同批落地解决付费在线重复请求缓存去重；HTTP 转发层暂不额外引入独立 Singleflight 状态机。
 - **后续延伸并互链**：[Edge 建连握手短超时与冷启动 HTTP 转发优先就绪](2026-12-23-edge-handshake-timeout-and-forward-cold-start.md)。基于 2026-12-23 一加复测暴露的两项缺口，补齐 Edge 建连握手 10 秒短超时，并将冷启动 HTTP 转发拉起前置到配置锁外执行。
+- **后续复盘与降耗并互链**：[beta.12–13 真机长测复盘与高耗电分项审计](../testing/2026-12-25-beta13-soak-and-battery-power-audit.md)（量化静音保活的 71.2% Android 音频双记账口径现象）及 [热路径配置与缓存降耗及转发服务事件驱动改造](../architecture/2026-12-25-hotpath-io-cache-and-forward-power-optimization.md)（将静音保活与转发服务驱动从 1 秒轮询升级为事件驱动与精确单次定时）。
 
 ## Alternatives considered
 

@@ -26,23 +26,33 @@ data class AddIgnoredNameResult(
 class BookRolesRepository(private val directory: File) {
     constructor(context: Context) : this(File(context.applicationContext.filesDir, "config"))
     private val file get() = File(directory, FILE)
+    private val cacheKey: String by lazy { File(directory.canonicalFile, FILE).path }
     fun files(): List<File> = listOf(file, File(directory, "$FILE.bak"))
     fun readBackup(): BookLibrary = synchronized(CONFIGURATION_LOCK) { read(File(directory, "$FILE.bak")) }
 
     fun load(): BookLibrary = synchronized(CONFIGURATION_LOCK) {
         val target = file
-        val key = target.canonicalPath
-        if (!target.exists()) {
+        val key = cacheKey
+        val meta = ConfigFileMeta.inspect(target)
+        if (meta == null) {
             bookCache.remove(key)
             BookLibrary()
         } else try {
-            val bytes = target.inputStream().use { PackInput.readBytes(it, BookLibraryJson.MAX_BYTES.toLong()) }
-            val stamp = BookFileStamp(bytes.size, target.lastModified(), CRC32().apply { update(bytes) }.value)
+            val now = System.currentTimeMillis()
             val cached = bookCache[key]
-            if (cached != null && cached.stamp == stamp) return@synchronized cached.value
+            if (cached != null && cached.meta == meta && meta.isRacyClean(now, cached.verifiedAtMillis)) {
+                return@synchronized cached.value
+            }
+            val bytes = target.inputStream().use { PackInput.readBytes(it, BookLibraryJson.MAX_BYTES.toLong()) }
+            val freshMeta = ConfigFileMeta.inspect(target) ?: ConfigFileMeta(bytes.size.toLong(), target.lastModified(), meta.fileKey)
+            val stamp = BookFileStamp(bytes.size, freshMeta.lastModifiedMillis, CRC32().apply { update(bytes) }.value)
+            if (cached != null && cached.stamp == stamp) {
+                bookCache[key] = cached.copy(meta = freshMeta, verifiedAtMillis = now)
+                return@synchronized cached.value
+            }
             val decoded = BookLibraryJson.decode(bytes.toString(Charsets.UTF_8))
             if (bookCache.size >= MAX_CACHE_ENTRIES) bookCache.clear()
-            bookCache[key] = CachedBooks(stamp, decoded)
+            bookCache[key] = CachedBooks(freshMeta, stamp, now, decoded)
             decoded
         } catch (error: Exception) {
             bookCache.remove(key)
@@ -343,22 +353,29 @@ class BookRolesRepository(private val directory: File) {
     private fun write(library: BookLibrary, backupCurrent: Boolean = true): BookLibrary {
         val next = library.copy(revision = revision())
         val text = BookLibraryJson.encode(next)
-        val key = file.canonicalPath
+        val key = cacheKey
         bookCache.remove(key)
         AtomicFiles.writeText(
             target = file,
             text = text,
             backupFile = if (backupCurrent) File(directory, "$FILE.bak") else null,
         )
-        val bytes = text.toByteArray(Charsets.UTF_8)
-        if (file.exists()) {
-            bookCache[key] = CachedBooks(BookFileStamp(bytes.size, file.lastModified(), CRC32().apply { update(bytes) }.value), next)
+        val meta = ConfigFileMeta.inspect(file)
+        if (meta != null) {
+            val bytes = text.toByteArray(Charsets.UTF_8)
+            val stamp = BookFileStamp(bytes.size, meta.lastModifiedMillis, CRC32().apply { update(bytes) }.value)
+            bookCache[key] = CachedBooks(meta, stamp, System.currentTimeMillis(), next)
         }
         return next
     }
 
     private data class BookFileStamp(val length: Int, val lastModified: Long, val crc32: Long)
-    private data class CachedBooks(val stamp: BookFileStamp, val value: BookLibrary)
+    private data class CachedBooks(
+        val meta: ConfigFileMeta,
+        val stamp: BookFileStamp,
+        val verifiedAtMillis: Long,
+        val value: BookLibrary,
+    )
 
     companion object {
         const val FILE = "book-roles.json"

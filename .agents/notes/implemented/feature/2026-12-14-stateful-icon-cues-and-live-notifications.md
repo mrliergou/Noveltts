@@ -45,7 +45,7 @@ Status: implemented
 - **应用内朗读（原生 `MediaStyle` 媒体卡片）**：[PlaybackAudioPolicy.kt](../../../../app/src/main/java/app/noveltts/audio/PlaybackAudioPolicy.kt) 暴露既有 `MediaSession.Token` 并新增 `updateMetadata`（仅写入角色·音色与规则/段数进度，绝不写入小说正文）；[AppPlaybackController.kt](../../../../app/src/main/java/app/noveltts/ui/AppPlaybackController.kt) 在启动、选声、切段与待合成时更新 `PlaybackSession.Lease`，由 `PlaybackForegroundService` 以 `Notification.MediaStyle` 呈现当前台词并提供「上一段 / 暂停或继续 / 下一段 / 停止」。
 - **系统 TTS 朗读（跟句卡片 + 一键纠错）**：[NovelTtsService.kt](../../../../app/src/main/java/app/noveltts/service/NovelTtsService.kt) 通过 `MultiSegmentSynthesizer` 的 `onProgress` / `onPlayback.onVoiceSelected` 持续上报说话人、音色、句子与临时回落；绝不使用 `MediaStyle`、绝不触碰外部阅读器音频焦点，采用 `Notification.BigTextStyle` 并提供「角色规则」（经 `MainActivity` `open=books` 直达当前配音规则页）与「停止」。
 - **HTTP 语音转发**。[ForwardServer.kt](../../../../app/src/main/java/app/noveltts/forward/ForwardServer.kt) 追踪角色、音色、台词与最近活跃时间。通知显示合成状态、并发与排队数，静置 `120 s` 后清除上次角色。默认提供「角色规则」与「停止转发」。[独立播放](2026-12-15-independent-background-music.md)期间共享通知，提供音乐暂停、继续与结束操作，转发运行时保留停止转发。
-- **节流防抖与锁屏隐私**：两处服务均采用 `NotificationThrottle(380 ms)` 在已启动的前台服务上通过 `NotificationManager.notify` + `setOnlyAlertOnce(true)` 合并刷新，并对展示文本做空白规整与长度截断（折叠 `48` 字 / 展开 `140` 字）；所有通知统一采用 `Notification.VISIBILITY_PRIVATE` + 不含正文台词的 `publicVersion`，不新增冗余设置开关。
+- **节流防抖与锁屏隐私**：应用内与系统 TTS 通知采用 `NotificationThrottle(380 ms)`，HTTP 转发通知收敛至 `NotificationThrottle(1_500 ms)` 并在灭屏期间抑制非关键的纯台词滚动刷新、亮屏时立即补刷（详见[热路径配置与缓存降耗及转发服务事件驱动改造](../architecture/2026-12-25-hotpath-io-cache-and-forward-power-optimization.md)）；两处服务均在已启动的前台服务上通过 `NotificationManager.notify` + `setOnlyAlertOnce(true)` 合并刷新，并对展示文本做空白规整与长度截断（折叠 `48` 字 / 展开 `140` 字）；所有通知统一采用 `Notification.VISIBILITY_PRIVATE` + 不含正文台词的 `publicVersion`，不新增冗余设置开关。
 
 ## 历史决策审计与关联
 

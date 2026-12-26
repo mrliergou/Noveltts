@@ -37,6 +37,7 @@ NovelTTS 已可直接导入 MultiTTS 原版双 YAML 在线语音包，但原版�
   - 243/243 全部可合成（224 个 `tts.other.BV*_streaming` 返回 24 kHz 单声道 PCM16 WAV，19 个传统音色返回 `ID3` 头 MP3）；其中 `tts.other.BV019_streaming` 服务端要求 `language=en`（传 `zh` 返回 `status_code=400`），已在新格式派生包 `on-huoshan-all` r1 中修正为 `en-US`；
   - 边界实测：1,008 字 WAV 返回 16.30 MB JSON（逼近 16 MiB 上限），2,016 字返回 HTTP 200 + `status_code=400`，确认 300 字分段必要。
 - **JVM 回归**：运行 `:app:testDebugUnitTest`，覆盖 [HuoshanSpeechTest](../../../../app/src/test/java/app/noveltts/engine/online/HuoshanSpeechTest.kt)（扩展头与 `EdgeGec.CHROMIUM_MAJOR_VERSION` 联动、300 字句末切分与代理对保护、WAV/ID3-MP3/裸帧 MP3 解码、400/429/1001 错误映射）、[OnlineHttpsTest](../../../../app/src/test/java/app/noveltts/engine/online/OnlineHttpsTest.kt)（TLS 下 WAV、MP3、长文本两段增量流式提前起播及畸形 JSON 报错）与 [OnlinePackTest](../../../../app/src/test/java/app/noveltts/engine/online/OnlinePackTest.kt)（新格式导出与原版 243 音色包解析）。
+- **真机实测（一加 PJX110 / Android 17 / `1.3.1-beta.13 (32)` & `beta.14 (33)`，2026-12-24–25）**：安装 `on-huoshan-all` r1（243 音色）后完成 8 笔应用内试听与 18 笔真实 HTTP 转发连续听书（`女中年-芙蕾雅 · huoshan`），0 报错、0 警告，25/25 正常完成（1 笔试听切音色取消），耗时 P50 `3,189 ms`（min `646 ms` / max `9,031 ms`）；2026-12-25 在 `beta.14 (33)` 补测 WAV 音色 `tts.other.BV003_streaming`（`200` / `170,204 B` WAV / `2,188 ms`）与传统 MP3 音色 `zh_female_qingxin`（`200` / `162,476 B` WAV / `1,384 ms`，真机 `MediaCodec` 流式解码闭环通过）；完整记录见[beta.12–13 真机长测复盘与高耗电分项审计](../testing/2026-12-25-beta13-soak-and-battery-power-audit.md)。超 300 字长段分段续播待日常听书继续观察。
 
 ## Consequences
 

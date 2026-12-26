@@ -42,6 +42,13 @@ internal class FreezeGuardGate(
         return nowMs - activeAt < idleTimeoutMs
     }
 
+    /** 返回距离自动停轨的剩余毫秒数；当前未持有静音轨时返回 null，避免空闲期无效唤醒。 */
+    fun remainingIdleMs(nowMs: Long): Long? {
+        if (!holdingAudio) return null
+        val activeAt = lastActivityMs ?: return 0L
+        return (idleTimeoutMs - (nowMs - activeAt)).coerceAtLeast(0L)
+    }
+
     /**
      * 推进状态机并返回本次是否需要切换静音轨：
      * - `+1`：从未持有进入持有（启动静音轨并补齐 MEDIA_PLAYBACK 前台类型）
@@ -141,6 +148,10 @@ internal class ForwardFreezeGuard(
     private var active = false
 
     val isActive: Boolean get() = active
+
+    fun remainingIdleMs(nowMs: Long): Long? = synchronized(lock) {
+        gate.remainingIdleMs(nowMs)
+    }
 
     fun onRequestActivity(
         enabled: Boolean,

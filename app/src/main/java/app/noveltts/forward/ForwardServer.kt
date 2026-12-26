@@ -54,6 +54,7 @@ class ForwardServer(
     context: Context,
     private val onActivityChanged: (() -> Unit)? = null,
     private val onSynthesisActivity: (() -> Unit)? = null,
+    private val onServerStopped: (() -> Unit)? = null,
 ) {
     private val app = context.applicationContext
     private val settings = SettingsStore(app)
@@ -148,9 +149,10 @@ class ForwardServer(
         backend?.shutdown()
     }
     private fun stopLocked() {
+        val activeSocket = socket
         ForwardController.legadoImports.invalidate()
-        socket?.close()
         socket = null
+        activeSocket?.close()
         acceptThread = null
         runningConfig = null
         clients.forEach { (client, context) ->
@@ -166,41 +168,55 @@ class ForwardServer(
     private fun acceptLoop(bound: ServerSocket, pool: ForwardRequestQueue, handler: TtsHttpHandler,
         deadlines: ScheduledThreadPoolExecutor) {
         var failures = 0
-        while (!bound.isClosed) {
-            val client = try { bound.accept().also { failures = 0 } } catch (error: IOException) {
-                if (bound.isClosed) return
-                lastError = "HTTP 接收连接失败：${error.message ?: "网络连接中断"}"
-                DiagnosticsLog.warn(Category.ENGINE, lastError.orEmpty())
-                if (++failures >= 3) { runCatching { bound.close() }; return }
-                try { Thread.sleep(100L * failures) } catch (_: InterruptedException) { Thread.currentThread().interrupt(); return }
-                continue
+        try {
+            while (!bound.isClosed) {
+                val client = try { bound.accept().also { failures = 0 } } catch (error: IOException) {
+                    if (bound.isClosed) return
+                    lastError = "HTTP 接收连接失败：${error.message ?: "网络连接中断"}"
+                    DiagnosticsLog.warn(Category.ENGINE, lastError.orEmpty())
+                    if (++failures >= 3) {
+                        runCatching { bound.close() }
+                        return
+                    }
+                    try { Thread.sleep(100L * failures) } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        return
+                    }
+                    continue
+                }
+                val timeoutMs = settings.requestTimeoutSec.coerceIn(10, 180) * 1000L
+                val context = ForwardRequestContext(timeoutMs)
+                clients[client] = context
+                // A socket close also interrupts a blocked read/write; SO_TIMEOUT only limits idle reads.
+                val deadline = try { deadlines.schedule({
+                    context.cancel("请求读取、等待或合成超时", 504, "request_timeout")
+                    runCatching { client.close() }
+                }, timeoutMs, TimeUnit.MILLISECONDS) } catch (_: RejectedExecutionException) {
+                    clients.remove(client)
+                    context.finish()
+                    client.close()
+                    return
+                }
+                if (!pool.execute { try { serve(client, handler, context) } finally { deadline.cancel(false) } }) {
+                    DiagnosticsLog.key(Category.ENGINE, "HTTP 请求 ${context.id} 排队失败", "status=503")
+                    runCatching { client.getOutputStream().write("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nRetry-After: 1\r\nConnection: close\r\n\r\n".toByteArray()) }
+                    clients.remove(client)
+                    context.finish()
+                    client.close()
+                    deadline.cancel(false)
+                }
             }
-            val timeoutMs = settings.requestTimeoutSec.coerceIn(10, 180) * 1000L
-            val context = ForwardRequestContext(timeoutMs)
-            clients[client] = context
-            // A socket close also interrupts a blocked read/write; SO_TIMEOUT only limits idle reads.
-            val deadline = try { deadlines.schedule({
-                context.cancel("请求读取、等待或合成超时", 504, "request_timeout")
-                runCatching { client.close() }
-            }, timeoutMs, TimeUnit.MILLISECONDS) } catch (_: RejectedExecutionException) {
-                clients.remove(client)
-                context.finish()
-                client.close()
-                return
-            }
-            if (!pool.execute { try { serve(client, handler, context) } finally { deadline.cancel(false) } }) {
-                DiagnosticsLog.key(Category.ENGINE, "HTTP 请求 ${context.id} 排队失败", "status=503")
-                runCatching { client.getOutputStream().write("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nRetry-After: 1\r\nConnection: close\r\n\r\n".toByteArray()) }
-                clients.remove(client)
-                context.finish()
-                client.close()
-                deadline.cancel(false)
+        } finally {
+            if (socket === bound) {
+                runCatching { bound.close() }
+                onServerStopped?.invoke()
             }
         }
     }
     private fun serve(client: Socket, handler: TtsHttpHandler, context: ForwardRequestContext) {
         val start = ElapsedClock.nanos()
         val wake = SynthesisWakeGuard.acquire(app)
+        onActivityChanged?.invoke()
         try {
             DiagnosticsLog.key(Category.ENGINE, "HTTP 请求 ${context.id} 开始处理", "queue-ms=${context.elapsedMs()}")
             client.soTimeout = 15_000

@@ -262,4 +262,27 @@ class RulesRepositoryTest {
         val afterExternalEdit = cacheRepo.loadReplacements()
         assertEquals("ccc", afterExternalEdit.items.single().replaceWith)
     }
+
+    @Test
+    fun racyCleanMetaShortCircuitsStableFilesAndStillInvalidatesOnEdit() {
+        val meta = ConfigFileMeta(size = 128L, lastModifiedMillis = 10_000L, fileKey = "ino-1")
+        assertFalse(meta.isRacyClean(nowMillis = 11_999L, verifiedAtMillis = 12_000L))
+        assertFalse(meta.isRacyClean(nowMillis = 15_000L, verifiedAtMillis = 11_999L))
+        assertFalse(meta.isRacyClean(nowMillis = 9_000L, verifiedAtMillis = 15_000L))
+        assertTrue(meta.isRacyClean(nowMillis = 12_000L, verifiedAtMillis = 12_000L))
+
+        val dir = temp.newFolder("racy-clean")
+        val repo = RulesRepository(dir)
+        repo.saveReplacements(RuleSet(items = listOf(ReplacementRule(id = "r1", name = "n1", find = "foo", replaceWith = "bar"))))
+        val repFile = File(dir, "replacements.json")
+        assertTrue(repFile.setLastModified(System.currentTimeMillis() - 10_000L))
+
+        val loaded1 = repo.loadReplacements()
+        val loaded2 = repo.loadReplacements()
+        assertTrue(loaded1 === loaded2)
+
+        repFile.writeText(repFile.readText().replace("bar", "baz"))
+        val reloaded = repo.loadReplacements()
+        assertEquals("baz", reloaded.items.single().replaceWith)
+    }
 }

@@ -322,6 +322,7 @@ class SettingsStore(context: Context) {
         }
         set(value) = synchronized(CONFIGURATION_LOCK) {
             preferences.edit().putBoolean(KEY_FORWARD_FREEZE_GUARD, value).apply()
+            app.noveltts.forward.ForwardController.notifyFreezeGuardChanged()
         }
 
     /** 转发端口（1024-65535），默认 8080。 */
@@ -447,6 +448,9 @@ class SettingsStore(context: Context) {
         }
         if (replace || KEY_PACK_SPEED_MULTIPLIER in values || KEY_ONLINE_SERVICE_SPEED_MULTIPLIER in values) {
             app.noveltts.data.voicepack.VoicePackEvents.invalidate()
+        }
+        if (replace || KEY_FORWARD_FREEZE_GUARD in values) {
+            app.noveltts.forward.ForwardController.notifyFreezeGuardChanged()
         }
         if ("keepAwake" in values && app.noveltts.service.PlaybackSession.activeCount() > 0)
             runCatching { appContext.startForegroundService(android.content.Intent(appContext, app.noveltts.service.PlaybackForegroundService::class.java)) }

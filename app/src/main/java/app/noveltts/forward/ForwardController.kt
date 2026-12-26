@@ -31,7 +31,10 @@ object ForwardController {
     private val commands = ConcurrentHashMap<String, Command>()
     private val mutableState = MutableStateFlow(ForwardRuntimeState())
     val state = mutableState.asStateFlow()
+    private val mutableFreezeGuardRevision = MutableStateFlow(0L)
+    internal val freezeGuardRevision = mutableFreezeGuardRevision.asStateFlow()
     fun publish(value: ForwardRuntimeState) { mutableState.value = value }
+    internal fun notifyFreezeGuardChanged() { mutableFreezeGuardRevision.value += 1L }
     internal fun take(id: String?): Command? = id?.let { commands.remove(it) }
     fun configured(context: Context): ForwardConfig = SettingsStore(context).let { store -> store.withConfigurationLock {
         ForwardConfig(store.forwardEnabled, store.forwardBind, store.forwardPort, store.forwardToken)

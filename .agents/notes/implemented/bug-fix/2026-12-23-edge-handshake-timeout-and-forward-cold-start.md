@@ -48,6 +48,7 @@ Status: implemented
 
 - **定向单测**（[EdgeFramesTest.kt](../../../../app/src/test/java/app/noveltts/engine/edge/EdgeFramesTest.kt)）：验证 `EdgeConnectionPolicy.HANDSHAKE_TIMEOUT_MS == 10_000L` 及 `handshakeWaitMs` 在剩余预算大于、等于、小于 10 秒以及归零/负数边界下的钳位结果。
 - **全量 JVM 回归与测试编译**：在改动后运行 `.\\gradlew.bat --console=plain :app:testDebugUnitTest :app:compileDebugAndroidTestKotlin` 与 `npm run verify-notes`，确认全量单测与笔记门禁通过。
+- **真机实测闭环（`1.3.1-beta.12 (31)` & `1.3.1-beta.13 (32)`，一加 PJX110 / Android 17，2026-12-24–25）**：连续三轮 HTTP 转发长测（110.3 min + 113.7 min + 100.4 min，累计 3,090 笔 `200`）中，Edge 新建握手最大分别为 `7,056 ms` 与 `5,486 ms`（0 次 ≥10 s 长尾），冷启动监听优先就绪正常、0 次冻结与 `late-ms`；详测见[beta.12–13 真机长测复盘与高耗电分项审计](../testing/2026-12-25-beta13-soak-and-battery-power-audit.md)。
 
 ## Consequences
 

@@ -54,6 +54,7 @@ Status: implemented
 - **部分重叠并互链**：[跨来源统一音色整理与试听状态机](2026-12-13-unified-voice-curation-across-sources.md)。保留 `!voice.draftPreview` 不入缓存约束，并明确 `voiceCheck` 绕过缓存。
 - **部分重叠并互链**：[1.4.0 独立引擎扩展体系与现成语音包适配](../../rejected/architecture/2026-12-16-independent-engine-adapters.md)（已否决；独立引擎扩展与离线方向不再推进）。以连接与参数指纹定义协议无关的 `cacheRevisionFor`，为后续按需新增的在线适配器（路线图 D-01）提供统一缓存契约。
 - **协同实施并互链**：[HTTP 转发防冻结静音保活、Edge 中途停顿恢复与连接池槽位回调](../bug-fix/2026-12-20-forward-freeze-protection-and-edge-stall-recovery.md)。同批落地解决一加 PJX110 实测中 HTTP 转发 71 对重复请求里的 16 对付费 MiMo 重复合成。
+- **底层驱逐优化并互链**：[热路径配置与缓存降耗及转发服务事件驱动改造](2026-12-25-hotpath-io-cache-and-forward-power-optimization.md)。为 `AudioCache` 引入 85% 低水位批量驱逐与 5 分钟常规重扫周期，消除满载态每写必全目录扫描。
 
 ## Alternatives considered
 

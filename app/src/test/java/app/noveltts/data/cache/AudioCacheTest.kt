@@ -98,4 +98,47 @@ class AudioCacheTest {
         writer.abortWrite(pending)
         assertFalse(pending.exists())
     }
+
+    @Test
+    fun batchEvictsToLowWatermarkAndAvoidsRescanUntilLimitOrInterval() {
+        var clock = 1_000L
+        val watermarkDir = temp.newFolder("watermark-cache")
+        val managed = AudioCache(watermarkDir, maxBytes = 1_000L, nowMillis = { clock })
+
+        fun writeEntry(key: String, bytes: Int, modified: Long): File {
+            val tmp = managed.beginWrite(key)
+            tmp.writeBytes(ByteArray(bytes) { it.toByte() })
+            assertTrue(managed.commitWrite(tmp, key))
+            return File(watermarkDir, "$key.pcm").also { assertTrue(it.setLastModified(modified)) }
+        }
+
+        // 写入 5 个 220 B 文件（1,100 B > 1,000 B），一次驱逐至 85% 低水位（850 B），应删除最老的 2 个文件保留 660 B
+        val f1 = writeEntry("f1", 220, 1_000L)
+        val f2 = writeEntry("f2", 220, 2_000L)
+        val f3 = writeEntry("f3", 220, 3_000L)
+        val f4 = writeEntry("f4", 220, 4_000L)
+        val f5 = writeEntry("f5", 220, 5_000L)
+        managed.evictIfNeeded(force = false)
+        assertFalse(f1.exists())
+        assertFalse(f2.exists())
+        assertTrue(f3.exists() && f4.exists() && f5.exists())
+        assertEquals(660L, managed.totalBytes())
+
+        // 在 5 分钟内再写入 1 个 200 B 文件（累计估算 860 B <= 1,000 B），应命中内存短路而不扫描目录
+        clock += 60_000L
+        val externalProbe = File(watermarkDir, "external.pcm").apply {
+            writeBytes(ByteArray(500))
+            assertTrue(setLastModified(500L))
+        }
+        val f6 = writeEntry("f6", 200, 6_000L)
+        managed.evictIfNeeded(force = false)
+        assertTrue("未超限且未满 5 分钟重扫间隔时不应全目录扫描", externalProbe.exists())
+        assertTrue(f6.exists())
+
+        // 满 5 分钟重扫间隔后，应重新扫描并将外部写入纳入超限批量清理
+        clock += AudioCache.RESCAN_INTERVAL_MILLIS
+        managed.evictIfNeeded(force = false)
+        assertFalse(externalProbe.exists())
+        assertTrue(managed.totalBytes() <= AudioCache.evictionTargetBytes(1_000L))
+    }
 }

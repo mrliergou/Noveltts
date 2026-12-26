@@ -15,6 +15,7 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.zip.CRC32
 
 /** 规则文件损坏、版本过新或无法写入。调用方不得把它当作「空配置」继续保存。 */
@@ -26,6 +27,35 @@ internal val CONFIGURATION_LOCK = Any()
 internal fun <T> configurationLazy(initializer: () -> T): Lazy<T> = lazy(CONFIGURATION_LOCK, initializer)
 
 /**
+ * 配置文件轻量化元信息（单次 stat 读取大小、mtime 与 inode/fileKey）。
+ *
+ * 采用 racy-clean 双重时间窗判定：仅当文件上次修改距当前和距上次内容验证均满 [RACY_WINDOW_MILLIS]
+ * 时，才允许跳过整文件读取与 CRC32；处于 2 秒窗口内或发生时钟回拨时自动退回字节级 CRC32 校验，
+ * 既消除热路径重复全文件读取，又保留对同毫秒等长覆写的即时失效保证。
+ */
+internal data class ConfigFileMeta(
+    val size: Long,
+    val lastModifiedMillis: Long,
+    val fileKey: Any?,
+) {
+    fun isRacyClean(nowMillis: Long, verifiedAtMillis: Long): Boolean =
+        nowMillis - lastModifiedMillis >= RACY_WINDOW_MILLIS &&
+            verifiedAtMillis - lastModifiedMillis >= RACY_WINDOW_MILLIS
+
+    companion object {
+        const val RACY_WINDOW_MILLIS = 2_000L
+
+        fun inspect(file: File): ConfigFileMeta? = try {
+            val attrs = Files.readAttributes(file.toPath(), BasicFileAttributes::class.java)
+            if (!attrs.isRegularFile) null
+            else ConfigFileMeta(attrs.size(), attrs.lastModifiedTime().toMillis(), attrs.fileKey())
+        } catch (_: Exception) {
+            if (!file.isFile) null else ConfigFileMeta(file.length(), file.lastModified(), null)
+        }
+    }
+}
+
+/**
  * 角色与替换规则的 JSON 仓库（schema v2：`{schema, groups, items}`）。
  *
  * - 不兼容的旧 schema 拒绝覆盖，损坏的文件复制为 `.corrupt` 后抛出 [RulesStoreException]，原文件不动；
@@ -34,8 +64,11 @@ internal fun <T> configurationLazy(initializer: () -> T): Lazy<T> = lazy(CONFIGU
 class RulesRepository(private val directory: File) {
     constructor(context: Context) : this(File(context.applicationContext.filesDir, "config"))
 
+    private val canonicalDir: File
+
     init {
         directory.mkdirs()
+        canonicalDir = directory.canonicalFile
     }
 
     fun loadRoles(): RuleSet<RoleRule> = synchronized(LOCK) {
@@ -326,10 +359,16 @@ class RulesRepository(private val directory: File) {
         decode: (String) -> T,
     ): T {
         val target = File(directory, name)
-        val key = target.canonicalPath
-        if (!target.isFile) {
+        val key = File(canonicalDir, name).path
+        val meta = ConfigFileMeta.inspect(target)
+        if (meta == null) {
             cache.remove(key)
             return empty
+        }
+        val now = System.currentTimeMillis()
+        val cached = cache[key]
+        if (cached != null && cached.meta == meta && meta.isRacyClean(now, cached.verifiedAtMillis)) {
+            return cached.value
         }
         val bytes = try {
             target.readBytes()
@@ -337,9 +376,12 @@ class RulesRepository(private val directory: File) {
             cache.remove(key)
             preserveCorrupt(target, error)
         }
-        val stamp = FileStamp.of(target.lastModified(), bytes)
-        val cached = cache[key]
-        if (cached != null && cached.stamp == stamp) return cached.value
+        val freshMeta = ConfigFileMeta.inspect(target) ?: ConfigFileMeta(bytes.size.toLong(), target.lastModified(), meta.fileKey)
+        val stamp = FileStamp.of(freshMeta, bytes)
+        if (cached != null && cached.stamp == stamp) {
+            cache[key] = cached.copy(meta = freshMeta, verifiedAtMillis = now)
+            return cached.value
+        }
         val parsed = try {
             decode(bytes.toString(Charsets.UTF_8))
         } catch (error: Exception) {
@@ -347,12 +389,12 @@ class RulesRepository(private val directory: File) {
             throw error
         }
         if (cache.size >= MAX_CACHE_ENTRIES) cache.clear()
-        cache[key] = CachedFile(stamp, parsed)
+        cache[key] = CachedFile(freshMeta, stamp, now, parsed)
         return parsed
     }
 
     private fun invalidateCache(name: String) {
-        val key = File(directory, name).canonicalPath
+        val key = File(canonicalDir, name).path
         when (name) {
             ROLES_FILE -> rolesCache.remove(key)
             REPLACEMENTS_FILE -> replacementsCache.remove(key)
@@ -403,9 +445,13 @@ class RulesRepository(private val directory: File) {
                 text = text,
                 backupFile = File(directory, "$name.bak"),
             )
-            if (cache != null && value != null && target.isFile) {
-                val bytes = text.toByteArray(Charsets.UTF_8)
-                cache[target.canonicalPath] = CachedFile(FileStamp.of(target.lastModified(), bytes), value)
+            if (cache != null && value != null) {
+                val meta = ConfigFileMeta.inspect(target)
+                if (meta != null) {
+                    val bytes = text.toByteArray(Charsets.UTF_8)
+                    val stamp = FileStamp.of(meta, bytes)
+                    cache[File(canonicalDir, name).path] = CachedFile(meta, stamp, System.currentTimeMillis(), value)
+                }
             }
         } catch (error: Exception) {
             throw RulesStoreException("无法保存 $name：${error.message}", error)
@@ -414,14 +460,19 @@ class RulesRepository(private val directory: File) {
 
     private data class FileStamp(val length: Int, val lastModified: Long, val crc32: Long) {
         companion object {
-            fun of(lastModified: Long, bytes: ByteArray): FileStamp {
+            fun of(meta: ConfigFileMeta, bytes: ByteArray): FileStamp {
                 val crc = CRC32().apply { update(bytes) }.value
-                return FileStamp(bytes.size, lastModified, crc)
+                return FileStamp(bytes.size, meta.lastModifiedMillis, crc)
             }
         }
     }
 
-    private data class CachedFile<T>(val stamp: FileStamp, val value: T)
+    private data class CachedFile<T>(
+        val meta: ConfigFileMeta,
+        val stamp: FileStamp,
+        val verifiedAtMillis: Long,
+        val value: T,
+    )
 
     private companion object {
         /** 应用进程与系统 TTS 服务可能同时触发迁移/写入，按进程全局串行化。 */

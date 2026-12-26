@@ -97,8 +97,10 @@ class AudioCache(
         val files = cacheFiles().map { EvictionEntry(it, it.length(), it.lastModified()) }
         var bytes = files.sumOf { it.bytes }
         if (bytes > limit) {
+            // 超过上限时批量清理至 85% 低水位，为后续写入留出缓冲空间，避免满载态每写必全扫。
+            val target = evictionTargetBytes(limit)
             for (entry in files.sortedWith(compareBy({ it.modified }, { it.file.name }))) {
-                if (bytes <= limit) break
+                if (bytes <= target) break
                 if (ActiveAudioFiles.deleteIfIdle(entry.file)) bytes -= entry.bytes
             }
         }
@@ -124,7 +126,12 @@ class AudioCache(
 
     companion object {
         const val DIR_NAME = "audiocache"
-        private const val RESCAN_INTERVAL_MILLIS = 30_000L
+        internal const val RESCAN_INTERVAL_MILLIS = 5 * 60_000L
+        internal const val EVICT_TARGET_PERCENT = 85L
+        internal fun evictionTargetBytes(limit: Long): Long {
+            val safe = limit.coerceAtLeast(0L)
+            return (safe / 100L) * EVICT_TARGET_PERCENT + ((safe % 100L) * EVICT_TARGET_PERCENT) / 100L
+        }
         private data class TrimState(var bytes: Long? = null, var scannedAt: Long? = null)
         private data class EvictionEntry(val file: File, val bytes: Long, val modified: Long)
         private val trimStates = mutableMapOf<String, TrimState>()

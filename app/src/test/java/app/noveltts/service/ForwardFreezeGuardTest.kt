@@ -106,5 +106,26 @@ class ForwardFreezeGuardTest {
         guard.shutdown()
         assertFalse(guard.isActive)
         assertFalse(driver.running)
+        assertEquals(null, guard.remainingIdleMs(3_000L))
+    }
+
+    @Test
+    fun remainingIdleMsTracksExactDeadlineAndClearsWhenInactive() {
+        val driver = FakeDriver()
+        val guard = ForwardFreezeGuard(driver = driver, idleTimeoutMs = 300_000L)
+        assertEquals(null, guard.remainingIdleMs(0L))
+
+        guard.onRequestActivity(enabled = true, forwardRunning = true, independentMusicPlaying = false, nowMs = 10_000L)
+        assertEquals(300_000L, guard.remainingIdleMs(10_000L))
+        assertEquals(200_000L, guard.remainingIdleMs(110_000L))
+
+        // 新请求顺延 5 分钟截止线
+        guard.onRequestActivity(enabled = true, forwardRunning = true, independentMusicPlaying = false, nowMs = 200_000L)
+        assertEquals(300_000L, guard.remainingIdleMs(200_000L))
+        assertEquals(0L, guard.remainingIdleMs(500_000L))
+
+        // 到期 sync 停轨后返回 null，空闲期不再调度定时唤醒
+        guard.sync(enabled = true, forwardRunning = true, independentMusicPlaying = false, nowMs = 500_000L)
+        assertEquals(null, guard.remainingIdleMs(500_000L))
     }
 }

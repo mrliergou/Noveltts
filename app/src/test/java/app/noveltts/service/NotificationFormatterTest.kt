@@ -171,4 +171,52 @@ class NotificationFormatterTest {
         throttle.reset()
         assertEquals(0L, throttle.delayBeforeEmit(nowMs = 1_390L))
     }
+
+    @Test
+    fun screenOffSuppressionAndIdleClearDelayFollowForwardPowerContract() {
+        // 灭屏且已有首帧通知时，抑制非关键台词滚动刷新；亮屏或 immediate 强制刷新始终放行
+        assertTrue(shouldSkipScreenOffForwardNotification(interactive = false, immediate = false, hasRendered = true))
+        assertFalse(shouldSkipScreenOffForwardNotification(interactive = false, immediate = false, hasRendered = false))
+        assertFalse(shouldSkipScreenOffForwardNotification(interactive = false, immediate = true, hasRendered = true))
+        assertFalse(shouldSkipScreenOffForwardNotification(interactive = true, immediate = false, hasRendered = true))
+
+        val base = 1_000_000L
+        assertEquals(
+            90_000L,
+            forwardIdleClearDelayMs(
+                running = true,
+                activeRequests = 0,
+                queuedRequests = 0,
+                lastActiveAtMs = base,
+                nowMs = base + 30_000L,
+            ),
+        )
+        assertNull(
+            forwardIdleClearDelayMs(
+                running = true,
+                activeRequests = 1,
+                queuedRequests = 0,
+                lastActiveAtMs = base,
+                nowMs = base + 30_000L,
+            ),
+        )
+        assertNull(
+            forwardIdleClearDelayMs(
+                running = true,
+                activeRequests = 0,
+                queuedRequests = 0,
+                lastActiveAtMs = base,
+                nowMs = base + NotificationFormatter.FORWARD_IDLE_CLEAR_MS,
+            ),
+        )
+        assertNull(
+            forwardIdleClearDelayMs(
+                running = false,
+                activeRequests = 0,
+                queuedRequests = 0,
+                lastActiveAtMs = base,
+                nowMs = base + 10_000L,
+            ),
+        )
+    }
 }

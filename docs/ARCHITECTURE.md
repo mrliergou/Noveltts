@@ -83,14 +83,14 @@ flowchart TD
 | `engine.microsoft` | 微软 Embedded Speech 离线后端 | `MicrosoftEmbeddedEngine.kt` |
 | `engine.api` | 后端契约、24 kHz PCM/WAV/SSML 工具与预算 | `EngineApi.kt`、`PcmAudio.kt`、`ResourceBudget.kt` |
 | `data` | JSON 深度/空串校验与原子写盘 | `JsonInput.kt`、`JsonStrings.kt`、`AtomicFiles.kt` |
-| `data.voicepack` | 双 YAML / `online.yaml` 解析、包内许可证、注册表与跨来源整理 | `VoicePackStore.kt`、`OriginalPackParser.kt`、`PackYaml.kt`、`OnlinePack.kt`、`PackInput.kt`、`VoiceRegistry.kt`、`VoiceOverrides.kt`、`VoiceCurationRepository.kt` |
+| `data.voicepack` | 双 YAML / `online.yaml` 解析、60 s 目录快照、包内许可证、注册表与跨来源整理 | `VoicePackStore.kt`、`VoiceCatalog.kt`、`OriginalPackParser.kt`、`PackYaml.kt`、`OnlinePack.kt`、`PackInput.kt`、`VoiceRegistry.kt`、`VoiceOverrides.kt`、`VoiceCurationRepository.kt` |
 | `data.online` / `ui.online` | 独立在线服务配置、模型分类、多 Key 调度、双层余额/日限守卫与界面 | `OnlineService.kt`、`OnlineServiceStore.kt`、`OnlineUsageGuard.kt`、`ServiceKeyScheduler.kt`、`SavedServiceKey.kt`、`OnlineServicesViewModel.kt`、`OnlineServicesPage.kt`、`SavedKeyControls.kt` |
-| `data.config` | 规则、按书人物、BGM 歌单、替换/角色导入冲突、草稿与续读 | `RulesRepository.kt`、`RuleJsonCodec.kt`、`BookRolesRepository.kt`、`BookLibraryJson.kt`、`BgmModels.kt`、`BgmPlaylistRepository.kt`、`RuleMutations.kt`、`RulesImport.kt`、`ReplacementImport.kt`、`ReplacementConflicts.kt`、`ReadingSnapshot.kt` |
+| `data.config` | 规则与按书人物（2 s `racy-clean` 元信息短路缓存）、BGM 歌单、导入冲突、草稿与续读 | `RulesRepository.kt`、`RuleJsonCodec.kt`、`BookRolesRepository.kt`、`BookLibraryJson.kt`、`BgmModels.kt`、`BgmPlaylistRepository.kt`、`RuleMutations.kt`、`RulesImport.kt`、`ReplacementImport.kt`、`ReplacementConflicts.kt`、`ReadingSnapshot.kt` |
 | `data.settings` | 偏好与 Keystore 加密凭据 | `SettingsStore.kt`、`SecretStore.kt` |
 | `data.backup` | 应用备份（schema 2）与跨文件恢复事务 | `BackupManager.kt`、`BackupSettings.kt`、`RestoreTransaction.kt` |
-| `data.cache` | 音频缓存与活动文件引用保护 | `AudioCache.kt`、`CacheManager.kt`、`ActiveAudioFiles.kt` |
+| `data.cache` | 音频缓存（85% 低水位批量驱逐与活动文件引用保护） | `AudioCache.kt`、`CacheManager.kt`、`ActiveAudioFiles.kt` |
 | `data.update` | 手动检查 GitHub 正式版 Release 与版本比较 | `AppUpdateChecker.kt` |
-| `service` | 系统 TTS 服务与前台保活服务 | `NovelTtsService.kt`、`SynthesisCallbackPump.kt`、`PlaybackForegroundService.kt`、`ForwardForegroundService.kt`、`ForwardFreezeGuard.kt` |
+| `service` | 系统 TTS 服务与事件驱动前台保活服务（灭屏通知抑制 + 亮屏补刷） | `NovelTtsService.kt`、`SynthesisCallbackPump.kt`、`PlaybackForegroundService.kt`、`ForwardForegroundService.kt`、`ForwardFreezeGuard.kt` |
 | `forward` | 本机 HTTP/1.1 服务与 Legado 导出 | `ForwardServer.kt`、`ForwardProtocol.kt`、`TtsHttpHandler.kt`、`ForwardPcmCollector.kt`、`LegadoIntegration.kt` |
 | `audio` | 独立播放与自动伴播、音频焦点与 MediaSession | `BgmPlayer.kt`、`BgmCoordinator.kt`、`IndependentBgm.kt`、`BgmQueue.kt`、`BgmSafHelper.kt`、`PlaybackAudioPolicy.kt` |
 | `ui` | 单一不可变 `MainUiState`、各 `*Operations`、导航与播放控制 | `MainViewModel.kt`、`MainUiState.kt`、`PageNavigation.kt`、`AppPlaybackController.kt`、`ReadingRequest.kt`、`RuleOperations.kt`、`BookOperations.kt`、`PackOperations.kt`、`DataOperations.kt`、`CacheOperations.kt` |
