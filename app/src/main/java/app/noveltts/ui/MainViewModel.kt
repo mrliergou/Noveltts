@@ -620,7 +620,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (!initialLoad.isCompleted && startupJob?.isActive == true) return
             if (!initialLoad.isCompleted) _uiState.update { it.copy(startupLoading = true, startupError = null) }
             startupJob = viewModelScope.launch(Dispatchers.IO) {
-                try { refreshConfiguration(voicesOnly) }
+                try {
+                    if (!voicesOnly) ForwardController.ensureConfiguredStarted(getApplication())
+                    refreshConfiguration(voicesOnly)
+                }
                 catch (error: kotlinx.coroutines.CancellationException) { throw error }
                 catch (error: Exception) { _uiState.update { it.copy(startupLoading = false,
                     packStatus = if (it.lastPackImport != null) "语音包已导入，暂时无法确认可用音色" else it.packStatus,
@@ -734,10 +737,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             loadedVoiceRevision = voiceRevision
-            if (!onlyVoices) refreshForwardServer()
             true
         }
         if (!refreshed) return
+        if (!voicesOnly) refreshForwardServer()
         settings.attachDiagnostics()
         syncBgmCoordinator()
         _uiState.update { it.copy(startupLoading = false, startupError = null) }

@@ -10,6 +10,12 @@ class EdgeFramesTest {
 
     @Test fun connectionRotationPreservesAgeAndIdleThresholds() {
         assertEquals(2, EdgeConnectionPolicy.MAX_IDLE_SOCKETS)
+        assertEquals(10_000L, EdgeConnectionPolicy.HANDSHAKE_TIMEOUT_MS)
+        assertEquals(10_000L, EdgeConnectionPolicy.handshakeWaitMs(60_000L))
+        assertEquals(10_000L, EdgeConnectionPolicy.handshakeWaitMs(10_000L))
+        assertEquals(4_500L, EdgeConnectionPolicy.handshakeWaitMs(4_500L))
+        assertEquals(0L, EdgeConnectionPolicy.handshakeWaitMs(0L))
+        assertEquals(0L, EdgeConnectionPolicy.handshakeWaitMs(-500L))
         assertNull(EdgeConnectionPolicy.expired(240_000, 15_000))
         assertEquals("max-age", EdgeConnectionPolicy.expired(240_001, 4_000))
         assertEquals("idle-expired", EdgeConnectionPolicy.expired(90_000, 15_001))

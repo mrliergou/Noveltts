@@ -45,7 +45,9 @@ Status: implemented
   - [SynthesisWakeGuardTest.kt](../../../../app/src/test/java/app/noveltts/service/SynthesisWakeGuardTest.kt)：验证 `WakeLockGate` 的 `0→1` 持锁、嵌套请求刷新有界租期、重复 `close()` 幂等、`1→0` 立即释放与再次获取，以及 JVM 环境 `ElapsedClock` 单调递增。
   - [MultiSegmentSynthesizerTest.kt](../../../../app/src/test/java/app/noveltts/engine/MultiSegmentSynthesizerTest.kt)：新增 `retrySetsPreferFreshConnectionAndWakeLeaseReleasesAcrossOutcomes`，验证首轮请求 `preferFreshConnection = false`、重试轮置为 `true`，以及 `wakeLease` 在重试成功、终态报错与外部取消三种结果下均成对释放归零。
   - [EdgeFramesTest.kt](../../../../app/src/test/java/app/noveltts/engine/edge/EdgeFramesTest.kt)：更新 `EdgeConnectionPolicy` 15 秒空闲阈值与 `EdgeFirstFrame` 复用 3.5 秒 / 新连接 10 秒边界断言。
-- 尚未执行的真机验收（留待后续授权打包安装）：需在一加 PJX110 上分别验证锁屏 30 分钟以上系统 TTS 与 HTTP 转发连续听书，确认不再出现 `wall - elapsed >= 200 ms` 的挂起停顿、`edge-close` 池内空闲失效显著减少且无唤醒锁泄漏。
+- **一加 PJX110 真机复测（`1.3.1-beta.11 / code 30`，2026-12-22–24）**：
+  - 累计覆盖 3 轮长测（12-22–23 87.8 分钟混合听书、12-23 17:31–23:14 1,002 笔 HTTP 转发、12-23 23:55–12-24 01:27 92.1 分钟 876 笔系统 TTS，其中含 39.5 分钟插电熄屏锁屏段 353 笔）：全部请求 `|wall - elapsed|` 最大仅 `48 ms`（系统 TTS 92.1 分钟内最大 `12 ms`、锁屏段最大 `5 ms`），`late-ms` 为 0 次；5 次 3.5 秒复用首帧超时均精准落在 `3,502–3,510 ms` 并换新连恢复；结束后 `dumpsys power` 确认 `NovelTTS:synthesis` 唤醒锁零残留。
+  - **尚留观察边界**：12-24 00:45–01:27 系统 TTS 锁屏段期间设备已接入交流电（`plug=ac`），未触发电池供电深 Doze，电池态纯锁屏深睡防挂起可于 `beta.12` 顺手抽测补证。
 
 ## Consequences
 

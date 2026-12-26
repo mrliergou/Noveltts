@@ -58,8 +58,12 @@ internal class EdgeStreamStall(private var lastFrameNanos: Long, val limitMs: Lo
 
 internal object EdgeConnectionPolicy {
     const val MAX_IDLE_SOCKETS = 2
+    const val HANDSHAKE_TIMEOUT_MS = 10_000L
     private const val IDLE_TTL_MS = 15_000L
     private const val MAX_LIFETIME_MS = 240_000L
+
+    fun handshakeWaitMs(remainingBudgetMs: Long): Long =
+        minOf(remainingBudgetMs.coerceAtLeast(0L), HANDSHAKE_TIMEOUT_MS)
 
     fun expired(ageMs: Long, idleMs: Long): String? = when {
         ageMs > MAX_LIFETIME_MS -> "max-age"
@@ -87,7 +91,7 @@ class EdgeTtsEngine(
         Thread(runnable, "noveltts-edge").apply { isDaemon = true }
     }
     private val client = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
+        .connectTimeout(EdgeConnectionPolicy.HANDSHAKE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
@@ -489,9 +493,14 @@ class EdgeTtsEngine(
                 ws.cancel()
                 throw IOException("已取消")
             }
-            val timeoutMillis = request.remainingTimeoutMillis() ?: error("缺少请求截止时间")
-            if (!opened.await(timeoutMillis, TimeUnit.MILLISECONDS)) {
-                ws.cancel()
+            val remainingMillis = request.remainingTimeoutMillis() ?: error("缺少请求截止时间")
+            val waitMillis = EdgeConnectionPolicy.handshakeWaitMs(remainingMillis)
+            if (!opened.await(waitMillis, TimeUnit.MILLISECONDS)) {
+                holder.get()?.closeNow() ?: ws.cancel()
+                if (waitMillis < remainingMillis) {
+                    request.timing.failure("edge-handshake-timeout · limit=${EdgeConnectionPolicy.HANDSHAKE_TIMEOUT_MS}ms")
+                    throw IOException("Edge 建立连接超时")
+                }
                 throw IOException("在线语音服务响应超时")
             }
             if (cancelled.get() || closed.get()) {

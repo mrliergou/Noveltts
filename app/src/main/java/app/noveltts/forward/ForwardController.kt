@@ -8,6 +8,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
@@ -54,6 +55,13 @@ object ForwardController {
     fun startConfigured(context: Context) {
         val config = configured(context)
         if (config.enabled && !state.value.running && !state.value.applying) enqueue(context, config, false)
+    }
+    /** 冷启动等协程路径优先等待前台服务绑定端口，避免后续持配置锁扫描语音包阻塞服务初始化。 */
+    suspend fun ensureConfiguredStarted(context: Context, timeoutMs: Long = 2_000L) {
+        val config = configured(context)
+        if (!config.enabled || state.value.running || state.value.applying) return
+        val (_, command) = enqueue(context, config, false)
+        withTimeoutOrNull(timeoutMs) { command.result.await() }
     }
     private fun enqueue(context: Context, config: ForwardConfig, persist: Boolean): Pair<String, Command> {
         val command = Command(config, persist)
