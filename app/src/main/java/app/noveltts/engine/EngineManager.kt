@@ -25,7 +25,7 @@ class EngineManager(
     @Volatile
     private var closed = false
 
-    private val onlineAccounts by lazy { app.noveltts.data.voicepack.OnlineAccounts(appContext) }
+    private val onlineAccounts by app.noveltts.data.config.configurationLazy { app.noveltts.data.voicepack.OnlineAccounts(appContext) }
     fun accountCurrent(voice: VoiceDescriptor) = voice.connection?.auth.let { it == null || it == "none" || onlineAccounts.current(voice) }
 
     fun requestOptions(): EngineRequestOptions = settings.synthesisSnapshot().options

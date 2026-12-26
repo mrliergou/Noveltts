@@ -51,8 +51,8 @@ internal class AppPlaybackController(
     private val bookRepository get() = dependencies.books
     private val engines get() = dependencies.engines
     private val synthesizer get() = dependencies.synthesizer
-    private val preferences by lazy { app.noveltts.data.settings.AppPreferences.open(application) }
-    private val readingPreferences by lazy { app.noveltts.data.settings.AppPreferences.open(application, app.noveltts.data.settings.AppPreferences.READING) }
+    private val preferences by app.noveltts.data.config.configurationLazy { app.noveltts.data.settings.AppPreferences.open(application) }
+    private val readingPreferences by app.noveltts.data.config.configurationLazy { app.noveltts.data.settings.AppPreferences.open(application, app.noveltts.data.settings.AppPreferences.READING) }
     private val trackLock = Any()
     @Volatile private var playbackHandle: SynthesisHandle? = null
     private var audioTrack: AudioTrack? = null

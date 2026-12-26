@@ -22,6 +22,9 @@ class RulesStoreException(message: String, cause: Throwable? = null) : IOExcepti
 
 internal val CONFIGURATION_LOCK = Any()
 
+/** 与 [CONFIGURATION_LOCK] 共用同一把可重入锁的懒加载，避免独立 lazy 锁与配置锁形成 AB-BA 死锁。 */
+internal fun <T> configurationLazy(initializer: () -> T): Lazy<T> = lazy(CONFIGURATION_LOCK, initializer)
+
 /**
  * 角色与替换规则的 JSON 仓库（schema v2：`{schema, groups, items}`）。
  *

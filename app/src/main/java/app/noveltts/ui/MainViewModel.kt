@@ -63,9 +63,9 @@ import app.noveltts.forward.ForwardConfig
 import app.noveltts.forward.ForwardController
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
-    private val preferences by lazy { app.noveltts.data.settings.AppPreferences.open(application) }
-    private val readingPreferences by lazy { app.noveltts.data.settings.AppPreferences.open(application, app.noveltts.data.settings.AppPreferences.READING) }
-    private val textPreferences by lazy { app.noveltts.data.settings.AppPreferences.open(application, app.noveltts.data.settings.AppPreferences.TEXT) }
+    private val preferences by app.noveltts.data.config.configurationLazy { app.noveltts.data.settings.AppPreferences.open(application) }
+    private val readingPreferences by app.noveltts.data.config.configurationLazy { app.noveltts.data.settings.AppPreferences.open(application, app.noveltts.data.settings.AppPreferences.READING) }
+    private val textPreferences by app.noveltts.data.config.configurationLazy { app.noveltts.data.settings.AppPreferences.open(application, app.noveltts.data.settings.AppPreferences.TEXT) }
     private val initialLoad = kotlinx.coroutines.CompletableDeferred<Unit>()
     private var startupJob: Job? = null
     private var baseLoaded = false
@@ -79,7 +79,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val voiceOverrides get() = dependencies.overrides
     private val rulesRepository get() = dependencies.rules
     private val bookRepository get() = dependencies.books
-    private val bgmRepository by lazy { BgmPlaylistRepository(application) }
+    private val bgmRepository by app.noveltts.data.config.configurationLazy { BgmPlaylistRepository(application) }
     private val bgmMutex = kotlinx.coroutines.sync.Mutex()
     private val engines get() = dependencies.engines
     private val synthesizer get() = dependencies.synthesizer
@@ -126,12 +126,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private val configurationFiles by lazy { ConfigurationFiles(application) }
-    private val configurationTransaction by lazy { ConfigurationTransaction(application, rulesRepository, bookRepository, voiceOverrides, settings) }
-    private val ruleOperations by lazy { RuleOperations(viewModelScope, _uiState, preferences, rulesRepository, ::refreshPreview, ::recomputeGenderHints, configurationFiles) }
-    private val bookOperations by lazy { BookOperations(viewModelScope, _uiState, preferences, rulesRepository, bookRepository, registry, settings, ::refreshBooks, configurationTransaction) }
-    private val packOperationsDelegate = lazy { PackOperations(application, viewModelScope, _uiState, preferences, rulesRepository, bookRepository, packStore, settings, ::refreshVoices) }
+    private val configurationTransaction by app.noveltts.data.config.configurationLazy { ConfigurationTransaction(application, rulesRepository, bookRepository, voiceOverrides, settings) }
+    private val ruleOperations by app.noveltts.data.config.configurationLazy { RuleOperations(viewModelScope, _uiState, preferences, rulesRepository, ::refreshPreview, ::recomputeGenderHints, configurationFiles) }
+    private val bookOperations by app.noveltts.data.config.configurationLazy { BookOperations(viewModelScope, _uiState, preferences, rulesRepository, bookRepository, registry, settings, ::refreshBooks, configurationTransaction) }
+    private val packOperationsDelegate = app.noveltts.data.config.configurationLazy { PackOperations(application, viewModelScope, _uiState, preferences, rulesRepository, bookRepository, packStore, settings, ::refreshVoices) }
     private val packOperations by packOperationsDelegate
-    private val dataOperations by lazy { DataOperations(application, viewModelScope, _uiState, preferences, rulesRepository, bookRepository, voiceOverrides, settings, ::refreshAll, configurationTransaction, configurationFiles) }
+    private val dataOperations by app.noveltts.data.config.configurationLazy { DataOperations(application, viewModelScope, _uiState, preferences, rulesRepository, bookRepository, voiceOverrides, settings, ::refreshAll, configurationTransaction, configurationFiles) }
     private val cacheOperations by lazy { CacheOperations(application, viewModelScope, _uiState) }
     private val playback = AppPlaybackController(application, viewModelScope, dependencies, _uiState, initialLoad,
         request = { _uiState.value.readingRequest() },

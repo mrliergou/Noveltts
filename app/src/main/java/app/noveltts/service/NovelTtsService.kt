@@ -29,7 +29,7 @@ import kotlinx.coroutines.launch
  * 其他已安装 TTS。离线模型未配置许可证时保留在应用内，但不暴露给系统。
  */
 class NovelTtsService : TextToSpeechService() {
-    private val dependenciesDelegate = lazy { app.noveltts.runtime.EntryDependencies.create(this) }
+    private val dependenciesDelegate = app.noveltts.data.config.configurationLazy { app.noveltts.runtime.EntryDependencies.create(this) }
     private val dependencies by dependenciesDelegate
     private val settings get() = dependencies.settings
     private val rules get() = dependencies.rules

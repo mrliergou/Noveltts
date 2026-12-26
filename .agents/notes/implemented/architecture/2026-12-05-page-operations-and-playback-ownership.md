@@ -29,6 +29,7 @@ Status: implemented
 ## Related decisions
 
 - [设置层级与返回路径](../feature/2026-12-05-settings-navigation-and-back.md)在单份 MainUiState 中加入详情与来源栈，配置和播放投影继续保留这些字段；没有新增可写页面镜像或改变播放所有权。
+- [统一配置相关懒加载锁消除冷启动 AB-BA 死锁](../bug-fix/2026-12-24-configuration-lazy-deadlock-fix.md)保留 `EntryDependencies` 懒加载与实例隔离契约，将其中涉配置访问的懒加载属性统一共享 `CONFIGURATION_LOCK`，消除与 `VoiceCatalog` 并发冷启动的反向加锁死锁。
 - [职责专项](../../rejected/architecture/2026-12-01-state-ownership-and-duplication.md)部分重叠，本篇落实第 2～5 节的源码边界和第 6 节定点裁剪；原先的设备验证要求按实际证据记录，不把源码完成等同真机完成。
 - [架构收敛候选](../../rejected/architecture/2026-11-30-architecture-convergence.md)部分重叠，本篇处理 A/B 与 C 的评估；C 的后续身份迁移由上述新笔记承接。
 - [后台加载与续读](../../implemented/architecture/2026-12-01-background-loading-and-reading-writes.md)、[纯转换](../../implemented/architecture/2026-12-01-rule-codec-and-backup-settings.md)部分重叠，保留队列顺序、旧 schema、锁顺序和恢复事务。
