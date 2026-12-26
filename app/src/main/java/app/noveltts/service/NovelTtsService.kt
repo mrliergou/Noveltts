@@ -17,6 +17,7 @@ import app.noveltts.domain.SynthesisPlanBuilder
 import app.noveltts.engine.Category
 import app.noveltts.engine.DiagnosticsLog
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -42,12 +43,18 @@ class NovelTtsService : TextToSpeechService() {
     @Volatile
     private var active: SynthesisCallbackPump? = null
 
+    @Volatile
+    private var activeWarmPolicy: AtomicBoolean? = null
+
     @Volatile private var loadedVoiceName: String? = null
 
     private val stopPlaybackReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == PlaybackSession.ACTION_STOP_SYNTHESIS &&
-                intent.getStringExtra(PlaybackSession.EXTRA_SESSION_ID) == null) active?.fail(TextToSpeech.ERROR_SERVICE, "notification-stop")
+                intent.getStringExtra(PlaybackSession.EXTRA_SESSION_ID) == null) {
+                activeWarmPolicy?.set(false)
+                active?.fail(TextToSpeech.ERROR_SERVICE, "notification-stop")
+            }
         }
     }
 
@@ -84,9 +91,11 @@ class NovelTtsService : TextToSpeechService() {
         runCatching { unregisterReceiver(refreshReceiver) }
         runCatching { unregisterReceiver(stopPlaybackReceiver) }
         val nextGen = stopGeneration.incrementAndGet()
+        activeWarmPolicy?.set(false)
         app.noveltts.audio.BgmCoordinator.onSystemTtsStop(nextGen)
         active?.stop("service-destroy")
         active = null
+        PlaybackSession.stop(null)
         if (dependenciesDelegate.isInitialized()) runCatching { dependencies.close() }
         super.onDestroy()
     }
@@ -142,10 +151,12 @@ class NovelTtsService : TextToSpeechService() {
     override fun onSynthesizeText(request: SynthesisRequest, callback: SynthesisCallback) {
         val requestId = java.util.UUID.randomUUID().toString().take(8)
         val session = SynthesisCallbackPump(requestId = requestId)
+        val allowWarm = AtomicBoolean(true)
+        activeWarmPolicy = allowWarm
         val generation = stopGeneration.get()
         active = session
         if (generation != stopGeneration.get()) session.stop()
-        var lease: AutoCloseable? = null
+        var lease: PlaybackSession.Lease? = null
         var completedBook: app.noveltts.domain.BookRoleProfile? = null
         var completedCues: app.noveltts.domain.CueProfile? = null
         var completedRolesDigest = ""
@@ -157,7 +168,7 @@ class NovelTtsService : TextToSpeechService() {
         val wake = SynthesisWakeGuard.acquire(this)
         try {
             try {
-                lease = prepareRequest(request, session, generation, requestId) { snapshot, rolesDigest, carryover, policy ->
+                lease = prepareRequest(request, session, generation, requestId, allowWarm) { snapshot, rolesDigest, carryover, policy ->
                     completedBook = snapshot.book
                     completedCues = snapshot.cues
                     completedRolesDigest = rolesDigest
@@ -221,7 +232,8 @@ class NovelTtsService : TextToSpeechService() {
             if (error is InterruptedException) Thread.currentThread().interrupt()
         } finally {
             if (active === session) active = null
-            lease?.close()
+            lease?.close(immediate = !allowWarm.get())
+            if (activeWarmPolicy === allowWarm) activeWarmPolicy = null
             runCatching { wake.close() }
             DiagnosticsLog.key(Category.SPEECH, "系统请求 $requestId 回调结束",
                 "done=$delivered error=$failed max-callback-ms=${maxCallbackNanos / 1_000_000}")
@@ -229,7 +241,8 @@ class NovelTtsService : TextToSpeechService() {
     }
 
     private fun prepareRequest(request: SynthesisRequest, session: SynthesisCallbackPump, generation: Long, requestId: String,
-        onPrepared: (SynthesisPlanBuilder.Snapshot, String, app.noveltts.domain.DialogueCarryover?, app.noveltts.domain.UnattributedPolicy) -> Unit): AutoCloseable? {
+        allowWarm: AtomicBoolean,
+        onPrepared: (SynthesisPlanBuilder.Snapshot, String, app.noveltts.domain.DialogueCarryover?, app.noveltts.domain.UnattributedPolicy) -> Unit): PlaybackSession.Lease? {
         val text = request.charSequenceText?.toString().orEmpty()
         if (text.isBlank()) { session.onComplete(); return null }
         val rate = (request.speechRate / 100f).coerceIn(0.25f, 4f)
@@ -313,7 +326,10 @@ class NovelTtsService : TextToSpeechService() {
         val lease = PlaybackSession.open(
             context = this,
             requiresNetwork = plan.segments.any { it.voice.isOnline || it.standbyVoice?.isOnline == true },
-            controls = PlaybackSession.Controls(onStop = { session.fail(TextToSpeech.ERROR_SERVICE, "notification-stop") }),
+            controls = PlaybackSession.Controls(onStop = {
+                allowWarm.set(false)
+                session.fail(TextToSpeech.ERROR_SERVICE, "notification-stop")
+            }),
             mediaToken = null,
             initialNotification = systemNotification(plan.segments.first()),
         )
@@ -339,7 +355,7 @@ class NovelTtsService : TextToSpeechService() {
                 lookahead = plan.segments.any { it.voice.isOnline || it.standbyVoice?.isOnline == true },
                 maxBatchChars = config.maxSegmentChars))
         } catch (error: Exception) {
-            lease.close()
+            lease.close(immediate = !allowWarm.get())
             throw error
         }
         return lease
@@ -347,9 +363,11 @@ class NovelTtsService : TextToSpeechService() {
 
     override fun onStop() {
         val nextGen = stopGeneration.incrementAndGet()
+        activeWarmPolicy?.set(false)
         app.noveltts.audio.BgmCoordinator.onSystemTtsStop(nextGen)
         app.noveltts.domain.DialogueSessionMemory.clear("system")
         active?.stop()
+        PlaybackSession.stop(null)
     }
 
     // ---- 内部辅助 ---------------------------------------------------------

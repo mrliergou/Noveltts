@@ -176,6 +176,6 @@ flowchart TD
 
 ## 进程、权限与关键取舍
 
-- **双进程与服务**。主进程承载 UI、三入口和合成，`:rules` 仅执行用户正则。`PlaybackForegroundService` 承载朗读。`ForwardForegroundService` 按需承载转发（`specialUse`）和独立音乐（`mediaPlayback`），共用一张通知；当用户开启可选 `forwardFreezeGuard` 且转发处于活跃窗口时，`ForwardFreezeGuard` 按需运行 8 kHz 单声道全零 `MODE_STATIC` 循环 `AudioTrack`（永不申请音频焦点、连续 5 分钟无请求自动停用、独立音乐播放时自动让位）并同步补齐 `mediaPlayback` 前台服务类型。单独播放不启动监听。成功关闭正在运行的转发后按 `bgmStopWithForward`（默认开启）结束独立播放。继续播放默认从当前曲目开头开始，开启 `bgmRememberPosition` 才在本次会话内保留同曲进度，备份仅包含偏好。
+- **双进程与服务**。主进程承载 UI、三入口和合成，`:rules` 仅执行用户正则。`PlaybackForegroundService` 承载朗读；系统 TTS 最后一个 lease 关闭后保留 30 秒保温窗口，窗口内新 lease 复用服务，仅 `SYSTEM_TTS` 来源保温，到期停止并释放 WakeLock/WiFiLock，旧实例销毁保留待重启的保温截止时间与通知快照。`ForwardForegroundService` 按需承载转发（`specialUse`）和独立音乐（`mediaPlayback`），共用一张通知；当用户开启可选 `forwardFreezeGuard` 且转发处于活跃窗口时，`ForwardFreezeGuard` 按需运行 8 kHz 单声道全零 `MODE_STATIC` 循环 `AudioTrack`（永不申请音频焦点、连续 5 分钟无请求自动停用、独立音乐播放时自动让位）并同步补齐 `mediaPlayback` 前台服务类型。单独播放不启动监听。成功关闭正在运行的转发后按 `bgmStopWithForward`（默认开启）结束独立播放。继续播放默认从当前曲目开头开始，开启 `bgmRememberPosition` 才在本次会话内保留同曲进度，备份仅包含偏好。
 - **权限**：`INTERNET`、`FOREGROUND_SERVICE*`、`POST_NOTIFICATIONS`、`WAKE_LOCK`、`ACCESS/CHANGE_WIFI_STATE`；显式 `tools:node="remove"` 移除微软 SDK 合并进来的 `RECORD_AUDIO`。
 - **不可破坏取舍**：无数据库（JSON 易备份恢复）、引号不跨段（网文容错）、正则子进程强隔离、主身份固定 `noveltts:`、不可用音色不暴露给系统。

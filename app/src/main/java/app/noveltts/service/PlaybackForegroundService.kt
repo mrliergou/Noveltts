@@ -26,30 +26,42 @@ import app.noveltts.R
  *
  * - 应用内朗读绑定原生 `MediaSession` 与 `Notification.MediaStyle`，提供上一段 / 暂停·继续 / 下一段 / 停止；
  * - 系统 TTS 朗读绝不抢占阅读器 `MediaSession`，采用 `BigTextStyle` 展示当前合成句子与「角色规则 / 停止」快捷动作；
+ * - 系统 TTS 最后一条 lease 关闭后保留 30 秒保温窗口，窗口内复用服务，到期停止并释放锁；
  * - 默认走 `VISIBILITY_PRIVATE` + 公开精简版，锁屏不泄露小说正文台词。
  */
 class PlaybackForegroundService : Service() {
 
+    @Volatile
     private var wakeLock: PowerManager.WakeLock? = null
+    @Volatile
     private var wifiLock: WifiManager.WifiLock? = null
+    private var serviceDestroyed = false
     private val mainHandler = Handler(Looper.getMainLooper())
     private val throttle = NotificationThrottle(minIntervalMs = 380L)
     private var pendingNotify = false
 
     private val renewal = object : Runnable {
         override fun run() {
-            if (PlaybackSession.activeCount() > 0 && app.noveltts.data.settings.SettingsStore(this@PlaybackForegroundService).keepAwake) {
-                acquireWakeLock()
-                mainHandler.postDelayed(this, 10 * 60 * 1000L)
-            } else {
-                releaseLocks()
+            val keepAwake = app.noveltts.data.settings.SettingsStore(this@PlaybackForegroundService).keepAwake
+            when {
+                PlaybackSession.activeCount() > 0 && keepAwake -> {
+                    acquireWakeLock()
+                    mainHandler.postDelayed(this, 10 * 60 * 1000L)
+                }
+                PlaybackSession.isWarmGraceActive() && keepAwake -> Unit
+                else -> releaseLocks()
             }
         }
     }
 
+    private val warmStop = Runnable {
+        if (serviceDestroyed) return@Runnable
+        applyServiceAction(PlaybackSession.onWarmStopDue(SystemClock.elapsedRealtime()))
+    }
+
     private val notifyRunnable = Runnable {
         pendingNotify = false
-        if (PlaybackSession.activeCount() == 0) return@Runnable
+        if (PlaybackSession.currentSnapshot() == null) return@Runnable
         val manager = getSystemService(NotificationManager::class.java) ?: return@Runnable
         throttle.markEmitted(SystemClock.elapsedRealtime())
         runCatching { manager.notify(NOTIFICATION_ID, buildNotification()) }
@@ -69,9 +81,17 @@ class PlaybackForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        serviceDestroyed = false
+        PlaybackSession.setLockStateProvider(this) { lockStateSnapshot() }
         createChannel()
         startAsForeground()
         PlaybackSession.setUpdateListener { immediate -> scheduleNotificationUpdate(immediate) }
+        PlaybackSession.setServiceListener {
+            mainHandler.post {
+                if (serviceDestroyed) return@post
+                applyServiceAction(PlaybackSession.reconcileService(SystemClock.elapsedRealtime()))
+            }
+        }
         val filter = IntentFilter().apply {
             addAction(PlaybackSession.ACTION_STOP_SYNTHESIS)
             addAction(PlaybackSession.ACTION_TOGGLE_PAUSE)
@@ -89,13 +109,55 @@ class PlaybackForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // 通知必须在 5 秒内发出，否则系统会抛 ForegroundServiceDidNotStartInTimeException。
         startAsForeground()
-        if (PlaybackSession.activeCount() == 0) {
-            cancelPendingNotify()
-            releaseLocks()
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf(startId)
-            return START_NOT_STICKY
+        applyServiceAction(PlaybackSession.onServiceStarted(SystemClock.elapsedRealtime()))
+        return START_NOT_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        PlaybackSession.clearLockStateProvider(this)
+        PlaybackSession.onServiceDestroyed()
+        serviceDestroyed = true
+        PlaybackSession.setUpdateListener(null)
+        PlaybackSession.setServiceListener(null)
+        cancelPendingNotify()
+        mainHandler.removeCallbacks(warmStop)
+        runCatching { unregisterReceiver(actionReceiver) }
+        releaseLocks()
+        super.onDestroy()
+    }
+
+    private fun applyServiceAction(action: PlaybackServiceAction) {
+        when (action) {
+            PlaybackServiceAction.None,
+            PlaybackServiceAction.StartService -> Unit
+            PlaybackServiceAction.Sync -> {
+                mainHandler.removeCallbacks(warmStop)
+                syncLocks()
+            }
+            is PlaybackServiceAction.ScheduleStop -> {
+                // 保温窗口保留已有锁且不新增获取；到期由 StopAndReleaseLocks 统一释放。
+                mainHandler.removeCallbacks(warmStop)
+                val delay = (action.deadlineMs - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+                if (delay == 0L) {
+                    applyServiceAction(PlaybackSession.onWarmStopDue(SystemClock.elapsedRealtime()))
+                } else {
+                    mainHandler.postDelayed(warmStop, delay)
+                }
+            }
+            PlaybackServiceAction.StopAndReleaseLocks -> {
+                val latest = PlaybackSession.reconcileService(SystemClock.elapsedRealtime())
+                if (latest == PlaybackServiceAction.StopAndReleaseLocks) {
+                    stopAndRelease()
+                } else {
+                    applyServiceAction(latest)
+                }
+            }
         }
+    }
+
+    private fun syncLocks() {
         mainHandler.removeCallbacks(renewal)
         if (app.noveltts.data.settings.SettingsStore(this).keepAwake) {
             acquireWakeLock()
@@ -110,22 +172,26 @@ class PlaybackForegroundService : Service() {
             runCatching { wifiLock?.takeIf { it.isHeld }?.release() }
             wifiLock = null
         }
-        return START_NOT_STICKY
     }
 
-    override fun onBind(intent: Intent?): IBinder? = null
-
-    override fun onDestroy() {
-        PlaybackSession.setUpdateListener(null)
+    private fun stopAndRelease() {
+        mainHandler.removeCallbacks(warmStop)
         cancelPendingNotify()
-        runCatching { unregisterReceiver(actionReceiver) }
+        val locks = lockStateSnapshot()
+        PlaybackSession.confirmStopRelease(locks)
         releaseLocks()
-        super.onDestroy()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
     }
+
+    private fun lockStateSnapshot(): PlaybackLockState = PlaybackLockState(
+        wakeLock = wakeLock?.isHeld == true,
+        wifiLock = wifiLock?.isHeld == true,
+    )
 
     private fun scheduleNotificationUpdate(immediate: Boolean) {
         mainHandler.post {
-            if (PlaybackSession.activeCount() == 0) return@post
+            if (PlaybackSession.currentSnapshot() == null) return@post
             val delay = throttle.delayBeforeEmit(SystemClock.elapsedRealtime(), immediate)
             if (delay <= 0L) {
                 mainHandler.removeCallbacks(notifyRunnable)
