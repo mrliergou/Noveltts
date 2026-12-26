@@ -1,6 +1,7 @@
 # Agent Note: 「阅读」转发与系统 TTS 长时间停声的分段排查
 
 Status: implemented
+Archived: 2026-12-25
 
 ## Problem
 

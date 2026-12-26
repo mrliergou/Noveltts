@@ -8,7 +8,7 @@ Status: implemented
 
 ## Decision
 
-[RuleJsonCodec](../../../../app/src/main/java/app/noveltts/data/config/RuleJsonCodec.kt) 在 data/config 内部维护角色、替换与分组字段、分组归一化与唯一 ID 分配。解码显式区分 STORAGE、IMPORT、DRAFT：存储的角色缺 ID 时回落裁剪后的名称，导入及草稿使用导入 ID；草稿允许不完整的模式/查找和原始名称。备份副本、文件锁与原子写归仓库；外部导入大小/数量限制、冲突预览和合并归 RulesImport。早期 `schema 1` 自动迁移、双写 `voiceId` 与替换 `order` 字段已在 [2026-12-06 仓库精简](../simplification/2026-12-06-codebase-and-docs-streamlining.md) 中移除，当前统一使用 `schema 2` 与 `voiceIds` 数组。
+[RuleJsonCodec](../../../../app/src/main/java/app/noveltts/data/config/RuleJsonCodec.kt) 在 data/config 内部维护角色、替换与分组字段、分组归一化与唯一 ID 分配。解码显式区分 STORAGE、IMPORT、DRAFT：存储的角色缺 ID 时回落裁剪后的名称，导入及草稿使用导入 ID；草稿允许不完整的模式/查找和原始名称。备份副本、文件锁与原子写归仓库；外部导入大小/数量限制、冲突预览和合并归 RulesImport。早期 `schema 1` 自动迁移、双写 `voiceId` 与替换 `order` 字段已在 [2026-12-06 仓库精简](../../archived/simplification/2026-12-06-codebase-and-docs-streamlining.md) 中移除，当前统一使用 `schema 2` 与 `voiceIds` 数组。
 
 [BackupSettings](../../../../app/src/main/java/app/noveltts/data/backup/BackupSettings.kt) 承接设置投影和恢复归一化。SettingsStore 保留默认值、范围和提交；BackupManager 保留可迁移白名单与类型过滤；DataOperations 承接恢复事务和提交后 UI 更新，MainViewModel 协调跨域刷新。投影保留原字段集合及计数，不能用原始 preferences 快照替代；endpoint、转发监听、本地 URI 和在线 Key 的导出排除仍由白名单保证。缺字段与 JSON null 不覆盖现值，显式空字符串按现有规则处理。
 

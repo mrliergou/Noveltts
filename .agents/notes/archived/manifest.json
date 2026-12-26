@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "files": {
+    "archived/bug-fix/2026-12-01-heard-voice-attribution.md": "sha256:0503851ec6c9099b2b6059f523d60707be9301c0b2018c7abfaf8e77d655e565",
+    "archived/bug-fix/2026-12-01-online-mp3-decode-errors.md": "sha256:21c81ae54c9676499ce83081b36c84f8f3b31d044246309689e95ec2e7b9454e",
+    "archived/simplification/2026-12-06-codebase-and-docs-streamlining.md": "sha256:c93ccc1d710a4b029f3a6c1143548c02e63b5aec9975d34b80d3187e5fac93b3",
+    "archived/testing/2026-12-16-http-and-system-tts-stall-investigation.md": "sha256:adb695ce3a4bfd6ca9736c14ad01bd0993767937cea769184e0f6a879fda2db1"
+  }
+}

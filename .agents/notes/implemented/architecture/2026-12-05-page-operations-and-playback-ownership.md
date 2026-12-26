@@ -9,7 +9,7 @@ Status: implemented
 ## Decision
 
 - 保留 Application 的 ViewModelStore。MainViewModel 作为入口外观和配置刷新协调者；RuleOperations、BookOperations、PackOperations、DataOperations、CacheOperations 分别持有对应操作，继续使用应用范围的协程作用域。页面退出不会取消已交给该作用域的保存；既有同步或调用者执行的操作不擅自改变取消语义。
-- MainUiState 是唯一不可变聚合快照，各页面和 `*Operations` 直接基于同一 `MutableStateFlow<MainUiState>` 读取与原子更新（原有的 `PageStates` / `PageContracts` 平行拷贝投影与 `ConfigurationFiles` / `ConfigurationTransaction` 薄包装已在 [2026-12-06 仓库精简](../simplification/2026-12-06-codebase-and-docs-streamlining.md) 中移除）；跨域配置刷新仍在配置锁内一次发布。可用音色、书籍首次分配和恢复回滚不拆成互相订阅的副作用。
+- MainUiState 是唯一不可变聚合快照，各页面和 `*Operations` 直接基于同一 `MutableStateFlow<MainUiState>` 读取与原子更新（原有的 `PageStates` / `PageContracts` 平行拷贝投影与 `ConfigurationFiles` / `ConfigurationTransaction` 薄包装已在 [2026-12-06 仓库精简](../../archived/simplification/2026-12-06-codebase-and-docs-streamlining.md) 中移除）；跨域配置刷新仍在配置锁内一次发布。可用音色、书籍首次分配和恢复回滚不拆成互相订阅的副作用。
 - AppPlaybackController 拥有句柄、代际、AudioTrack、焦点、ReadingSession 和 ReadingWriteQueue；BGM 播放器归属已升级为进程级 `BgmCoordinator`（见 [BGM 多曲目与双入口伴播](../feature/2026-12-12-bgm-playlist-and-system-tts-companion.md)），统一协调应用内朗读、系统 TTS 与设置页试听。ReadingRequest 只冻结规划/合成和旧续读格式需要的值，仅保留当前书籍，不保存页面导航、包目录、全书库和操作结果。暂停、试听打断、迟到回调与续读入队顺序沿用既有逻辑。
 - EntryDependencies 集中创建设置、仓库、注册表、引擎与合成器，并提供共享的目录查询与合成器参数配置，供应用播放、NovelTtsService 和 HTTP EngineForwardBackend 使用。每次 create 保留独立会话，工厂不持有全局引擎；资源由入口 close，未初始化的引擎不因关闭而创建。构造保持懒加载，规则子进程不会主动初始化工厂。启动恢复继续先于读取。
 - DataOperations 直接结合 `PackInput.readUtf8` 与 `RestoreTransaction` 编排 SAF 限额读取与事务恢复，配置锁、文件集合、凭据快照和内存回滚顺序保持；BackupSettings 和底层恢复算法继续复用。
@@ -22,7 +22,7 @@ Status: implemented
 
 ### 清理与标识评估
 
-主源码、本机测试、Manifest 及类名/反射字符串复核后，删除无消费者的 SpeechController、SpeechVoice、SystemProxyEngine、旧 SynthesisEngine/VoiceProfile 声明及 Main 的 saveRoleSet/saveReplacementSet 整表入口；后续未接通注册链路的 `AndroidTtsBridgeAdapter` / `WavAudio` 及 PCM 共用抽取已由 [2026-12-06 仓库精简](../simplification/2026-12-06-codebase-and-docs-streamlining.md) 收口。原版双 YAML 语音包解析保留。
+主源码、本机测试、Manifest 及类名/反射字符串复核后，删除无消费者的 SpeechController、SpeechVoice、SystemProxyEngine、旧 SynthesisEngine/VoiceProfile 声明及 Main 的 saveRoleSet/saveReplacementSet 整表入口；后续未接通注册链路的 `AndroidTtsBridgeAdapter` / `WavAudio` 及 PCM 共用抽取已由 [2026-12-06 仓库精简](../../archived/simplification/2026-12-06-codebase-and-docs-streamlining.md) 收口。原版双 YAML 语音包解析保留。
 
 本篇最初选择保留旧音色、偏好、密钥和服务身份，原因是纯品牌更名的收益不足以承担迁移成本，本机替换也不能改写第三方保存的引用。用户随后明确选择独立演进，这一标识决定已被[主身份与旧身份兼容边界](2026-12-05-noveltts-identity-and-legacy-compatibility.md)部分取代；进一步按[取消旧应用自动迁移](../simplification/2026-12-05-remove-legacy-app-migration.md)收窄为原包和凭据兼容。本篇继续持有职责与生命周期决定，下述 675 项结果仍是身份调整前的拆分证据。
 

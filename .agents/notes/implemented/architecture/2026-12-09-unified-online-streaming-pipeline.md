@@ -34,7 +34,7 @@ Status: implemented
 
 ## Existing decisions
 
-- [转发与系统 TTS 停声排查](../testing/2026-12-16-http-and-system-tts-stall-investigation.md)说明零字节超时、单次尝试和进程外取证的界限。
+- [转发与系统 TTS 停声排查](../../archived/testing/2026-12-16-http-and-system-tts-stall-investigation.md)说明零字节超时、单次尝试和进程外取证的界限。
 
 - [1.4.0 独立引擎扩展提案](../../rejected/architecture/2026-12-16-independent-engine-adapters.md)（已否决）：其在线流式、音频交付与失败处理约定仍适用于现有在线后端，本篇继续维护这些契约。
 - 与[放宽原版在线语音包入库限制与 http-audio 声明式规则](../feature/2026-12-19-relax-voicepack-import-and-http-audio-rules.md)部分重叠并互链：该篇在保持无脚本/无 WebView 安全底线的前提下落地了此前暂缓的 `POST form`、本机/局域网 HTTP 与内联占位符模板扩展，并将 `mstrans`/`clipchamp` 与放宽后的原版在线包一并接入本篇的统一增量流式管线。
@@ -42,7 +42,7 @@ Status: implemented
 - 与[Edge 流式解码与规则缓存](2026-12-09-edge-streaming-and-rules-ipc-cache.md)部分重叠并互链：复用其落地的 `Mp3FrameFramer`、`Mp3PcmDecoder.Stream` 与非账号流式写缓存机制，将其推广至全部 `OnlineEngineAdapter` 后端。
 - 与[MiMo 增量音频交付与阶段诊断](2026-12-05-mimo-streaming-and-stage-timing.md)部分重叠并互链：将 `Prepared.Growing`、`PcmSpeedProcessor.Stream` 与 `EventListener` 阶段打点从官方 MiMo 泛化为通用在线能力，不改变 MiMo 协议、阶段名与用量统计。
 - 与[减少在线短段请求与系统 TTS 等待](2026-12-04-online-speech-latency.md)部分重叠并互链：保留三入口短段合并与系统 TTS 一批预取策略，本篇专注降低单批在线合成的首音延迟。
-- 与[在线 MP3 解码与传输失败分开处理](../bug-fix/2026-12-01-online-mp3-decode-errors.md)部分重叠并互链：流式 MP3 解码继续区分坏音频 `UNSUPPORTED_AUDIO` 与网络中断 `NETWORK_FAILED`。
+- 与[在线 MP3 解码与传输失败分开处理](../../archived/bug-fix/2026-12-01-online-mp3-decode-errors.md)部分重叠并互链：流式 MP3 解码继续区分坏音频 `UNSUPPORTED_AUDIO` 与网络中断 `NETWORK_FAILED`。
 - 与[声音参数与额度保护](../feature/2026-12-02-sound-filter-budget-and-online-params.md)部分重叠并互链：流式管线继续经过 `PcmSpeedProcessor.Stream` 与账号额度检查，不绕过本地语速与停播守卫。
 - 与[全仓代码审查缺陷修复与热路径性能优化](../bug-fix/2026-12-11-codebase-audit-reliability-and-hotpath-fixes.md)及[全仓死代码清理与低风险去冗余](../simplification/2026-12-11-dead-code-removal-and-ui-debloating.md)部分重叠并互链：前者进一步补齐非 MiMo 在线包有效 `readTimeout`/`writeTimeout`、`streamGrowing` 尾音排干竞态与条件唤醒、`PcmSpeedProcessor.Stream` 4 KiB 输出合并及 `Mp3PcmDecoder.Stream` 跨帧重采样，后者移除已被取代的 `BaiduSpeech.synthesize`、`OnlineEngineAdapter.directory` 与 `OnlineWav.Stream.emittedBytes`。
 
@@ -72,3 +72,5 @@ Status: implemented
 
 - **收益**：思必驰、百度、Azure Speech、通用 HTTPS 及未来所有标准 `mp3`/`wav` 在线语音包自动获得边收边解、流式变速与 `Prepared.Growing` 增量起播能力，去掉 MP3 临时文件落盘，并统一具备脱敏网络阶段诊断与非账号音频缓存。
 - **代价与边界**：若上游服务端本身整段合成完毕才吐首字节（高 TTFB），客户端流式只能消除尾段下载、落盘、整段解码与整段变速等待，不能降低服务端自身生成耗时；百度多段长文本首段交付后若第二段返回业务错误，会立即终止报错而不会重放已播出的首段；无脚本 `online.yaml` 扩展（`POST form` / `raw-pcm`）留待有具体网关接入需求时单独立项。
+
+[历史快照：在线 MP3 解码失败与传输失败分开处理](../../archived/bug-fix/2026-12-01-online-mp3-decode-errors.md)

@@ -32,7 +32,7 @@ Status: implemented
 
 [流式等待与转发队列](../bug-fix/2026-12-16-streaming-timeouts-and-forward-queue.md)补充新连接首帧时限与超时恢复。
 
-[转发与系统 TTS 停声排查](../testing/2026-12-16-http-and-system-tts-stall-investigation.md)区分复用首帧检查与单次合成截止时间，记录进程可运行性的证据要求。
+[转发与系统 TTS 停声排查](../../archived/testing/2026-12-16-http-and-system-tts-stall-investigation.md)区分复用首帧检查与单次合成截止时间，记录进程可运行性的证据要求。
 
 [Android 安装包体积与 16 KB 提案](../../proposed/process/2026-12-16-android-apk-size-and-16kb.md)覆盖收缩构建中的 RuleWire 类名、规则缓存与子进程重连验证。
 
@@ -40,7 +40,7 @@ Status: implemented
 
 - 与[短段合并和预取](2026-12-04-online-speech-latency.md)部分重叠并互链：保留其三入口批次合并与系统 TTS 预取边界，补足阅读器单段下发时的后端首音与规划耗时。
 - 与[MiMo 增量交付与阶段诊断](2026-12-05-mimo-streaming-and-stage-timing.md)部分重叠并互链：复用其有界 `Prepared.Growing` 增量 spool 与出声后不重放边界，并扩展到 Edge（补齐非账号流式写缓存）；不改变 MiMo 协议与额度语义。
-- 与[在线 MP3 解码错误处理](../bug-fix/2026-12-01-online-mp3-decode-errors.md)部分重叠并互链：`OnlineEngineAdapter` 仍保留整文件 `decodeToPcm16` 的格式错误区分，受益于非阻塞轮询与快路径归一化。
+- 与[在线 MP3 解码错误处理](../../archived/bug-fix/2026-12-01-online-mp3-decode-errors.md)部分重叠并互链：`OnlineEngineAdapter` 仍保留整文件 `decodeToPcm16` 的格式错误区分，受益于非阻塞轮询与快路径归一化。
 - 与[通用在线语音包流式加速管线](2026-12-09-unified-online-streaming-pipeline.md)部分重叠并互链：后者复用本篇落地的 `Mp3FrameFramer`、`Mp3PcmDecoder.Stream` 与非账号流式写缓存机制，将其推广至全部 `OnlineEngineAdapter` 在线后端。
 - 与[全仓代码审查缺陷修复与热路径性能优化](../bug-fix/2026-12-11-codebase-audit-reliability-and-hotpath-fixes.md)及[全仓死代码清理与低风险去冗余](../simplification/2026-12-11-dead-code-removal-and-ui-debloating.md)部分重叠并互链：前者修补本篇引入的连接池归还顺序、`1005` 关闭码、握手取消、`MediaCodec` 泄漏/跨帧重采样及 `RulesProcessClient` 异常解绑边界，后者移除已被取代的 `decodeToPcm16` 与未使用 `EdgeTtsEngine` 构造参数。
 - 没有完全取代或需要归档的旧笔记。

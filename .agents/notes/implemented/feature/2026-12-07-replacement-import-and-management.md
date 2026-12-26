@@ -43,7 +43,7 @@ Status: implemented
 - [本机样本评估](../testing/2026-12-07-local-fixtures-and-replacement-assessment.md)部分重叠：保留原件和顺序证据；此次用户新授权替代此前仅做离线转换的范围，不覆盖历史评估结论。
 - [规则编解码归属](../architecture/2026-12-01-rule-codec-and-backup-settings.md)部分重叠：继续使用共同 JSON codec、锁与原子存储，格式适配归导入层。
 - [统一角色入口](../architecture/2026-12-03-unified-role-workspace.md)及[已否决预览提案](../../rejected/architecture/2026-12-03-role-configuration-convergence.md)部分重叠：复用列表组件，保持角色入口和按书测试边界，不重开预览语境需求。
-- [弹层稳定性](../bug-fix/2026-12-01-bottom-sheet-stability.md)部分重叠：继续使用既有弹层包装；[仓库精简](../simplification/2026-12-06-codebase-and-docs-streamlining.md)保有存储仅 schema 2 的决定。其余命中声音筛选、在线性能等无关，无完全取代或待归档记录。
+- [弹层稳定性](../bug-fix/2026-12-01-bottom-sheet-stability.md)部分重叠：继续使用既有弹层包装；[仓库精简](../../archived/simplification/2026-12-06-codebase-and-docs-streamlining.md)保有存储仅 schema 2 的决定。其余命中声音筛选、在线性能等无关，无完全取代或待归档记录。
 
 ## Alternatives considered
 

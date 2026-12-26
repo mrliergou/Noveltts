@@ -1,6 +1,7 @@
 # Agent Note: 听见他人声音时的弱归属
 
 Status: implemented
+Archived: 2026-12-25
 
 ## Problem
 

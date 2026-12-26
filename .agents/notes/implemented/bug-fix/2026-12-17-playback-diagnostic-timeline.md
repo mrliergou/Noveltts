@@ -10,7 +10,7 @@ Status: implemented
 
 [锁屏防挂起与 Edge 连接池收敛](2026-12-19-lockscreen-suspend-wakelock-and-edge-pool.md)基于本篇落地的正文交付与连接序号/关闭原因证据，改用 `CLOCK_BOOTTIME` 计时、补齐请求级唤醒锁并收敛 Edge 空闲池为 1 条 / 15 秒。
 
-检索日志限流、系统回调、流式超时和连接池。[容量与历史](../feature/2026-12-17-diagnostics-byte-budget-and-history.md)负责磁盘总量和筛选，[流式超时](2026-12-16-streaming-timeouts-and-forward-queue.md)负责等待预算，[Edge 连接池](../architecture/2026-12-09-edge-streaming-and-rules-ipc-cache.md)负责连接复用。保留这些约定及[实机判据](../testing/2026-12-16-http-and-system-tts-stall-investigation.md)，本文补足分阶段诊断和记录优先级。
+检索日志限流、系统回调、流式超时和连接池。[容量与历史](../feature/2026-12-17-diagnostics-byte-budget-and-history.md)负责磁盘总量和筛选，[流式超时](2026-12-16-streaming-timeouts-and-forward-queue.md)负责等待预算，[Edge 连接池](../architecture/2026-12-09-edge-streaming-and-rules-ipc-cache.md)负责连接复用。保留这些约定及[实机判据](../../archived/testing/2026-12-16-http-and-system-tts-stall-investigation.md)，本文补足分阶段诊断和记录优先级。
 
 ## Decision
 

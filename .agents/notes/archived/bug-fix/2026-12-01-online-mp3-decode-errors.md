@@ -1,6 +1,7 @@
 # Agent Note: 在线 MP3 解码失败与传输失败分开处理
 
 Status: implemented
+Archived: 2026-12-25
 
 ## Problem
 

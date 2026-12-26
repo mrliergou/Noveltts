@@ -109,8 +109,8 @@ Status: rejected — 操作与播放拆分已落地，窄状态投影样板已�
 
 - [架构收敛候选](2026-11-30-architecture-convergence.md)：部分重叠，本篇细化 A/B；旧篇保留总体候选与性能测量边界，身份已由实施笔记承接，双方互链，不完全取代。
 - [共享筛选](../../implemented/feature/2026-12-01-shared-voice-filters.md)、[声音入口](../../implemented/feature/2026-12-01-sound-entry-and-cost-guidance.md)、[Key 管理](../../implemented/feature/2026-12-01-saved-api-key-management.md)：部分重叠于状态/生命周期，本篇承接拆分约束，互链，原行为与待验范围继续有效。
-- [凭据恢复](../../implemented/bug-fix/2026-12-01-online-service-credential-recovery.md)、[MP3 错误分类](../../implemented/bug-fix/2026-12-01-online-mp3-decode-errors.md)：部分重叠于事务和音频边界，互链，禁止职责调整覆盖其决定。
-- [交接治理](../../implemented/process/2026-11-30-handoff-note-governance.md)、[听者归属](../../implemented/bug-fix/2026-12-01-heard-voice-attribution.md)：不承载运行时职责收敛决定，分类为无关，保持原样。
+- [凭据恢复](../../implemented/bug-fix/2026-12-01-online-service-credential-recovery.md)、[MP3 错误分类](../../archived/bug-fix/2026-12-01-online-mp3-decode-errors.md)：部分重叠于事务和音频边界，互链，禁止职责调整覆盖其决定。
+- [交接治理](../../implemented/process/2026-11-30-handoff-note-governance.md)、[听者归属](../../archived/bug-fix/2026-12-01-heard-voice-attribution.md)：不承载运行时职责收敛决定，分类为无关，保持原样。
 
 没有完全吸收、过时提案或需要归档的笔记。分节落地时只将对应已实施决定移入 implemented；若仍有未落地部分，拆出独立笔记并互链，不把整份专项提前标成 implemented。
 

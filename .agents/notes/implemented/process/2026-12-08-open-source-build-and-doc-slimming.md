@@ -32,7 +32,7 @@ Status: implemented
 
 按 构建、Gradle、gitignore、开源、文档精简、测试样本 检索活跃及 rejected 笔记：
 
-- 延续并更新[交接治理](2026-11-30-handoff-note-governance.md)与[仓库精简](../simplification/2026-12-06-codebase-and-docs-streamlining.md)：继续保持单点事实源与本机/公开边界，但将原先忽略的 Gradle 构建配置、标准 Wrapper 与排雷后的测试源码升格为公开仓库资产。
+- 延续并更新[交接治理](2026-11-30-handoff-note-governance.md)与[仓库精简](../../archived/simplification/2026-12-06-codebase-and-docs-streamlining.md)：继续保持单点事实源与本机/公开边界，但将原先忽略的 Gradle 构建配置、标准 Wrapper 与排雷后的测试源码升格为公开仓库资产。
 - 延续[测试资料与替换评估](../testing/2026-12-07-local-fixtures-and-replacement-assessment.md)：真实第三方语音包、小说与替换原件仍严格留在被忽略的 `test-fixtures/`，所有读取该目录的测试均使用条件跳过，不阻断公开单测。
 - 无过时提案或需要归档的活跃笔记。
 

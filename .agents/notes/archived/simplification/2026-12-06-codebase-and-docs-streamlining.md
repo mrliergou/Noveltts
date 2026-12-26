@@ -1,6 +1,7 @@
 # Agent Note: 清理死代码、旧格式兼容包袱、冗余状态投影与一次性探针
 
 Status: implemented
+Archived: 2026-12-25
 
 ## Problem
 

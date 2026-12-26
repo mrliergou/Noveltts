@@ -46,7 +46,7 @@ Status: implemented
 
 - **部分取代并互链**：[按书收集人物候选](../feature/2026-12-01-book-character-candidates.md) — 保留其按书独立开关、成功后记录、版本乐观校验、忽略列表与 `book-roles.json` schema 1 兼容边界；本篇取代其旧的纯黑名单提取与单次直通自动加入逻辑。
 - **部分取代并互链**：[统一三入口旁白并明确书籍与全局角色职责边界](2026-12-02-voice-and-role-rule-boundaries.md) — 保留 `autoAdoptCharacters` 开关职责、声音池重配与回落不改绑约束；本篇将自动加入细化为两阶段分级证据转正。
-- **部分重叠并互链**：[统一角色入口并支持书籍人物跨书复用](2026-12-03-unified-role-workspace.md)、[听见他人声音时的弱归属](../bug-fix/2026-12-01-heard-voice-attribution.md)、[全局性别提示规则](../feature/2026-12-08-gender-hint-rules.md) 与 [自动配音后续提案](../../proposed/feature/2026-12-08-voice-pool-defaults-and-gender-rules.md) — 继续严格遵守本书证据优先、感官声源边界及身份发现与配音偏好解耦。
+- **部分重叠并互链**：[统一角色入口并支持书籍人物跨书复用](2026-12-03-unified-role-workspace.md)、[听见他人声音时的弱归属](../../archived/bug-fix/2026-12-01-heard-voice-attribution.md)、[全局性别提示规则](../feature/2026-12-08-gender-hint-rules.md) 与 [自动配音后续提案](../../proposed/feature/2026-12-08-voice-pool-defaults-and-gender-rules.md) — 继续严格遵守本书证据优先、感官声源边界及身份发现与配音偏好解耦。
 - **无关**：[角色配置与预览收敛](../../rejected/architecture/2026-12-03-role-configuration-convergence.md)、[按性别自动分池](../../rejected/feature/2026-12-04-gender-aware-voice-pool.md)。
 - **后续修补与精简互链**：[全仓代码审查缺陷修复与热路径性能优化](../bug-fix/2026-12-11-codebase-audit-reliability-and-hotpath-fixes.md)（补齐对侧冲突守卫、`SINGLE_SURNAMES` 去 `'第'`/`'五'` 与 `DialogueSessionMemory` 摘要/时钟回拨修复）及[全仓死代码清理与低风险去冗余](../simplification/2026-12-11-dead-code-removal-and-ui-debloating.md)（统一 `SpeechCues` 与 `GenderHintBuiltin` 复姓表、移除 `TextPipeline.quotePairs` 重复定义）。
 
@@ -82,3 +82,5 @@ Status: implemented
 
 - **收益**：消除同一角色因不同情绪词被分裂成多个假人物的根源，保证同人不同语气声音一致；真机暴露的全部 7 类误报清零，双体裁 50 万字压测自动入表精准率达到 100%；外部阅读器逐段模式下的裸引语归属覆盖率翻倍以上，同时保持零新依赖、零新磁盘缓存、APK 体积几乎零变化与 `book-roles.json` schema 1 完全兼容。
 - **代价与边界**：B 档非姓氏译名与泛职业需 2 次独立对话才自动转正，仅出场说 1 句话的龙套会停留在待确认候选区等待第二次出场或人工确认；短时会话记忆依赖外部阅读器顺序发段与停止时触发 `onStop()`，若阅读器在未调用 `onStop()` 且 90 秒内跨非章节界手动跳转，首条裸引语可能短暂承接上一位说话人（可在设置中将「未指明说话人」切为「用默认对话音色」彻底关闭）；对不含问句提示的双人交替裸对白，保守沿用上一说话人而非激进轮转。
+
+[历史快照：听见他人声音时的弱归属](../../archived/bug-fix/2026-12-01-heard-voice-attribution.md)

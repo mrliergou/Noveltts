@@ -4,7 +4,7 @@ Status: implemented
 
 ## Problem
 
-在 [2026-12-06 全仓精简](2026-12-06-codebase-and-docs-streamlining.md) 之后，随着 `1.2.4` 开源改造与 `1.2.5` Edge/通用在线流式管线、角色识别重构的连续推进，源码中积累了一批已被新管线完全取代的零引用死代码、遗留构造参数、写后即弃数据字段、重复常量/界面区块及超大单文件维护负担。
+在 [2026-12-06 全仓精简](../../archived/simplification/2026-12-06-codebase-and-docs-streamlining.md) 之后，随着 `1.2.4` 开源改造与 `1.2.5` Edge/通用在线流式管线、角色识别重构的连续推进，源码中积累了一批已被新管线完全取代的零引用死代码、遗留构造参数、写后即弃数据字段、重复常量/界面区块及超大单文件维护负担。
 
 ## Decision
 
@@ -26,7 +26,7 @@ Status: implemented
 
 ## Existing decisions
 
-- 与[代码与文档精简](2026-12-06-codebase-and-docs-streamlining.md)部分重叠并互链：延续其按生产调用证据清理死代码的原则，收口 12-06 之后新演进遗留的旧路径，不取代旧篇已完成记录。
+- 与[代码与文档精简](../../archived/simplification/2026-12-06-codebase-and-docs-streamlining.md)（已归档）部分重叠并互链：延续其按生产调用证据清理死代码的原则，收口 12-06 之后新演进遗留的旧路径。
 - 与[通用在线语音包流式加速管线](../architecture/2026-12-09-unified-online-streaming-pipeline.md)及[Edge 流式解码与规则缓存](../architecture/2026-12-09-edge-streaming-and-rules-ipc-cache.md)部分重叠并互链：清理其流式改造完成后不再调用的整文件 `decodeToPcm16`、`BaiduSpeech.synthesize` 与 `OnlineEngineAdapter.directory`。
 - 与同期[全仓缺陷修复与热路径性能优化](../bug-fix/2026-12-11-codebase-audit-reliability-and-hotpath-fixes.md)配套实施、职责分离。
 - 沿用[状态职责与重复逻辑](../../rejected/architecture/2026-12-01-state-ownership-and-duplication.md)的结论，不重写 `MainViewModel`。
@@ -50,3 +50,5 @@ Status: implemented
 
 - **收益**：净删除 ~280+ 行零引用生产死代码与冗余封装，消除 `BgmPlayer` 隐性非 Application Context 字段滞留风险，统一复姓表、引号表与配音偏好文案单一事实源，并将 935 行 `SettingsSections.kt` 拆分为 3 个职责清晰的同包文件降低后续维护与合并冲突成本。
 - **代价与边界**：`MultiSegmentSynthesizer` 构造参数 `spoolDir` 改为必填非空 `File`（全部生产与测试调用均已满足）；若未来确需整文件 `MediaExtractor` MP3 解码，需从历史实现按当前取消与预算契约重新接入。
+
+[历史快照：清理死代码、旧格式兼容包袱、冗余状态投影与一次性探针](../../archived/simplification/2026-12-06-codebase-and-docs-streamlining.md)
