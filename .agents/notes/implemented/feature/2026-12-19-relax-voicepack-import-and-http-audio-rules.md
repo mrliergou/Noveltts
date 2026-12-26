@@ -15,7 +15,7 @@ Status: implemented
 
 ## Decision
 
-在**严格保留「不执行 YAML 脚本/URL 模板、不抓 WebView 登录态、公网明文 HTTP 禁发凭据、请求字段禁止写凭据名」安全底线**的前提下，分四点放宽解析、注册、路由与声明式协议规则，使所有符合现有后端能力的语音包都能直接入库并参与朗读；未接入协议的引擎（如 `msctts`、`volcengine`、`sogou`、`iflytek`、`vivo`、`bdetts`）保持原样不注册。
+在**严格保留「不执行 YAML 脚本/URL 模板、不抓 WebView 登录态、公网明文 HTTP 禁发凭据、请求字段禁止写凭据名」安全底线**的前提下，分四点放宽解析、注册、路由与声明式协议规则，使所有符合现有后端能力的语音包都能直接入库并参与朗读；未接入协议的引擎（如 `msctts`、`sogou`、`iflytek`、`vivo`、`bdetts`）保持原样不注册；`huoshan`（火山翻译）已于 2026-12-24 由[火山翻译在线引擎接入笔记](2026-12-24-huoshan-online-engine-port.md)接入。
 
 ### 1. 原版双 YAML 按引擎放开并按引擎解析连接
 
@@ -65,7 +65,7 @@ Status: implemented
 ### 方案 B：为 `mstrans` / `clipchamp` 独立抓包接入微软翻译或 Clipchamp 网页登录态
 
 最强理由：可原生支持 Clipchamp 风格参数（`style`/`styleDegree`）以及部分 Edge Read Aloud 端点可能拒绝的冷门微软音色。
-否决原因：Clipchamp 依赖 WebView 登录提取 `localStorage.token`，微软翻译依赖非官方私有授权流程，违反本仓库「不引入 WebView 抓态、不逆向私有登录接口」边界且极易随上游改动失效；直接路由到现有 Edge 后端零额外维护成本，绝大多数标准 Neural 短名开箱可用，个别 Edge 端点不支持的旧音色可由用户通过内置批测/隐藏功能剔除。
+否决原因：Clipchamp 依赖 WebView 登录提取 `localStorage.token`，微软翻译依赖非官方私有授权流程，违反本仓库「不引入 WebView 抓态、不接入非公开登录授权」边界且极易随上游改动失效；直接路由到现有 Edge 后端零额外维护成本，绝大多数标准 Neural 短名开箱可用，个别 Edge 端点不支持的旧音色可由用户通过内置批测/隐藏功能剔除。
 
 ### 方案 C：放开 `http-audio` 任意明文 `http://`（不区分公网与局域网）
 

@@ -29,6 +29,7 @@ object OriginalPackParser {
         OnlinePack.AISPEECH -> OnlinePack.aispeech
         OnlinePack.BAIDU -> OnlinePack.baidu
         OnlinePack.AZURE -> OnlinePack.azure()
+        OnlinePack.HUOSHAN -> OnlinePack.huoshan
         else -> null
     }
 

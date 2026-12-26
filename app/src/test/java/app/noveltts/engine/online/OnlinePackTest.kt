@@ -307,6 +307,62 @@ class OnlinePackTest {
             } finally { dir.deleteRecursively() }
         }
     }
+
+    @Test fun huoshanBuiltinProviderParsesExportsAndUsesFixedConnection() {
+        val text = JSONObject()
+            .put("schemaVersion", 1).put("packId", "on-huoshan-test").put("revision", 1)
+            .put("provider", OnlinePack.HUOSHAN).put("name", "火山翻译")
+            .put("voices", org.json.JSONArray().put(JSONObject()
+                .put("code", "hs-1").put("providerVoiceId", "tts.other.BV050_streaming")
+                .put("name", "新新").put("locale", "zh-CN")))
+            .toString()
+        val pack = OnlinePack.parse(text)
+        assertEquals(OnlinePack.huoshan, pack.connection)
+        assertEquals(OnlinePack.HUOSHAN, pack.engines.single().code)
+        assertTrue(pack.engines.single().supported)
+        assertTrue(pack.voices.single().isOnline)
+        assertEquals("免填写 Key", VoiceCosts.describe(OnlinePack.HUOSHAN, pack.connection, online = true).label)
+        val withConnection = JSONObject(text).put("connection", JSONObject().put("origin", "https://evil.test")).toString()
+        assertTrue(runCatching { OnlinePack.parse(withConnection) }.isFailure)
+        val output = ByteArrayOutputStream()
+        SpeakerDirectory.export(pack, pack.voices, output)
+        ZipInputStream(output.toByteArray().inputStream()).use { zip ->
+            assertEquals("online.yaml", zip.nextEntry.name)
+            val exported = zip.readBytes().decodeToString()
+            assertFalse(exported.contains("connection"))
+            val next = OnlinePack.parse(exported)
+            assertEquals(pack.id, next.id)
+            assertEquals("2", next.version)
+            assertEquals(OnlinePack.huoshan, next.connection)
+            assertEquals(pack.voices, next.voices)
+        }
+    }
+
+    @Test fun originalHuoshanFixtureRegistersBuiltinConnectionWithoutTemplateExecution() {
+        val zipFile = File(root, "test-fixtures/voicepacks").listFiles().orEmpty().firstOrNull { it.name.contains("火山翻译") }
+        org.junit.Assume.assumeNotNull(zipFile)
+        val dir = java.nio.file.Files.createTempDirectory("original-huoshan").toFile()
+        try {
+            java.util.zip.ZipFile(zipFile!!).use { z ->
+                for (name in listOf("config.yaml", "engines.yaml")) {
+                    File(dir, name).writeBytes(z.getInputStream(z.getEntry(name)).use { it.readBytes() })
+                }
+            }
+            val pack = OriginalPackParser.parse(dir)
+            assertEquals(243, pack.voices.size)
+            assertTrue(pack.engines.single().supported)
+            assertTrue(pack.voices.all { it.isOnline })
+            assertEquals(OnlinePack.huoshan, pack.connection)
+            assertEquals(OnlinePack.huoshan, pack.connectionFor(OnlinePack.HUOSHAN))
+            File(dir, "engines.yaml").appendText("\n# template ignored\n")
+            val modified = OriginalPackParser.parse(dir)
+            assertNotEquals(pack.id, modified.id)
+            assertEquals(OnlinePack.huoshan, modified.connection)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
 }
 
 internal fun wav(): ByteArray {

@@ -10,6 +10,7 @@ import app.noveltts.data.online.OnlineUsageStore
 import app.noveltts.data.online.ServiceKeyScheduler
 import app.noveltts.data.voicepack.OnlineAccounts
 import app.noveltts.data.voicepack.OnlineConnection
+import app.noveltts.data.voicepack.OnlinePack
 import app.noveltts.data.voicepack.VoiceDescriptor
 import app.noveltts.engine.Category
 import app.noveltts.engine.DiagnosticsLog
@@ -417,6 +418,60 @@ internal class OnlineEngineAdapter(
                         complete()
                         break
                     }
+                    if (engineCode == OnlinePack.HUOSHAN) {
+                        val (processor, complete) = openStreamSink(localRate = request.rate)
+                        var totalNormalizedBytes = 0L
+                        var failedHttp = false
+                        for (part in HuoshanSpeech.chunks(request.text)) {
+                            checkActive()
+                            val http = HuoshanSpeech.request(
+                                cfg.origin, cfg.path, descriptor.providerVoiceId, descriptor.localeTag, part,
+                            )
+                            execute(http).use { response ->
+                                if (!response.isSuccessful) {
+                                    if (!done.get() && (!request.voiceCheck || response.code == 401) &&
+                                        !descriptor.draftPreview && accountCurrent(descriptor)
+                                    ) report(descriptor, response.code)
+                                    fail(response.code, httpStatus(response.code))
+                                    failedHttp = true
+                                    return@use
+                                }
+                                val body = response.body ?: throw IOException()
+                                AudioBudget.check(0, body.contentLength().coerceAtLeast(0), AudioBudget.COMPRESSED, "在线音频")
+                                val audio = HuoshanSpeech.decodeAudio(HuoshanSpeech.readBody(body, ::checkActive))
+                                // 服务不接受语速/音调参数：多段共用单个本地变速流增量交付，音调由服务固定。
+                                val emitPcm: (ByteArray) -> Unit = { pcm ->
+                                    AudioBudget.check(totalNormalizedBytes, pcm.size.toLong(), AudioBudget.NORMALIZED_PCM, "火山合成")
+                                    totalNormalizedBytes += pcm.size
+                                    processor.append(pcm)
+                                }
+                                when (audio.format) {
+                                    HuoshanSpeech.AudioFormat.WAV -> {
+                                        val wavStream = OnlineWav.Stream(request.volume, ::checkActive, emitPcm)
+                                        try {
+                                            wavStream.feed(audio.bytes, 0, audio.bytes.size)
+                                            wavStream.finish()
+                                        } catch (_: IllegalArgumentException) {
+                                            throw HuoshanSpeech.Failure(SynthesisError.UNSUPPORTED_AUDIO, "火山语音返回了不支持的音频格式")
+                                        }
+                                    }
+                                    HuoshanSpeech.AudioFormat.MP3 -> {
+                                        decodeMp3Bytes(
+                                            audio.bytes,
+                                            request.volume,
+                                            request.deadlineNanos,
+                                            { done.get() || closed },
+                                            ::checkActive,
+                                            emitPcm,
+                                        )
+                                    }
+                                }
+                            }
+                            if (failedHttp) break
+                        }
+                        if (!failedHttp) complete()
+                        break
+                    }
                     val http = OnlineRequests.synthesis(cfg, secret, descriptor.providerVoiceId, descriptor.localeTag, request, descriptor.style,
                         descriptor.speechInstruction)
                     var retryAuth = false
@@ -485,6 +540,8 @@ internal class OnlineEngineAdapter(
             catch (e: BaiduSpeech.Failure) {
                 if (!done.get() && (!request.voiceCheck || e.status == 401) && !descriptor.draftPreview && accountCurrent(descriptor)) report(descriptor, e.status)
                 fail(e.status, e.message ?: "百度合成失败")
+            } catch (e: HuoshanSpeech.Failure) {
+                fail(e.code, e.message ?: "火山语音合成失败")
             } catch (e: ResourceLimitException) { fail(SynthesisError.RESOURCE_LIMIT, "在线音频超过资源上限") }
             catch (e: OutOfMemoryError) { fail(SynthesisError.RESOURCE_LIMIT, "在线音频内存不足") }
             catch (e: Exception) {
@@ -589,6 +646,40 @@ internal class OnlineEngineAdapter(
                 }
             }
             try {
+                decoder.finish()
+            } catch (e: ResourceLimitException) {
+                throw e
+            } catch (e: StreamFailure) {
+                throw e
+            } catch (e: android.media.MediaCodec.CodecException) {
+                checkActive()
+                throw StreamFailure(SynthesisError.UNSUPPORTED_AUDIO, "设备无法解码本次 MP3")
+            } catch (e: IOException) {
+                checkActive()
+                throw StreamFailure(SynthesisError.UNSUPPORTED_AUDIO, "在线 MP3 无法解码")
+            } catch (e: IllegalArgumentException) {
+                checkActive()
+                throw StreamFailure(SynthesisError.UNSUPPORTED_AUDIO, "不支持的音频内容")
+            }
+            if (decoder.emittedBytes <= 0L) {
+                checkActive()
+                throw StreamFailure(SynthesisError.UNSUPPORTED_AUDIO, "在线 MP3 无法解码")
+            }
+        }
+    }
+
+    private fun decodeMp3Bytes(
+        bytes: ByteArray,
+        gain: Float,
+        deadlineNanos: Long?,
+        cancelled: () -> Boolean,
+        checkActive: () -> Unit,
+        onPcm: (ByteArray) -> Unit,
+    ) {
+        mp3DecoderFactory(gain, deadlineNanos, cancelled, onPcm).use { decoder ->
+            try {
+                checkActive()
+                decoder.feed(bytes, 0, bytes.size)
                 decoder.finish()
             } catch (e: ResourceLimitException) {
                 throw e

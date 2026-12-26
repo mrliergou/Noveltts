@@ -17,7 +17,7 @@ Status: implemented
   - `on-edge-all` r1：实时 Edge 目录全部 309 个音色，142 个 locale。
   - `on-baidu-zh` r2：官方音色表全部 84 个 `per`，`code` 为 `bd-per-<per>`；与示例包 `on-baidu-zh` r1 的 `bd-per-0`、`bd-per-4114` 兼容，可原地更新。
 - 目录核对结果（2026-12-21）：Edge 中文 14 个与旧包一致（无新增中文）；旧包没有的 3 个新英文音色为 `en-AU-WilliamMultilingualNeural`、`en-GB-HollieNeural`、`en-GB-OliverNeural`；旧包已不在实时列表的 6 个英文音色为 `en-AU-WilliamNeural`、`en-GB-LibbyNeural`、`en-GB-MaisieNeural`、`en-GB-RyanNeural`、`en-GB-SoniaNeural`、`en-GB-ThomasNeural`。百度官方 84 个音色（大模型 23、臻品 50、精品 7、基础 4），其中 6 个“超拟人多情感”音色标注了情感列表；可用性仍需按账号音库权限与试听确认。
-- `mstrans` / `clipchamp` 继续由 `EngineManager` 路由到 `EdgeTtsEngine`：旧清单与实时 Edge 不一致的短名不作为可用依据，更新建议使用 `on-edge-all` 或 `on-edge-zh-en`。思必驰内置 56 条（静态清单，无公开目录可刷新）与微软 Embedded 离线包（无新增公开音色）保持原样；八个未接入引擎的旧包不更新（离线引擎方向已放弃）。
+- `mstrans` / `clipchamp` 继续由 `EngineManager` 路由到 `EdgeTtsEngine`：旧清单与实时 Edge 不一致的短名不作为可用依据，更新建议使用 `on-edge-all` 或 `on-edge-zh-en`。思必驰内置 56 条（静态清单，无公开目录可刷新）与微软 Embedded 离线包（无新增公开音色）保持原样；未接入引擎中 `huoshan` 已于 2026-12-24 由[火山翻译在线引擎接入笔记](2026-12-24-huoshan-online-engine-port.md)接入，其余旧包不更新（离线引擎方向已放弃）。
 
 ### 2. 参数支持边界（含本次核对的新参数）
 
@@ -27,6 +27,7 @@ Status: implemented
   - `edgetts`：SSML `prosody` 的 rate、pitch；音量本地增益；不发送 `mstts:express-as`。实时目录的 `VoiceTag`（ContentCategories / VoicePersonalities，如 Warm、Lively、Passion）只是标签，不是可调参数。
   - `microsoft` Embedded：SSML rate、pitch；无 style/role 支持。
   - `bdotts`：`BaiduSpeech.synthesizeStream` 发送 `per`、`spd`（rate×5，0..15）、`pit`（pitch×5，0..15）、`vol=5`（音量本地处理），不发情感参数；官方 6 个多情感音色的情感值当前不可调。
+  - `huoshan`：火山翻译内置匿名接口（2026-12-24 接入，见[火山翻译在线引擎接入笔记](2026-12-24-huoshan-online-engine-port.md)）；按句 300 字分段 POST JSON 增量流式交付，返回 Base64 WAV 或 MP3 统一解码重采样至 24 kHz 单声道 PCM16；rate 本地变速不变调、volume 本地处理、pitch 由服务固定。原版双 YAML 与新格式 `online.yaml` 均绑定内置连接，不执行包内模板。
   - `http_aispeech`：语速用 inverseRate（0.5–2）映射，音量固定、音调未映射。
   - `http-audio`：声明式字段只支持 `{text}`、`{providerVoiceId}`、`{rate}`、`{pitch}`、`{volume}` 占位符（GET query / POST json / POST form）；仍不支持脚本、签名、轮询、WebSocket、Base64 音频。
   - 新格式 `online.yaml`：`defaults.rate/pitch/volume`；`styles` 与 `defaults.style` 仅 `azure-speech` 支持，经 `mstts:express-as` 发送，UI 可试听、逐音色覆盖、导出；Edge、思必驰、百度不支持 styles。新格式 schema 不含 `gender`、`desc`。
@@ -39,6 +40,7 @@ Status: implemented
 - [通用在线语音包流式加速管线与协议边界](../architecture/2026-12-09-unified-online-streaming-pipeline.md)：在线音频格式、流式与解码契约不变。
 - [语音包分组层级与音色可用性反馈](2026-12-15-voice-pack-grouping-and-availability.md)：刷新包新增音色沿用同样的分组/可用性呈现。
 - [1.4.0 独立引擎扩展体系与现成语音包适配](../../rejected/architecture/2026-12-16-independent-engine-adapters.md)（已否决）：离线引擎方向已放弃，本次只更新在线包。
+- [接入火山翻译在线引擎（huoshan）](2026-12-24-huoshan-online-engine-port.md)：补上目录刷新时仍未接入的 `huoshan`，并更新上文的未接入引擎与参数边界。
 
 ## Alternatives considered
 
@@ -51,5 +53,5 @@ Status: implemented
 
 - 用户可在“语音包 → 导入本地 zip”导入三个派生包。`packId` 与旧原版包不同，旧包上的角色绑定需要重新选声，原包可保留；`on-baidu-zh` r2 可原地更新已导入的示例包 `on-baidu-zh` r1。
 - 更新包只在本地 `test-fixtures/voicepacks-derived/`，不进入 Git/Release；每次刷新需重新拉取来源、用 `tools/New-OnlineVoicePack.ps1` 校验并把摘要写回 manifest。
-- 未做真机导入与真实合成：新百度 `per` 的开通权限/听感、Edge 新英文音色的实际合成仍需在设备上逐项验证；本次只验证了 schema、locale 与原包哈希未变。
+- 真机替换与验证（一加 PJX110 / `1.3.1-beta.14 (33)`，2026-12-25）：已将旧原版 Edge 中英包与百度在线包替换为 `on-edge-zh-en` r1（58 音色）与 `on-baidu-zh` r2（84 音色），并与 `on-huoshan-all` r1（243 音色）、保留的思必驰原包（56 音色）共同通过 `/voices` 加载（合计 441 个语音包音色，0 报错）；`on-edge-zh-en` 默认旁白（`zh-CN-YunxiNeural`）连测 3 句、火山 WAV/MP3 与思必驰均 200 返回合法 WAV。新百度 `per` 的账号音库权限与 Edge 新增英文音色仍需按需在设备逐项试听确认。
 - 参数边界保持现状：清单刷新不等于新增参数能力；要支持情感或风格必须另行改代码与 schema。

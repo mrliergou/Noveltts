@@ -923,4 +923,161 @@ class OnlineHttpsTest {
             localServer.stop(0)
         }
     }
+
+    @Test fun huoshanSynthesisSendsJsonAndDecodesBase64WavOverTls() {
+        val captured = java.util.concurrent.atomic.AtomicReference<String>()
+        route("/huoshan-ok") { e ->
+            captured.set(e.requestBody.readBytes().decodeToString())
+            e.responseHeaders.add("Content-Type", "application/json; charset=utf-8")
+            val payload = JSONObject()
+                .put("audio", JSONObject().put("data", java.util.Base64.getEncoder().encodeToString(wav())))
+                .put("base_resp", JSONObject().put("status_code", 0).put("status_message", ""))
+                .toString()
+            e.send(200, payload.toByteArray())
+        }
+        val conn = OnlineConnection(origin, "none", "/huoshan-ok", "POST", format = "wav")
+        val adapter = OnlineEngineAdapter(OnlinePack.HUOSHAN, client, { null }, { true })
+        try {
+            val res = Result()
+            adapter.synthesize(
+                voice(conn).copy(engineCode = OnlinePack.HUOSHAN, providerVoiceId = "tts.other.BV050_streaming", localeTag = "zh-CN"),
+                SynthesisRequest("你好"),
+                res,
+            )
+            res.await()
+            assertEquals(0, res.error)
+            assertEquals(12, res.bytes)
+            assertEquals("start:24000:1", res.calls.first())
+            assertEquals("done", res.calls.last())
+            val json = JSONObject(captured.get())
+            assertEquals("tts.other.BV050_streaming", json.getString("speaker"))
+            assertEquals("zh", json.getString("language"))
+            assertEquals("你好", json.getString("text"))
+        } finally {
+            adapter.shutdown()
+        }
+    }
+
+    @Test fun huoshanSynthesisDecodesBase64Mp3OverTls() {
+        val id3Mp3 = byteArrayOf('I'.code.toByte(), 'D'.code.toByte(), '3'.code.toByte(), 4, 0, 0, 0, 0, 0, 0, 0xFF.toByte(), 0xFB.toByte(), 0x90.toByte(), 0x00)
+        route("/huoshan-mp3") { e ->
+            e.responseHeaders.add("Content-Type", "application/json; charset=utf-8")
+            val payload = JSONObject()
+                .put("audio", JSONObject().put("data", java.util.Base64.getEncoder().encodeToString(id3Mp3)))
+                .put("base_resp", JSONObject().put("status_code", 0).put("status_message", ""))
+                .toString()
+            e.send(200, payload.toByteArray())
+        }
+        val conn = OnlineConnection(origin, "none", "/huoshan-mp3", "POST", format = "wav")
+        val seenMp3 = java.io.ByteArrayOutputStream()
+        val adapter = OnlineEngineAdapter(
+            OnlinePack.HUOSHAN,
+            client,
+            { null },
+            { true },
+            mp3DecoderFactory = { _, _, _, onPcm ->
+                object : OnlineMp3Decoder {
+                    override var emittedBytes: Long = 0L
+                    override fun feed(chunk: ByteArray, offset: Int, length: Int) {
+                        seenMp3.write(chunk, offset, length)
+                        val pcm = ByteArray(16) { 2 }
+                        emittedBytes += pcm.size
+                        onPcm(pcm)
+                    }
+                    override fun finish() = Unit
+                    override fun close() = Unit
+                }
+            },
+        )
+        try {
+            val res = Result()
+            adapter.synthesize(
+                voice(conn).copy(engineCode = OnlinePack.HUOSHAN, providerVoiceId = "zh_female_story", localeTag = "zh-CN"),
+                SynthesisRequest("你好"),
+                res,
+            )
+            res.await()
+            assertEquals(0, res.error)
+            assertEquals(16, res.bytes)
+            assertArrayEquals(id3Mp3, seenMp3.toByteArray())
+            assertEquals("start:24000:1", res.calls.first())
+            assertEquals("done", res.calls.last())
+        } finally {
+            adapter.shutdown()
+        }
+    }
+
+    @Test fun huoshanLongTextChunksStreamFirstPartBeforeSecondReturns() {
+        val seenTexts = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val firstAudioEmitted = CountDownLatch(1)
+        val releaseSecond = CountDownLatch(1)
+        val calls = AtomicInteger()
+        route("/huoshan-chunked") { e ->
+            val reqJson = JSONObject(e.requestBody.readBytes().decodeToString())
+            seenTexts.add(reqJson.getString("text"))
+            if (calls.incrementAndGet() == 2) {
+                assertTrue(releaseSecond.await(5, TimeUnit.SECONDS))
+            }
+            e.responseHeaders.add("Content-Type", "application/json; charset=utf-8")
+            val payload = JSONObject()
+                .put("audio", JSONObject().put("data", java.util.Base64.getEncoder().encodeToString(wav())))
+                .put("base_resp", JSONObject().put("status_code", 0).put("status_message", ""))
+                .toString()
+            e.send(200, payload.toByteArray())
+        }
+        val conn = OnlineConnection(origin, "none", "/huoshan-chunked", "POST", format = "wav")
+        val adapter = OnlineEngineAdapter(OnlinePack.HUOSHAN, client, { null }, { true })
+        val longText = "这是一段用于测试分段流式交付的句子。".repeat(25)
+        try {
+            val done = CountDownLatch(1)
+            val totalBytes = AtomicInteger()
+            var error = 0
+            adapter.synthesize(
+                voice(conn).copy(engineCode = OnlinePack.HUOSHAN, providerVoiceId = "tts.other.BV050_streaming", localeTag = "zh-CN"),
+                SynthesisRequest(longText),
+                object : SynthesisListener {
+                    override fun onStart(sampleRateHz: Int, audioFormat: Int, channelCount: Int) = Unit
+                    override fun onAudio(pcm: ByteArray, offset: Int, length: Int) {
+                        totalBytes.addAndGet(length)
+                        firstAudioEmitted.countDown()
+                    }
+                    override fun onComplete() = done.countDown()
+                    override fun onError(code: Int, message: String?) { error = code; done.countDown() }
+                },
+            )
+            assertTrue("第一段音频应在第二段返回前送达", firstAudioEmitted.await(5, TimeUnit.SECONDS))
+            releaseSecond.countDown()
+            assertTrue(done.await(5, TimeUnit.SECONDS))
+            assertEquals(0, error)
+            assertEquals(2, seenTexts.size)
+            assertEquals(longText, seenTexts.joinToString(""))
+            assertEquals(24, totalBytes.get())
+        } finally {
+            releaseSecond.countDown()
+            adapter.shutdown()
+        }
+    }
+
+    @Test fun huoshanReportsUnsupportedAudioOnHttp200MalformedJson() {
+        route("/huoshan-bad") { e ->
+            e.responseHeaders.add("Content-Type", "application/json")
+            e.send(200, "not-json".toByteArray())
+        }
+        val conn = OnlineConnection(origin, "none", "/huoshan-bad", "POST", format = "wav")
+        val adapter = OnlineEngineAdapter(OnlinePack.HUOSHAN, client, { null }, { true })
+        try {
+            val res = Result()
+            adapter.synthesize(
+                voice(conn).copy(engineCode = OnlinePack.HUOSHAN, providerVoiceId = "tts.other.BV050_streaming"),
+                SynthesisRequest("x"),
+                res,
+            )
+            res.await()
+            assertEquals(SynthesisError.UNSUPPORTED_AUDIO, res.error)
+            assertEquals(0, res.bytes)
+        } finally {
+            adapter.shutdown()
+        }
+    }
+
 }

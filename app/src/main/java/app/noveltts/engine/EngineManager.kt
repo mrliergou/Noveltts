@@ -156,4 +156,5 @@ private fun defaultEngineAdapters(
     app.noveltts.engine.online.OnlineEngineAdapter(context, app.noveltts.data.voicepack.OnlinePack.HTTP),
     app.noveltts.engine.online.OnlineEngineAdapter(context, app.noveltts.data.voicepack.OnlinePack.AZURE),
     app.noveltts.engine.online.OnlineEngineAdapter(context, app.noveltts.data.voicepack.OnlinePack.AISPEECH),
+    app.noveltts.engine.online.OnlineEngineAdapter(context, app.noveltts.data.voicepack.OnlinePack.HUOSHAN),
 )

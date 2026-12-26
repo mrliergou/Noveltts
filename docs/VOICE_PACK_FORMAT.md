@@ -13,6 +13,7 @@
 | `http-audio` | 用户指定声明式 HTTP(S) 服务（在线） | 公网强制 HTTPS，本机与私有局域网允许 HTTP；支持 `GET query`、`POST json`、`POST form` 与内联占位符模板 |
 | `microsoft` | 微软 Embedded Speech（离线） | 可以，需要包内带 `microsoft/<voiceCode>` 模型目录，并提供包内 `license.txt` 或全局许可证 |
 | `bdotts` | 百度短文本在线合成 | 支持原版双 YAML 与 `online.yaml`，原版包按映射表或 `param`/`code` 首位数字自动提取 `per`；需连接自己的百度语音合成资源与对应音库权限 |
+| `huoshan` | 火山翻译在线 TTS（MultiTTS 原版 `huoshan` 在线包） | 支持原版双 YAML 与 `online.yaml`，绑定内置 `https://translate.volcengine.com/crx/tts/v1/` 匿名接口、不执行包内模板；返回 Base64 WAV 或 MP3 由应用统一解码重采样到 24 kHz 单声道 PCM16；语速本地变速不变调，音量本地处理，音调由服务固定 |
 | `xfpeiyin`、`bdetts` 等 | — | 不支持合成；可在包详情看到声明，但音色不会注册给系统 |
 
 ## 原版双 YAML 语音包（推荐）
@@ -59,7 +60,7 @@ microsoft:
 | `name` | 否 | 显示名，缺省用 `code` |
 | `locale` | 否 | 缺省按 `code` 推断，再缺省 `zh-CN` |
 | `gender` | 否 | `1` 男，`2` 女，其他不标注 |
-| `type` | 否 | `1` 视为在线；已接入的在线引擎（`edgetts`、`mstrans`、`clipchamp`、`http_aispeech`、`bdotts`、`azure-speech`）下的音色一律视为在线 |
+| `type` | 否 | `1` 视为在线；已接入的在线引擎（`edgetts`、`mstrans`、`clipchamp`、`http_aispeech`、`bdotts`、`azure-speech`、`huoshan`）下的音色一律视为在线 |
 | `speed` / `pitch` / `volume` | 否 | 该音色的默认倍率，缺省 `1.0` |
 | `desc` / `note` / `avatar` | 否 | 描述、备注、头像，仅用于展示 |
 
@@ -202,7 +203,7 @@ ZIP 根目录只放 `online.yaml`。可以使用 YAML 或 JSON 语法。包声�
 | `providerVoiceId`、`name`、`locale` | 服务 ID、显示名、BCP 47 语言。稳定 code 可与服务 ID 不同。 |
 | `defaults` | `rate` 为 0.25–4，`pitch` 为 0.25–2，`volume` 为 0–1，缺省均为 1。沿用全局、音色与角色倍率。思必驰映射到已实现的语速区间 0.5–2，音调由服务固定。 |
 | `styles`、`defaults.style` | Azure 音色可以列出服务返回的风格，默认值须在本音色列表内。应用支持试听、逐音色覆盖和导出。 |
-| `provider` 与 `connection` | `edgetts`、`http_aispeech`、`bdotts` 使用内置连接。`azure-speech` 可填写 `connection.region`，应与 Speech 资源区域一致。`http-audio` 使用下面的声明式连接。 |
+| `provider` 与 `connection` | `edgetts`、`http_aispeech`、`bdotts`、`huoshan` 使用内置连接；`huoshan` 的 `providerVoiceId` 填原版音色代码（如 `tts.other.BV050_streaming`）。`azure-speech` 可填写 `connection.region`，应与 Speech 资源区域一致。`http-audio` 使用下面的声明式连接。 |
 
 更新包的提供商、服务来源、授权方式或设备码客户端配置变化时使用新的 packId，分别绑定凭据。ZIP 直链目录仍返回可安装的包； `connection.catalog` 返回同一语音服务的发音人列表。
 

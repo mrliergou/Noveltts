@@ -25,7 +25,8 @@
         "azure-speech",
         "bdotts",
         "http_aispeech",
-        "http-audio"
+        "http-audio",
+        "huoshan"
       ]
     },
     "voices": {
@@ -112,7 +113,7 @@
       "if": {
         "properties": {
           "provider": {
-            "enum": ["edgetts", "http_aispeech", "bdotts"]
+            "enum": ["edgetts", "http_aispeech", "bdotts", "huoshan"]
           }
         }
       },

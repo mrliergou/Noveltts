@@ -79,7 +79,9 @@ internal object SpeakerDirectory {
         val provider = pack.engines.single().code
         val json = JSONObject().put("schemaVersion", 1).put("packId", pack.id).put("revision", Math.addExact(pack.version.toInt(), 1))
             .put("provider", provider).put("name", pack.name)
-        pack.connection?.takeUnless { provider == OnlinePack.AISPEECH || provider == OnlinePack.BAIDU }?.let { c ->
+        pack.connection?.takeUnless {
+            provider == OnlinePack.AISPEECH || provider == OnlinePack.BAIDU || provider == OnlinePack.HUOSHAN
+        }?.let { c ->
             val cfg = JSONObject()
             if (provider == OnlinePack.AZURE) cfg.put("region", c.origin.removePrefix("https://").substringBefore('.'))
             else {

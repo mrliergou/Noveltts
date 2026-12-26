@@ -79,7 +79,7 @@ flowchart TD
 | `rules` | 非导出 `:rules` 子进程正则执行与白名单序列化 | `RulesProcessService.kt`、`RulesProcessClient.kt`、`RuleWire.kt` |
 | `engine` | 多段合成、并发调度、重试与诊断日志 | `MultiSegmentSynthesizer.kt`、`EngineManager.kt`、`BackendScheduler.kt`、`RetryPolicy.kt`、`DiagnosticsLog.kt` |
 | `engine.edge` | Edge Read Aloud 与流式 MP3 解码 | `EdgeTtsEngine.kt`、`EdgeGec.kt`、`EdgeFrames.kt`、`Mp3FrameFramer.kt`、`Mp3PcmDecoder.kt` |
-| `engine.online` | HTTPS/SSE 流式在线合成、连续 WAV 重采样、本地 WSOLA 变速与目录 | `OnlineEngineAdapter.kt`、`OnlineWav.kt`、`OnlineNetworkTiming.kt`、`BaiduSpeech.kt`、`MimoSpeech.kt`、`MimoStream.kt`、`PcmSpeedProcessor.kt`、`SpeakerDirectory.kt`、`DeviceAuthorization.kt` |
+| `engine.online` | HTTPS/SSE 流式在线合成、连续 WAV 重采样、本地 WSOLA 变速与目录 | `OnlineEngineAdapter.kt`、`OnlineWav.kt`、`OnlineNetworkTiming.kt`、`BaiduSpeech.kt`、`HuoshanSpeech.kt`、`MimoSpeech.kt`、`MimoStream.kt`、`PcmSpeedProcessor.kt`、`SpeakerDirectory.kt`、`DeviceAuthorization.kt` |
 | `engine.microsoft` | 微软 Embedded Speech 离线后端 | `MicrosoftEmbeddedEngine.kt` |
 | `engine.api` | 后端契约、24 kHz PCM/WAV/SSML 工具与预算 | `EngineApi.kt`、`PcmAudio.kt`、`ResourceBudget.kt` |
 | `data` | JSON 深度/空串校验与原子写盘 | `JsonInput.kt`、`JsonStrings.kt`、`AtomicFiles.kt` |

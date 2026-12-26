@@ -68,7 +68,9 @@ object VoiceCosts {
                     reference = "https://ai.baidu.com/ai-doc/SPEECH/Wl9mh4doe",
                     checkedOn = CHECKED_ON,
                 )
-            SupportedOriginalEngines.isEdgeCompatible(provider) || (provider == OnlinePack.AISPEECH && connection?.auth == "none") ->
+            SupportedOriginalEngines.isEdgeCompatible(provider) ||
+                (provider == OnlinePack.AISPEECH && connection?.auth == "none") ||
+                (provider == OnlinePack.HUOSHAN && connection?.auth == "none") ->
                 VoiceCostInfo("免填写 Key", "无需配置 API Key 即可在线调用。")
             else ->
                 VoiceCostInfo("费用未确认", "自定义服务或第三方模型，请以提供方说明为准。")

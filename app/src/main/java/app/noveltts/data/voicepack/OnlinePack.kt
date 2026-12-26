@@ -34,6 +34,7 @@ object OnlinePack {
     const val AISPEECH = "http_aispeech"
     const val BAIDU = "bdotts"
     const val MIMO = "mimo-tts"
+    const val HUOSHAN = "huoshan"
     private val ALLOWED_PLACEHOLDERS = setOf("text", "providerVoiceId", "rate", "pitch", "volume")
 
     val baidu = OnlineConnection("https://tsn.baidu.com", "baidu-token", "/text2audio")
@@ -41,6 +42,7 @@ object OnlinePack {
         mapOf("text" to "{text}", "voiceId" to "{providerVoiceId}", "speed" to "{rate}",
             "volume" to 100, "audioType" to "mp3", "mp3Quality" to "high", "sampleRate" to 16000),
         "mp3", inverseRate = true)
+    val huoshan = OnlineConnection("https://translate.volcengine.com", "none", "/crx/tts/v1/", "POST", format = "wav")
 
     fun azure(region: String = "eastasia"): OnlineConnection {
         require(region.matches(Regex("[a-z][a-z0-9]{1,31}"))) { "Azure 区域无效" }
@@ -72,6 +74,7 @@ object OnlinePack {
             HTTP -> http(root["connection"].obj())
             AISPEECH -> aispeech.also { require("connection" !in root) { "思必驰使用内置服务地址" } }
             BAIDU -> baidu.also { require("connection" !in root) { "百度使用内置服务地址" } }
+            HUOSHAN -> huoshan.also { require("connection" !in root) { "火山翻译使用内置服务地址" } }
             AZURE -> {
                 val cfg = if ("connection" in root) root["connection"].obj() else emptyMap<String, Any>()
                 cfg.only("region")

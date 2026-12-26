@@ -18,9 +18,10 @@ object SupportedOriginalEngines {
     const val AISPEECH = "http_aispeech"
     const val BAIDU = "bdotts"
     const val AZURE = "azure-speech"
+    const val HUOSHAN = "huoshan"
 
     val EDGE_COMPATIBLE = setOf(EDGE, MSTRANS, CLIPCHAMP)
-    val ONLINE = setOf(EDGE, MSTRANS, CLIPCHAMP, AISPEECH, BAIDU, AZURE)
+    val ONLINE = setOf(EDGE, MSTRANS, CLIPCHAMP, AISPEECH, BAIDU, AZURE, HUOSHAN)
     val ALL = ONLINE + MICROSOFT
 
     fun isSupported(code: String): Boolean = code in ALL
