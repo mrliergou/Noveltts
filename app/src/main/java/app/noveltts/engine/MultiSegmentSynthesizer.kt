@@ -62,7 +62,8 @@ data class PlannedSegment(
  * 片段之间插入 80 ms 静音，取消会立即中断当前引擎并丢弃后续片段。
  *
  * 每段落到有上限的临时 PCM 文件（[spoolDir]）：支持流式增量交付的在线后端（Edge、官方 MiMo 及通用在线语音包）
- * 边写边读，其他后端整段回放。未交付的失败按 [retryPolicy] 重试或换声；增量交付后不重放。spool 文件在 finally 中删除。
+ * 边写边读，其他后端整段回放。未交付的失败按 [retryPolicy] 重试或换声；增量交付后不整段重放，
+ * 仅 Edge 兼容音色可在首批 PCM 已交付后按已交付字节偏移同音色续传。spool 文件在 finally 中删除。
  *
  * 音频缓存（[cacheDir] 非 null 且 [cacheEnabled]）：每段合成前先查缓存，命中就直接回放
  * 缓存 PCM、不调用引擎；合成成功且本次未被取消才写回缓存。缓存只是旁路，不改变既有的
@@ -327,8 +328,13 @@ class MultiSegmentSynthesizer(
         }
 
         class Failed(val code: Int, val message: String?) : Prepared
-        class Growing(val attempt: SpoolAttempt, val request: SynthesisRequest,
-            val voice: VoiceDescriptor, val fallbackReason: String?) : Prepared {
+        class Growing(
+            val attempt: SpoolAttempt,
+            val request: SynthesisRequest,
+            val voice: VoiceDescriptor,
+            val fallbackReason: String?,
+            val attemptNumber: Int,
+        ) : Prepared {
             override fun release() { attempt.release() }
         }
         data object Empty : Prepared
@@ -469,9 +475,13 @@ class MultiSegmentSynthesizer(
                     if (!job.lookahead && isCacheable(prepared.voice)) storeInCache(job, prepared.request, prepared.file)
                 }
                 is Prepared.Growing -> {
-                    if (!streamGrowing(job, index, prepared)) return false
+                    val growing = streamGrowing(job, index, prepared)
+                    if (!growing.ok) return false
                     job.playback?.onPlaybackComplete(index)
-                    if (isCacheable(prepared.voice)) storeInCache(job, prepared.request, prepared.attempt.file)
+                    // 续传段由多次尝试拼接而成，保守跳过缓存，避免把不完整或混合音频写入长期缓存。
+                    if (!growing.resumed && isCacheable(prepared.voice)) {
+                        storeInCache(job, prepared.request, prepared.attempt.file)
+                    }
                 }
             }
         } finally {
@@ -512,9 +522,14 @@ class MultiSegmentSynthesizer(
                 val running = startSpool(job, request, voice)
                 val outcome = try {
                     if (growing && running.awaitReady()) {
-                        return Prepared.Growing(running, request, voice,
+                        return Prepared.Growing(
+                            running,
+                            request,
+                            voice,
                             if (voice.systemName == planned.voice.systemName) planned.segment.fallbackReason
-                            else "主音色合成失败，使用备用音色 ${voice.displayName}")
+                            else "主音色合成失败，使用备用音色 ${voice.displayName}",
+                            attempt,
+                        )
                     }
                     running.await()
                 } catch (interrupted: InterruptedException) {
@@ -637,46 +652,167 @@ class MultiSegmentSynthesizer(
         return attempt
     }
 
-    private fun streamGrowing(job: Job, index: Int, prepared: Prepared.Growing): Boolean {
-        var offset = 0L
+    private data class GrowingResult(val ok: Boolean, val resumed: Boolean)
+
+    private fun logEdgeResume(job: Job, index: Int, event: String, detail: String) {
+        DiagnosticsLog.key(
+            Category.ENGINE,
+            "请求 ${job.requestId} · ${job.segments[index].segment.id} · $event",
+            detail,
+        )
+    }
+
+    private fun resumeReason(code: Int, timedOut: Boolean = false): String = when {
+        timedOut -> "timeout"
+        code == SynthesisError.NETWORK_FAILED -> "network-failed"
+        code == SynthesisError.CANCELLED -> "cancelled"
+        code == SynthesisError.SYNTHESIS_FAILED -> "synthesis-failed"
+        code == 401 -> "unauthorized"
+        code == 403 -> "forbidden"
+        else -> "code-$code"
+    }
+
+    private fun streamGrowing(job: Job, index: Int, prepared: Prepared.Growing): GrowingResult {
+        var attempt = prepared.attempt
+        var request = prepared.request
+        var attemptNumber = prepared.attemptNumber
+        var deliveredBytes = 0L
+        var resumed = false
+        var resumeFailureLogged = false
+        var resumeSuccessLogged = false
+        var resumeCacheSkipLogged = false
+        val resumedAttempts = mutableListOf<SpoolAttempt>()
         var accountRevision = -1L
-        FileInputStream(prepared.attempt.file).use { input ->
-            val buffer = ByteArray(SPOOL_CHUNK_BYTES)
+
+        fun logResumeFailure(code: Int, reason: String) {
+            if (!resumed || resumeFailureLogged || job.cancelled.get() || job.failed.get()) return
+            resumeFailureLogged = true
+            logEdgeResume(
+                job,
+                index,
+                "edge-resume-fail",
+                "attempt=$attemptNumber delivered-bytes=$deliveredBytes code=$code reason=$reason",
+            )
+        }
+
+        fun fail(code: Int, message: String?, reason: String = resumeReason(code)): GrowingResult {
+            logResumeFailure(code, reason)
+            failJob(job, index, code, message)
+            return GrowingResult(ok = false, resumed = resumed)
+        }
+
+        try {
             while (!stopped(job)) {
-                if (prepared.voice.requiresAccount && accountRevision != app.noveltts.data.voicepack.VoicePackEvents.revision) {
-                    accountRevision = app.noveltts.data.voicepack.VoicePackEvents.revision
-                    if (!accountCheck(prepared.voice)) {
-                        failJob(job, index, 401, "账号已变更")
-                        return false
+                // 每次续传都从新合成文件开头读取，只跳过已经交付给消费者的字节数。
+                val attemptResumeFrom = deliveredBytes
+                var sourceOffset = 0L
+                if (attempt !== prepared.attempt) {
+                    attempt.available(0, waitIfEmpty = true)
+                    if (stopped(job)) return GrowingResult(ok = false, resumed = resumed)
+                }
+                FileInputStream(attempt.file).use { input ->
+                    val buffer = ByteArray(SPOOL_CHUNK_BYTES)
+                    while (!stopped(job)) {
+                        if (prepared.voice.requiresAccount && accountRevision != app.noveltts.data.voicepack.VoicePackEvents.revision) {
+                            accountRevision = app.noveltts.data.voicepack.VoicePackEvents.revision
+                            if (!accountCheck(prepared.voice)) {
+                                return fail(401, "账号已变更", "account-changed")
+                            }
+                        }
+                        // Read outcome BEFORE available(offset) so final bytes written before onComplete() are never skipped.
+                        val outcome = attempt.result()
+                        val outcomeCode = outcome?.code
+                        if (outcomeCode == 401 || outcomeCode == 403 || outcomeCode == SynthesisError.CANCELLED) {
+                            return fail(outcomeCode, outcome.message ?: "账号已变更", resumeReason(outcomeCode))
+                        }
+                        val available = attempt.available(sourceOffset, waitIfEmpty = outcome == null)
+                        if (available > 0) {
+                            val read = input.read(buffer, 0, minOf(buffer.size.toLong(), available).toInt())
+                            if (read <= 0) {
+                                return fail(SynthesisError.SYNTHESIS_FAILED, "增量音频文件不完整", "incomplete-audio")
+                            }
+                            val chunkStart = sourceOffset
+                            sourceOffset += read
+                            val skip = (attemptResumeFrom - chunkStart).coerceIn(0L, read.toLong()).toInt()
+                            val length = read - skip
+                            if (length > 0) {
+                                if (deliveredBytes == 0L) announce(job, index, prepared.voice, prepared.fallbackReason)
+                                if (stopped(job)) return GrowingResult(ok = false, resumed = resumed)
+                                if (deliveredBytes == 0L) request.timing.mark("spool-output-first")
+                                job.listener.onAudio(buffer, skip, length)
+                                deliveredBytes += length.toLong()
+                            }
+                        } else if (outcome != null) {
+                            break
+                        }
                     }
                 }
-                // Read outcome BEFORE available(offset) so final bytes written before onComplete() are never skipped.
-                val outcome = prepared.attempt.result()
-                val outcomeCode = outcome?.code
-                if (outcomeCode == 401 || outcomeCode == 403 || outcomeCode == SynthesisError.CANCELLED) {
-                    failJob(job, index, outcomeCode, outcome.message ?: "账号已变更")
-                    return false
-                }
-                val available = prepared.attempt.available(offset, waitIfEmpty = outcome == null)
-                if (available > 0) {
-                    val read = input.read(buffer, 0, minOf(buffer.size.toLong(), available).toInt())
-                    if (read <= 0) throw java.io.IOException("增量音频文件不完整")
-                    if (offset == 0L) announce(job, index, prepared.voice, prepared.fallbackReason)
-                    if (stopped(job)) return false
-                    prepared.request.timing.mark("spool-output-first")
-                    job.listener.onAudio(buffer, 0, read)
-                    offset += read
-                } else if (outcome != null) {
-                    if (!outcome.ok) {
-                        // Some PCM may already be audible: never replay this segment through standby.
-                        failJob(job, index, outcome.code, outcome.message)
-                        return false
+                if (stopped(job)) return GrowingResult(ok = false, resumed = resumed)
+                val outcome = attempt.result() ?: return fail(SynthesisError.SYNTHESIS_FAILED, "合成未完成", "incomplete-audio")
+                if (outcome.ok) {
+                    if (sourceOffset < attemptResumeFrom) {
+                        return fail(SynthesisError.SYNTHESIS_FAILED, "续传音频短于已交付内容", "short-audio")
                     }
-                    return true
+                    if (resumed && !resumeSuccessLogged) {
+                        resumeSuccessLogged = true
+                        val appendedBytes = (deliveredBytes - attemptResumeFrom).coerceAtLeast(0L)
+                        logEdgeResume(
+                            job,
+                            index,
+                            "edge-resume-success",
+                            "attempt=$attemptNumber skipped-bytes=$attemptResumeFrom appended-bytes=$appendedBytes",
+                        )
+                        val wouldCache = cache != null && job.cacheEnabled && !request.voiceCheck && isCacheable(prepared.voice)
+                        if (wouldCache && !resumeCacheSkipLogged) {
+                            resumeCacheSkipLogged = true
+                            logEdgeResume(
+                                job,
+                                index,
+                                "edge-resume-cache-skip",
+                                "attempt=$attemptNumber delivered-bytes=$deliveredBytes reason=resumed",
+                            )
+                        }
+                    }
+                    return GrowingResult(ok = true, resumed = resumed)
+                }
+                if (sourceOffset < attemptResumeFrom) {
+                    return fail(outcome.code, outcome.message, resumeReason(outcome.code, outcome.timedOut))
+                }
+                if (deliveredBytes <= 0L || outcome.timedOut ||
+                    !job.canResumeEdgeStream(prepared.voice, attemptNumber, outcome.code)
+                ) {
+                    return fail(outcome.code, outcome.message, resumeReason(outcome.code, outcome.timedOut))
+                }
+
+                val triggerReason = resumeReason(outcome.code, outcome.timedOut)
+                val leaving = attempt
+                if (leaving !== prepared.attempt) resumedAttempts.remove(leaving)
+                leaving.release()
+                if (!pauseBeforeRetry(job, job.retryPolicy.retryDelayMillis(attemptNumber))) {
+                    return GrowingResult(ok = false, resumed = resumed)
+                }
+                if (job.expired() || request.deadlineNanos?.let { ElapsedClock.nanos() >= it } == true) {
+                    return fail(SynthesisError.SYNTHESIS_FAILED, "合成超时", "timeout")
+                }
+                resumed = true
+                attemptNumber += 1
+                request = prepared.request.copy(preferFreshConnection = true, shortEdgeFirstFrame = false)
+                val nextResumeFrom = deliveredBytes
+                attempt = startSpool(job, request, prepared.voice)
+                resumedAttempts += attempt
+                if (!stopped(job)) {
+                    logEdgeResume(
+                        job,
+                        index,
+                        "edge-resume-start",
+                        "attempt=$attemptNumber resume-from-bytes=$nextResumeFrom delivered-bytes=$deliveredBytes code=${outcome.code} reason=$triggerReason",
+                    )
                 }
             }
+            return GrowingResult(ok = false, resumed = resumed)
+        } finally {
+            resumedAttempts.forEach { it.release() }
         }
-        return false
     }
 
     private fun streamSpool(job: Job, index: Int, prepared: Prepared.Spooled) {
@@ -1079,6 +1215,11 @@ class MultiSegmentSynthesizer(
             !incrementalDelivery && requestDeadlineNanos != null && !voice.requiresAccount &&
                 app.noveltts.data.voicepack.SupportedOriginalEngines.isEdgeCompatible(voice.engineCode) &&
                 retryPolicy.shouldRetry(SynthesisError.NETWORK_FAILED, attempt)
+        fun canResumeEdgeStream(voice: VoiceDescriptor, completedAttempts: Int, code: Int): Boolean =
+            incrementalDelivery && !voice.requiresAccount &&
+                app.noveltts.data.voicepack.SupportedOriginalEngines.isEdgeCompatible(voice.engineCode) &&
+                !isFatal(code) &&
+                retryPolicy.shouldRetry(code, completedAttempts)
         fun limitDeadline(deadline: Long) =
             if (requestDeadlineNanos != null && deadline - requestDeadlineNanos > 0L) requestDeadlineNanos else deadline
         val cancelled = AtomicBoolean(false)

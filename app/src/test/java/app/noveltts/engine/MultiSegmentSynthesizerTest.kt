@@ -35,6 +35,27 @@ class MultiSegmentSynthesizerTest {
         0, false, 24000, 1f, 1f, 1f, "", false, true, null,
     )
 
+    private fun edgeVoice(code: String = "edgetts") = VoiceDescriptor(
+        systemName = "noveltts:p:$code:zh-CN-YunxiNeural",
+        packId = "p",
+        packName = "Edge",
+        engineCode = code,
+        voiceCode = "zh-CN-YunxiNeural",
+        param = "zh-CN-YunxiNeural",
+        displayName = "云希",
+        localeTag = "zh-CN",
+        gender = 1,
+        isOnline = true,
+        sampleRate = 24_000,
+        defaultSpeed = 1f,
+        defaultPitch = 1f,
+        defaultVolume = 1f,
+        description = "",
+        licenseRequired = false,
+        usable = true,
+        modelDirectory = null,
+    )
+
     private val primary = voice("character")
     private val defaultVoice = voice("default")
     private val another = voice("another")
@@ -44,13 +65,39 @@ class MultiSegmentSynthesizerTest {
         val first = CountDownLatch(1)
         val pcm = ByteArrayOutputStream()
         val completed = CopyOnWriteArrayList<Int>()
+        val starts = AtomicInteger()
+        val completions = AtomicInteger()
+        val errors = AtomicInteger()
+        val selectedVoices = CopyOnWriteArrayList<String>()
+        val playbackStarts = AtomicInteger()
+        @Volatile var onAudioCallback: (() -> Unit)? = null
         var error: Int = 0
-        override fun onStart(sampleRateHz: Int, audioFormat: Int, channelCount: Int) {}
-        override fun onAudio(pcm: ByteArray, offset: Int, length: Int) { this.pcm.write(pcm, offset, length); first.countDown() }
-        override fun onComplete() { done.countDown() }
-        override fun onError(code: Int, message: String?) { error = code; done.countDown() }
-        override fun onPlaybackStart(index: Int) {}
+        override fun onStart(sampleRateHz: Int, audioFormat: Int, channelCount: Int) { starts.incrementAndGet() }
+        override fun onAudio(pcm: ByteArray, offset: Int, length: Int) {
+            this.pcm.write(pcm, offset, length)
+            first.countDown()
+            onAudioCallback?.invoke()
+        }
+        override fun onComplete() { completions.incrementAndGet(); done.countDown() }
+        override fun onError(code: Int, message: String?) { error = code; errors.incrementAndGet(); done.countDown() }
+        override fun onVoiceSelected(index: Int, voice: VoiceDescriptor, fallbackReason: String?) {
+            selectedVoices += voice.systemName
+        }
+        override fun onPlaybackStart(index: Int) { playbackStarts.incrementAndGet() }
         override fun onPlaybackComplete(index: Int) { completed += index }
+    }
+
+    private fun edgeResumeEvents(requestId: String) = DiagnosticsLog.entries().filter {
+        it.message.contains("请求 $requestId ·") && it.message.contains(" · edge-resume-")
+    }
+
+    private fun awaitEdgeResumeEvents(requestId: String, count: Int, timeoutMs: Long = 5_000): List<LogEntry> {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        while (true) {
+            val events = edgeResumeEvents(requestId)
+            if (events.size >= count || System.nanoTime() >= deadline) return events
+            Thread.sleep(10)
+        }
     }
 
     @Test
@@ -992,6 +1039,643 @@ class MultiSegmentSynthesizerTest {
             assertEquals(listOf(true, false), shortLimits.toList())
             assertEquals(listOf(false, true), freshFlags.toList())
         } finally {
+            synth.shutdown()
+        }
+    }
+
+    @Test
+    fun edgeCompatibleIncrementalStreamResumesAfterDeliveredPrefixWithoutReplay() {
+        // 跨越 4 KiB 读取块，确保续传偏移计算不受分块边界影响。
+        val prefix = ByteArray(5_000) { (it % 251).toByte() }
+        val suffix = byteArrayOf(4, 0, 5, 0, 6, 0)
+        val full = prefix + suffix
+        for (code in listOf("edgetts", "mstrans", "clipchamp")) {
+            val edge = edgeVoice(code)
+            val body = "Edge 续传正文-$code-不应写日志"
+            val requestId = "edge-resume-success-$code"
+            val calls = AtomicInteger()
+            val voices = CopyOnWriteArrayList<String>()
+            val fresh = CopyOnWriteArrayList<Boolean>()
+            val shortFlags = CopyOnWriteArrayList<Boolean>()
+            val prefixDelivered = CountDownLatch(1)
+            val workers = CopyOnWriteArrayList<Thread>()
+            val resumeSpoolDir = temp.newFolder("edge-resume-$code")
+            val synth = MultiSegmentSynthesizer(
+                spoolDir = resumeSpoolDir,
+                cacheEnabled = false,
+                retryPolicy = RetryPolicy(maxAttemptsPerVoice = 2, allowStandbyVoice = false),
+                silenceBetweenSegmentsMs = 0,
+                engineCall = { voice, request, listener ->
+                    val call = calls.incrementAndGet()
+                    voices += voice.systemName
+                    fresh += request.preferFreshConnection
+                    shortFlags += request.shortEdgeFirstFrame
+                    val worker = Thread {
+                        listener.onStart(24_000, 2, 1)
+                        if (call == 1) {
+                            listener.onAudio(prefix, 0, prefix.size)
+                            prefixDelivered.await(5, TimeUnit.SECONDS)
+                            listener.onError(SynthesisError.NETWORK_FAILED, "Edge 音频流中途停顿超时")
+                        } else {
+                            listener.onAudio(prefix, 0, prefix.size)
+                            listener.onAudio(suffix, 0, suffix.size)
+                            listener.onComplete()
+                        }
+                    }.apply { isDaemon = true; start() }
+                    workers += worker
+                    object : SynthesisHandle { override fun cancel() { worker.interrupt() } }
+                },
+            )
+            try {
+                val out = Recorder()
+                out.onAudioCallback = { prefixDelivered.countDown() }
+                synth.synthesize(
+                    listOf(PlannedSegment(PipelineSegment(body, false, edge.systemName, id = "edge-$code"), edge)),
+                    1f, 1f, 1f, out,
+                    onPlayback = out,
+                    requestId = requestId,
+                )
+                assertTrue(out.done.await(5, TimeUnit.SECONDS))
+                assertEquals(0, out.error)
+                assertEquals(1, out.completions.get())
+                assertEquals(0, out.errors.get())
+                assertEquals(1, out.starts.get())
+                assertEquals(listOf(edge.systemName), out.selectedVoices.toList())
+                assertEquals(1, out.playbackStarts.get())
+                assertEquals(listOf(edge.systemName, edge.systemName), voices.toList())
+                assertEquals(listOf(false, true), fresh.toList())
+                assertEquals(listOf(false, false), shortFlags.toList())
+                assertArrayEquals(full, out.pcm.toByteArray())
+
+                val events = edgeResumeEvents(requestId)
+                val start = events.single { it.message.endsWith(" · edge-resume-start") }
+                assertEquals(
+                    "attempt=2 resume-from-bytes=5000 delivered-bytes=5000 code=-8 reason=network-failed",
+                    start.detail,
+                )
+                val success = events.single { it.message.endsWith(" · edge-resume-success") }
+                assertEquals("attempt=2 skipped-bytes=5000 appended-bytes=6", success.detail)
+                assertEquals(2, events.size)
+                assertTrue(
+                    DiagnosticsLog.entries()
+                        .filter { it.message.contains("请求 $requestId ·") }
+                        .none { it.message.contains(body) || it.detail.orEmpty().contains(body) },
+                )
+            } finally {
+                prefixDelivered.countDown()
+                workers.forEach { it.interrupt() }
+                synth.shutdown()
+            }
+            assertTrue("续传结束后 spool 目录应清空", resumeSpoolDir.listFiles().orEmpty().isEmpty())
+        }
+    }
+
+    @Test
+    fun edgeGrowingResumeAccumulatesOffsetsAcrossTwoResumes() {
+        val edge = edgeVoice()
+        val prefix = byteArrayOf(1, 0, 2, 0)
+        val middle = byteArrayOf(3, 0, 4, 0)
+        val suffix = byteArrayOf(5, 0, 6, 0)
+        val full = prefix + middle + suffix
+        val body = "Edge 连续续传正文-不应写日志"
+        val requestId = "edge-resume-double"
+        val calls = AtomicInteger()
+        val fresh = CopyOnWriteArrayList<Boolean>()
+        val prefixDelivered = CountDownLatch(1)
+        val middleDelivered = CountDownLatch(1)
+        val workers = CopyOnWriteArrayList<Thread>()
+        val synth = MultiSegmentSynthesizer(
+            spoolDir = temp.newFolder("edge-resume-double"),
+            cacheEnabled = false,
+            retryPolicy = RetryPolicy(maxAttemptsPerVoice = 3, allowStandbyVoice = false),
+            silenceBetweenSegmentsMs = 0,
+            engineCall = { _, request, listener ->
+                val call = calls.incrementAndGet()
+                fresh += request.preferFreshConnection
+                val worker = Thread {
+                    listener.onStart(24_000, 2, 1)
+                    when (call) {
+                        1 -> {
+                            listener.onAudio(prefix, 0, prefix.size)
+                            prefixDelivered.await(5, TimeUnit.SECONDS)
+                            listener.onError(SynthesisError.NETWORK_FAILED, "Edge 音频流中途停顿超时")
+                        }
+                        2 -> {
+                            listener.onAudio(prefix, 0, prefix.size)
+                            listener.onAudio(middle, 0, middle.size)
+                            middleDelivered.await(5, TimeUnit.SECONDS)
+                            listener.onError(SynthesisError.NETWORK_FAILED, "Edge 音频流再次中途停顿超时")
+                        }
+                        else -> {
+                            listener.onAudio(prefix, 0, prefix.size)
+                            listener.onAudio(middle, 0, middle.size)
+                            listener.onAudio(suffix, 0, suffix.size)
+                            listener.onComplete()
+                        }
+                    }
+                }.apply { isDaemon = true; start() }
+                workers += worker
+                object : SynthesisHandle { override fun cancel() { worker.interrupt() } }
+            },
+        )
+        try {
+            val out = Recorder()
+            out.onAudioCallback = {
+                val delivered = out.pcm.size()
+                if (delivered >= prefix.size) prefixDelivered.countDown()
+                if (delivered >= prefix.size + middle.size) middleDelivered.countDown()
+            }
+            synth.synthesize(
+                listOf(PlannedSegment(PipelineSegment(body, false, edge.systemName, id = "edge-double"), edge)),
+                1f, 1f, 1f, out,
+                requestId = requestId,
+            )
+            assertTrue(out.done.await(5, TimeUnit.SECONDS))
+            assertEquals(0, out.error)
+            assertEquals(1, out.completions.get())
+            assertEquals(0, out.errors.get())
+            assertEquals(3, calls.get())
+            assertEquals(listOf(false, true, true), fresh.toList())
+            assertArrayEquals(full, out.pcm.toByteArray())
+
+            val events = edgeResumeEvents(requestId)
+            assertEquals(
+                listOf("edge-resume-start", "edge-resume-start", "edge-resume-success"),
+                events.map { it.message.substringAfterLast(" · ") },
+            )
+            assertEquals(
+                "attempt=2 resume-from-bytes=4 delivered-bytes=4 code=-8 reason=network-failed",
+                events[0].detail,
+            )
+            assertEquals(
+                "attempt=3 resume-from-bytes=8 delivered-bytes=8 code=-8 reason=network-failed",
+                events[1].detail,
+            )
+            assertEquals("attempt=3 skipped-bytes=8 appended-bytes=4", events[2].detail)
+            assertTrue(
+                DiagnosticsLog.entries()
+                    .filter { it.message.contains("请求 $requestId ·") }
+                    .none { it.message.contains(body) || it.detail.orEmpty().contains(body) },
+            )
+        } finally {
+            prefixDelivered.countDown()
+            middleDelivered.countDown()
+            workers.forEach { it.interrupt() }
+            synth.shutdown()
+        }
+    }
+
+    @Test
+    fun edgeGrowingResumeFailureBeforeDeliveredOffsetFailsOnceWithoutStandby() {
+        val prefix = byteArrayOf(1, 0, 2, 0, 3, 0, 4, 0)
+        for (completeShort in listOf(false, true)) {
+            val edge = edgeVoice()
+            val body = "Edge 续传失败正文-$completeShort-不应写日志"
+            val requestId = "edge-resume-fail-$completeShort"
+            val calls = CopyOnWriteArrayList<String>()
+            val prefixDelivered = CountDownLatch(1)
+            val workers = CopyOnWriteArrayList<Thread>()
+            val synth = MultiSegmentSynthesizer(
+                spoolDir = temp.newFolder("edge-resume-fail-$completeShort"),
+                cacheEnabled = false,
+                retryPolicy = RetryPolicy(maxAttemptsPerVoice = 2, allowStandbyVoice = true),
+                silenceBetweenSegmentsMs = 0,
+                engineCall = { voice, _, listener ->
+                    calls += voice.systemName
+                    val call = calls.size
+                    val worker = Thread {
+                        listener.onStart(24_000, 2, 1)
+                        if (call == 1) {
+                            listener.onAudio(prefix, 0, prefix.size)
+                            prefixDelivered.await(5, TimeUnit.SECONDS)
+                            listener.onError(SynthesisError.NETWORK_FAILED, "Edge 音频流中途停顿超时")
+                        } else {
+                            listener.onAudio(prefix, 0, 2)
+                            if (completeShort) listener.onComplete()
+                            else listener.onError(SynthesisError.NETWORK_FAILED, "续传在偏移前结束")
+                        }
+                    }.apply { isDaemon = true; start() }
+                    workers += worker
+                    object : SynthesisHandle { override fun cancel() { worker.interrupt() } }
+                },
+            )
+            try {
+                val out = Recorder()
+                out.onAudioCallback = { prefixDelivered.countDown() }
+                synth.synthesize(
+                    listOf(
+                        PlannedSegment(
+                            PipelineSegment(body, false, edge.systemName, id = "edge-fail-$completeShort"),
+                            edge,
+                            standbyVoice = another,
+                            useDefaultStandby = true,
+                        ),
+                    ),
+                    1f, 1f, 1f, out,
+                    requestId = requestId,
+                )
+                assertTrue(out.done.await(5, TimeUnit.SECONDS))
+                assertEquals(
+                    if (completeShort) SynthesisError.SYNTHESIS_FAILED else SynthesisError.NETWORK_FAILED,
+                    out.error,
+                )
+                assertEquals(1, out.errors.get())
+                assertEquals(0, out.completions.get())
+                assertEquals(1, out.starts.get())
+                assertEquals(listOf(edge.systemName, edge.systemName), calls.toList())
+                assertArrayEquals(prefix, out.pcm.toByteArray())
+
+                val events = edgeResumeEvents(requestId)
+                val start = events.single { it.message.endsWith(" · edge-resume-start") }
+                assertEquals(
+                    "attempt=2 resume-from-bytes=8 delivered-bytes=8 code=-8 reason=network-failed",
+                    start.detail,
+                )
+                val fail = events.single { it.message.endsWith(" · edge-resume-fail") }
+                val expectedCode = if (completeShort) SynthesisError.SYNTHESIS_FAILED else SynthesisError.NETWORK_FAILED
+                val expectedReason = if (completeShort) "short-audio" else "network-failed"
+                assertEquals(
+                    "attempt=2 delivered-bytes=8 code=$expectedCode reason=$expectedReason",
+                    fail.detail,
+                )
+                assertEquals(2, events.size)
+                assertTrue(
+                    DiagnosticsLog.entries()
+                        .filter { it.message.contains("请求 $requestId ·") }
+                        .none { it.message.contains(body) || it.detail.orEmpty().contains(body) },
+                )
+            } finally {
+                prefixDelivered.countDown()
+                workers.forEach { it.interrupt() }
+                synth.shutdown()
+            }
+        }
+    }
+
+    @Test
+    fun edgeGrowingResumeRespectsRetryPolicyFatalErrorsAndEdgeCompatibility() {
+        fun runCase(
+            voice: VoiceDescriptor,
+            policy: RetryPolicy,
+            secondCode: Int? = null,
+        ): Pair<List<String>, Recorder> {
+            val prefix = byteArrayOf(1, 0, 2, 0)
+            val calls = CopyOnWriteArrayList<String>()
+            val prefixDelivered = CountDownLatch(1)
+            val workers = CopyOnWriteArrayList<Thread>()
+            val synth = MultiSegmentSynthesizer(
+                spoolDir = temp.newFolder(),
+                cacheEnabled = false,
+                retryPolicy = policy,
+                silenceBetweenSegmentsMs = 0,
+                engineCall = { calledVoice, _, listener ->
+                    calls += calledVoice.systemName
+                    val call = calls.size
+                    val worker = Thread {
+                        listener.onStart(24_000, 2, 1)
+                        if (call == 1) {
+                            listener.onAudio(prefix, 0, prefix.size)
+                            prefixDelivered.await(5, TimeUnit.SECONDS)
+                            listener.onError(SynthesisError.NETWORK_FAILED, "Edge 音频流中途停顿超时")
+                        } else if (secondCode != null) {
+                            listener.onError(secondCode, "second attempt fatal")
+                        } else {
+                            listener.onAudio(prefix, 0, prefix.size)
+                            listener.onComplete()
+                        }
+                    }.apply { isDaemon = true; start() }
+                    workers += worker
+                    object : SynthesisHandle { override fun cancel() { worker.interrupt() } }
+                },
+            )
+            try {
+                val out = Recorder()
+                out.onAudioCallback = { prefixDelivered.countDown() }
+                synth.synthesize(
+                    listOf(PlannedSegment(PipelineSegment("Edge 策略", false, voice.systemName, id = "edge-policy"), voice)),
+                    1f, 1f, 1f, out,
+                )
+                assertTrue(out.done.await(5, TimeUnit.SECONDS))
+                return calls.toList() to out
+            } finally {
+                prefixDelivered.countDown()
+                workers.forEach { it.interrupt() }
+                synth.shutdown()
+            }
+        }
+
+        val edge = edgeVoice()
+        val (noRetryCalls, noRetryOut) = runCase(edge, RetryPolicy(maxAttemptsPerVoice = 1, allowStandbyVoice = true))
+        assertEquals(listOf(edge.systemName), noRetryCalls)
+        assertEquals(SynthesisError.NETWORK_FAILED, noRetryOut.error)
+        assertEquals(1, noRetryOut.errors.get())
+
+        val (transientOffCalls, transientOffOut) = runCase(
+            edge,
+            RetryPolicy(maxAttemptsPerVoice = 2, retryTransientErrors = false, allowStandbyVoice = true),
+        )
+        assertEquals(listOf(edge.systemName), transientOffCalls)
+        assertEquals(SynthesisError.NETWORK_FAILED, transientOffOut.error)
+        assertEquals(1, transientOffOut.errors.get())
+
+        for (fatalCode in listOf(401, 403)) {
+            val (fatalCalls, fatalOut) = runCase(
+                edge,
+                RetryPolicy(maxAttemptsPerVoice = 3, allowStandbyVoice = true),
+                secondCode = fatalCode,
+            )
+            assertEquals(listOf(edge.systemName, edge.systemName), fatalCalls)
+            assertEquals(fatalCode, fatalOut.error)
+            assertEquals(1, fatalOut.errors.get())
+            assertEquals(0, fatalOut.completions.get())
+        }
+
+        val streamingNonEdge = primary.copy(
+            engineCode = "huoshan",
+            isOnline = true,
+            connection = app.noveltts.data.voicepack.OnlinePack.huoshan,
+        )
+        val (nonEdgeCalls, nonEdgeOut) = runCase(
+            streamingNonEdge,
+            RetryPolicy(maxAttemptsPerVoice = 3, allowStandbyVoice = false),
+        )
+        assertEquals(listOf(streamingNonEdge.systemName), nonEdgeCalls)
+        assertEquals(SynthesisError.NETWORK_FAILED, nonEdgeOut.error)
+        assertEquals(1, nonEdgeOut.errors.get())
+        assertArrayEquals(byteArrayOf(1, 0, 2, 0), nonEdgeOut.pcm.toByteArray())
+    }
+
+    @Test
+    fun cancellingDuringEdgeGrowingResumeStopsWithoutTerminalError() {
+        val edge = edgeVoice()
+        val prefix = byteArrayOf(1, 0, 2, 0)
+        val prefixDelivered = CountDownLatch(1)
+        val resumeStarted = CountDownLatch(1)
+        val releaseResume = CountDownLatch(1)
+        val calls = AtomicInteger()
+        val voices = CopyOnWriteArrayList<String>()
+        val fresh = CopyOnWriteArrayList<Boolean>()
+        val workers = CopyOnWriteArrayList<Thread>()
+        val synth = MultiSegmentSynthesizer(
+            spoolDir = temp.newFolder("edge-resume-cancel"),
+            cacheEnabled = false,
+            retryPolicy = RetryPolicy(maxAttemptsPerVoice = 3, allowStandbyVoice = false),
+            silenceBetweenSegmentsMs = 0,
+            engineCall = { voice, request, listener ->
+                val call = calls.incrementAndGet()
+                voices += voice.systemName
+                fresh += request.preferFreshConnection
+                val worker = Thread {
+                    listener.onStart(24_000, 2, 1)
+                    if (call == 1) {
+                        listener.onAudio(prefix, 0, prefix.size)
+                        prefixDelivered.await(5, TimeUnit.SECONDS)
+                        listener.onError(SynthesisError.NETWORK_FAILED, "Edge 音频流中途停顿超时")
+                    } else {
+                        listener.onAudio(prefix, 0, prefix.size)
+                        resumeStarted.countDown()
+                        try {
+                            releaseResume.await(5, TimeUnit.SECONDS)
+                        } catch (_: InterruptedException) {
+                        }
+                    }
+                }.apply { isDaemon = true; start() }
+                workers += worker
+                object : SynthesisHandle {
+                    override fun cancel() {
+                        releaseResume.countDown()
+                        worker.interrupt()
+                    }
+                }
+            },
+        )
+        try {
+            val out = Recorder()
+            out.onAudioCallback = { prefixDelivered.countDown() }
+            val handle = synth.synthesize(
+                listOf(PlannedSegment(PipelineSegment("Edge 取消续传", false, edge.systemName, id = "edge-cancel"), edge)),
+                1f, 1f, 1f, out,
+                requestId = "edge-resume-cancel",
+            )
+            assertTrue(resumeStarted.await(5, TimeUnit.SECONDS))
+            val started = awaitEdgeResumeEvents("edge-resume-cancel", 1)
+            assertEquals(1, started.size)
+            handle.cancel()
+            assertFalse(out.done.await(300, TimeUnit.MILLISECONDS))
+            assertEquals(0, out.error)
+            assertEquals(0, out.completions.get())
+            assertEquals(0, out.errors.get())
+            assertEquals(2, calls.get())
+            assertEquals(listOf(edge.systemName, edge.systemName), voices.toList())
+            assertEquals(listOf(false, true), fresh.toList())
+            assertArrayEquals(prefix, out.pcm.toByteArray())
+            val events = edgeResumeEvents("edge-resume-cancel")
+            assertEquals(
+                listOf("edge-resume-start"),
+                events.map { it.message.substringAfterLast(" · ") },
+            )
+            assertEquals(
+                "attempt=2 resume-from-bytes=4 delivered-bytes=4 code=-8 reason=network-failed",
+                events.single().detail,
+            )
+        } finally {
+            prefixDelivered.countDown()
+            releaseResume.countDown()
+            workers.forEach { it.interrupt() }
+            synth.shutdown()
+        }
+    }
+
+    @Test
+    fun edgeGrowingResumeHonorsOriginalRequestDeadline() {
+        val edge = edgeVoice()
+        val prefix = byteArrayOf(1, 0, 2, 0)
+        val prefixDelivered = CountDownLatch(1)
+        val resumeStarted = CountDownLatch(1)
+        val releaseResume = CountDownLatch(1)
+        val calls = AtomicInteger()
+        val deadlines = CopyOnWriteArrayList<Long>()
+        val workers = CopyOnWriteArrayList<Thread>()
+        val synth = MultiSegmentSynthesizer(
+            spoolDir = temp.newFolder("edge-resume-deadline"),
+            cacheEnabled = false,
+            retryPolicy = RetryPolicy(maxAttemptsPerVoice = 3, allowStandbyVoice = false),
+            silenceBetweenSegmentsMs = 0,
+            timeoutMillis = { _, _ -> 60_000L },
+            engineCall = { _, request, listener ->
+                deadlines += request.deadlineNanos!!
+                val call = calls.incrementAndGet()
+                val worker = Thread {
+                    listener.onStart(24_000, 2, 1)
+                    if (call == 1) {
+                        listener.onAudio(prefix, 0, prefix.size)
+                        prefixDelivered.await(5, TimeUnit.SECONDS)
+                        listener.onError(SynthesisError.NETWORK_FAILED, "Edge 音频流中途停顿超时")
+                    } else {
+                        listener.onAudio(prefix, 0, prefix.size)
+                        resumeStarted.countDown()
+                        try {
+                            releaseResume.await(5, TimeUnit.SECONDS)
+                        } catch (_: InterruptedException) {
+                        }
+                    }
+                }.apply { isDaemon = true; start() }
+                workers += worker
+                object : SynthesisHandle {
+                    override fun cancel() {
+                        releaseResume.countDown()
+                        worker.interrupt()
+                    }
+                }
+            },
+        )
+        val deadline = ElapsedClock.nanos() + TimeUnit.SECONDS.toNanos(2)
+        try {
+            val out = Recorder()
+            out.onAudioCallback = { prefixDelivered.countDown() }
+            synth.synthesize(
+                listOf(PlannedSegment(PipelineSegment("Edge 截止续传", false, edge.systemName, id = "edge-deadline"), edge)),
+                1f, 1f, 1f, out,
+                requestId = "edge-resume-deadline",
+                requestDeadlineNanos = deadline,
+            )
+            assertTrue(resumeStarted.await(5, TimeUnit.SECONDS))
+            assertTrue(out.done.await(5, TimeUnit.SECONDS))
+            assertEquals(SynthesisError.SYNTHESIS_FAILED, out.error)
+            assertEquals(1, out.errors.get())
+            assertEquals(0, out.completions.get())
+            assertEquals(2, calls.get())
+            assertEquals(listOf(deadline, deadline), deadlines.toList())
+            assertArrayEquals(prefix, out.pcm.toByteArray())
+            val events = edgeResumeEvents("edge-resume-deadline")
+            assertEquals(
+                listOf("edge-resume-start", "edge-resume-fail"),
+                events.map { it.message.substringAfterLast(" · ") },
+            )
+            assertEquals(
+                "attempt=2 resume-from-bytes=4 delivered-bytes=4 code=-8 reason=network-failed",
+                events.first().detail,
+            )
+            assertEquals("attempt=2 delivered-bytes=4 code=-4 reason=timeout", events.last().detail)
+        } finally {
+            prefixDelivered.countDown()
+            releaseResume.countDown()
+            workers.forEach { it.interrupt() }
+            synth.shutdown()
+        }
+    }
+
+    @Test
+    fun edgeGrowingResumeSkipsCacheWhileNormalIncrementalStreamingStillCaches() {
+        val edge = edgeVoice()
+        val prefix = byteArrayOf(7, 0, 8, 0)
+        val suffix = byteArrayOf(9, 0, 10, 0)
+        val full = prefix + suffix
+        val normal = byteArrayOf(11, 0, 12, 0)
+        val resumeBody = "Edge 缓存续传正文-不应写日志"
+        val root = temp.newFolder("edge-resume-cache")
+        val resumeCalls = AtomicInteger()
+        val normalCalls = AtomicInteger()
+        val prefixDelivered = CountDownLatch(1)
+        val workers = CopyOnWriteArrayList<Thread>()
+        val synth = MultiSegmentSynthesizer(
+            spoolDir = root.resolve("spool"),
+            cacheDir = root.resolve("cache"),
+            cacheEnabled = true,
+            retryPolicy = RetryPolicy(maxAttemptsPerVoice = 2, allowStandbyVoice = false),
+            silenceBetweenSegmentsMs = 0,
+            engineCall = { _, request, listener ->
+                if (request.text == "normal") {
+                    normalCalls.incrementAndGet()
+                    listener.onStart(24_000, 2, 1)
+                    listener.onAudio(normal, 0, normal.size)
+                    listener.onComplete()
+                } else {
+                    val call = resumeCalls.incrementAndGet()
+                    if (call == 1) {
+                        val worker = Thread {
+                            listener.onStart(24_000, 2, 1)
+                            listener.onAudio(prefix, 0, prefix.size)
+                            prefixDelivered.await(5, TimeUnit.SECONDS)
+                            listener.onError(SynthesisError.NETWORK_FAILED, "Edge 音频流中途停顿超时")
+                        }.apply { isDaemon = true; start() }
+                        workers += worker
+                    } else {
+                        listener.onStart(24_000, 2, 1)
+                        listener.onAudio(prefix, 0, prefix.size)
+                        listener.onAudio(suffix, 0, suffix.size)
+                        listener.onComplete()
+                    }
+                }
+                object : SynthesisHandle { override fun cancel() = Unit }
+            },
+        )
+        try {
+            val resumeSegment = listOf(
+                PlannedSegment(PipelineSegment(resumeBody, false, edge.systemName, id = "edge-cache-resume"), edge),
+            )
+            val first = Recorder()
+            first.onAudioCallback = { prefixDelivered.countDown() }
+            synth.synthesize(resumeSegment, 1f, 1f, 1f, first, requestId = "edge-resume-cache-first")
+            assertTrue(first.done.await(5, TimeUnit.SECONDS))
+            assertEquals(0, first.error)
+            assertArrayEquals(full, first.pcm.toByteArray())
+            assertEquals(2, resumeCalls.get())
+
+            val firstEvents = edgeResumeEvents("edge-resume-cache-first")
+            val firstStart = firstEvents.single { it.message.endsWith(" · edge-resume-start") }
+            assertEquals(
+                "attempt=2 resume-from-bytes=4 delivered-bytes=4 code=-8 reason=network-failed",
+                firstStart.detail,
+            )
+            val firstSuccess = firstEvents.single { it.message.endsWith(" · edge-resume-success") }
+            assertEquals("attempt=2 skipped-bytes=4 appended-bytes=4", firstSuccess.detail)
+            val firstCacheSkip = firstEvents.single { it.message.endsWith(" · edge-resume-cache-skip") }
+            assertEquals("attempt=2 delivered-bytes=8 reason=resumed", firstCacheSkip.detail)
+            assertEquals(3, firstEvents.size)
+
+            val second = Recorder()
+            synth.synthesize(resumeSegment, 1f, 1f, 1f, second, requestId = "edge-resume-cache-second")
+            assertTrue(second.done.await(5, TimeUnit.SECONDS))
+            assertEquals(0, second.error)
+            assertArrayEquals(full, second.pcm.toByteArray())
+            assertEquals(3, resumeCalls.get())
+
+            val secondEvents = edgeResumeEvents("edge-resume-cache-second")
+            assertTrue("第二次请求直接成功，不应记录续传事件", secondEvents.isEmpty())
+            val resumeRequestEvents = DiagnosticsLog.entries().filter {
+                it.message.contains("请求 edge-resume-cache-first ·") ||
+                    it.message.contains("请求 edge-resume-cache-second ·")
+            }
+            assertTrue(
+                resumeRequestEvents.none {
+                    it.message.contains(resumeBody) || it.detail.orEmpty().contains(resumeBody)
+                },
+            )
+
+            val normalSegment = listOf(
+                PlannedSegment(PipelineSegment("normal", false, edge.systemName, id = "edge-cache-normal"), edge),
+            )
+            val normalFirst = Recorder()
+            synth.synthesize(normalSegment, 1f, 1f, 1f, normalFirst, requestId = "edge-normal-cache-first")
+            assertTrue(normalFirst.done.await(5, TimeUnit.SECONDS))
+            assertEquals(0, normalFirst.error)
+            assertArrayEquals(normal, normalFirst.pcm.toByteArray())
+            assertEquals(1, normalCalls.get())
+
+            val normalSecond = Recorder()
+            synth.synthesize(normalSegment, 1f, 1f, 1f, normalSecond, requestId = "edge-normal-cache-second")
+            assertTrue(normalSecond.done.await(5, TimeUnit.SECONDS))
+            assertEquals(0, normalSecond.error)
+            assertArrayEquals(normal, normalSecond.pcm.toByteArray())
+            assertEquals(1, normalCalls.get())
+
+            val normalEvents = edgeResumeEvents("edge-normal-cache-first") +
+                edgeResumeEvents("edge-normal-cache-second")
+            assertTrue("正常流式与普通缓存命中不应记录续传事件", normalEvents.isEmpty())
+        } finally {
+            prefixDelivered.countDown()
+            workers.forEach { it.interrupt() }
             synth.shutdown()
         }
     }
