@@ -1,5 +1,6 @@
 package app.noveltts.engine
 
+import app.noveltts.domain.Attribution
 import app.noveltts.domain.sha256Hex
 import java.io.File
 import java.io.FileOutputStream
@@ -66,6 +67,14 @@ data class LogEntry(
     val detail: String? = null,
 )
 
+/** 旧版归属明细可能被截断且原文可包含任意分隔符，整段隐藏才能覆盖历史恢复与导出。 */
+internal fun LogEntry.hideLegacyAttributionDetail(): LogEntry =
+    if (category == Category.PIPELINE && message.endsWith("角色归属明细") && detail != null) {
+        copy(detail = "[旧版角色归属明细已隐藏]")
+    } else {
+        this
+    }
+
 /**
  * 进程内环形诊断日志实例；默认单例由 [DiagnosticsLog] 暴露，单测可直接用不同配额参数构造独立实例。
  */
@@ -128,13 +137,13 @@ internal class DiagnosticsLogger(
 
     fun log(level: Level, category: Category, message: String, detail: String? = null, key: Boolean = false) {
         if (!verbosity.accepts(level)) return
-        val entry = LogEntry(
+        val entry = sanitize(LogEntry(
             timeMillis = System.currentTimeMillis(),
             level = level,
             category = category,
-            message = sanitize(message).take(500),
-            detail = sanitizeDetail(detail),
-        )
+            message = message,
+            detail = detail,
+        ))
         appendToMemory(entry)
         persist(entry, key)
     }
@@ -272,6 +281,11 @@ internal class DiagnosticsLogger(
         return sanitize(detail).take(MAX_DETAIL_CHARS)
     }
 
+    private fun sanitize(entry: LogEntry): LogEntry {
+        val safe = entry.hideLegacyAttributionDetail()
+        return safe.copy(message = sanitize(safe.message).take(500), detail = sanitizeDetail(safe.detail))
+    }
+
     private fun sanitize(value: String): String {
         var safe = value.take(16_384)
         sensitiveValues.sortedByDescending { it.length }.forEach { secret ->
@@ -344,13 +358,13 @@ internal class DiagnosticsLogger(
             val json = JSONObject(line)
             val level = Level.entries.firstOrNull { it.name == json.optString("l") } ?: return null
             val category = Category.entries.firstOrNull { it.name == json.optString("c") } ?: return null
-            LogEntry(
+            sanitize(LogEntry(
                 timeMillis = json.optLong("t"),
                 level = level,
                 category = category,
-                message = sanitize(json.optString("m")).take(500),
-                detail = if (json.has("d") && !json.isNull("d")) sanitizeDetail(json.optString("d")) else null,
-            )
+                message = json.optString("m"),
+                detail = if (json.has("d") && !json.isNull("d")) json.optString("d") else null,
+            ))
         } catch (_: Exception) {
             null
         }
@@ -571,6 +585,12 @@ object DiagnosticsLog {
     fun restoreRecent(limit: Int = 200) = defaultLogger.restoreRecent(limit)
 
     internal fun reset() = defaultLogger.reset()
+
+    internal fun attributionSummary(attributions: Sequence<Attribution>): String =
+        attributions.groupingBy { it.kind to it.confidence }.eachCount().entries
+            .groupBy { it.key.first }.entries.joinToString(" · ") { (kind, counts) ->
+                "${kind.name}(" + counts.joinToString(", ") { "${it.key.second.name}=${it.value}" } + ")"
+            }
 
     fun textHint(text: String): String {
         val length = text.length

@@ -4,9 +4,27 @@ import app.noveltts.engine.Category
 import app.noveltts.engine.Level
 import app.noveltts.engine.LogEntry
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LogMessageTest {
+    @Test
+    fun clipboardAndFileWriterHideLegacyDetailsAndKeepOtherRecords() {
+        val old = LogEntry(1L, Level.DEBUG, Category.PIPELINE, "请求 abc 角色归属明细",
+            "Attribution(kind=LEAD_IN, evidence=UNIQUE_EXPORT_27)=3 · truncated")
+        val current = old.copy(message = "请求 xyz 角色归属统计", detail = "LEAD_IN(HIGH=3)")
+        val timing = LogEntry(3L, Level.INFO, Category.ENGINE, "forward-guard-timeout", "lateE=50 lateU=50")
+        val text = buildString { assertEquals(3, writeLogs(sequenceOf(old, current, timing))) }
+        assertFalse(text.contains("UNIQUE_EXPORT_27"))
+        assertFalse(text.contains("已脱敏"))
+        assertTrue(text.contains("旧版角色归属明细已隐藏"))
+        assertTrue(text.contains("LEAD_IN(HIGH=3)"))
+        assertTrue(text.contains("forward-guard-timeout — lateE=50 lateU=50"))
+        assertTrue(text.contains("共 3 条"))
+        assertTrue(old.detail!!.contains("UNIQUE_EXPORT_27"))
+    }
+
     @Test
     fun timeoutWithLimitKeepsItsBudgetAndRawMessage() {
         val raw = "请求 abc · segment:0:0 · edge-first-frame-timeout · limit=5000ms"

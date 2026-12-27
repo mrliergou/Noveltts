@@ -4,6 +4,10 @@ import app.noveltts.data.backup.RestoreTransaction
 import app.noveltts.data.cache.ActiveAudioFiles
 import app.noveltts.data.voicepack.PackYaml
 import app.noveltts.data.voicepack.VoiceOverrides
+import app.noveltts.domain.Attribution
+import app.noveltts.domain.AttributionKind
+import app.noveltts.domain.Confidence
+import app.noveltts.ui.log.writeLogs
 import java.io.File
 import java.nio.file.Files
 import java.text.SimpleDateFormat
@@ -106,6 +110,111 @@ class DiagnosticsLogTest {
         assertFalse(redacted.detail!!.contains("私密正文"))
         assertFalse(redacted.detail.contains("user:pass"))
         assertTrue(redacted.detail.contains("example.com"))
+    }
+
+    @Test
+    fun attributionSummaryKeepsCountsWithoutEvidenceInMemoryFilesOrExport() {
+        val marker = "UNIQUE_DIALOGUE_27"
+        val attribution = Attribution(AttributionKind.LEAD_IN, Confidence.HIGH, marker)
+        val summary = DiagnosticsLog.attributionSummary(sequenceOf(
+            attribution,
+            attribution.copy(evidence = "另一段测试旁白"),
+            Attribution(AttributionKind.NEARBY, Confidence.LOW, marker),
+        ))
+        assertEquals("LEAD_IN(HIGH=2) · NEARBY(LOW=1)", summary)
+        assertEquals(marker, attribution.evidence)
+        assertEquals("", DiagnosticsLog.attributionSummary(emptySequence()))
+        val root = temp.newFolder("attribution-summary")
+        val logger = DiagnosticsLogger()
+        try {
+            logger.attachStore(root)
+            logger.debug(Category.PIPELINE, "请求 abc 角色归属统计", summary)
+            assertTrue(logger.awaitWrites())
+            val entries = logger.entries()
+            assertEquals(summary, entries.single().detail)
+            assertEquals(entries, logger.history().entries().toList())
+            val persisted = File(root, "diagnostics").listFiles()!!.joinToString("\n") { it.readText() }
+            val exported = buildString { writeLogs(entries.asSequence()) }
+            for (text in listOf(entries.toString(), persisted, exported)) {
+                assertFalse(text.contains(marker))
+                assertFalse(text.contains("另一段测试旁白"))
+                assertTrue(text.contains("LEAD_IN(HIGH=2)"))
+            }
+            val allKinds = DiagnosticsLog.attributionSummary(AttributionKind.entries.asSequence().flatMap { kind ->
+                Confidence.entries.asSequence().map { Attribution(kind, it, marker) }
+            })
+            logger.debug(Category.PIPELINE, "请求 all 角色归属统计", allKinds)
+            assertEquals(allKinds, logger.entries().last().detail)
+            AttributionKind.entries.forEach { assertTrue(allKinds.contains(it.name)) }
+        } finally {
+            logger.reset()
+        }
+    }
+
+    @Test
+    fun legacyAttributionDetailsAreHiddenBeforeNewWritesIncludingTruncatedPayloads() {
+        val marker = "UNIQUE_LEGACY_27"
+        val root = temp.newFolder("legacy-writes")
+        val logger = DiagnosticsLogger()
+        try {
+            logger.attachStore(root)
+            val payloads = listOf(
+                "Attribution(kind=LEAD_IN, confidence=HIGH, evidence=$marker)=2",
+                "Attribution(kind=NEARBY, confidence=LOW, evidence=)=9 · $marker\nunfinished",
+                "x".repeat(400) + marker,
+            )
+            payloads.forEach { logger.debug(Category.PIPELINE, "请求 abc 角色归属明细", it) }
+            assertTrue(logger.awaitWrites())
+            assertTrue(logger.entries().all { it.detail == "[旧版角色归属明细已隐藏]" })
+            val persisted = File(root, "diagnostics").listFiles()!!.joinToString("\n") { it.readText() }
+            assertFalse(persisted.contains(marker))
+            assertFalse(persisted.contains("evidence="))
+            assertEquals(3, logger.history().entries().count())
+        } finally {
+            logger.reset()
+        }
+    }
+
+    @Test
+    fun legacyHistoryIsSafeWhenRestoredPagedOrExportedWithoutRewritingOriginals() {
+        val marker = "UNIQUE_SAVED_27"
+        val root = temp.newFolder("legacy-history")
+        val dir = File(root, "diagnostics").apply { mkdirs() }
+        val original = File(dir, "diagnostics-20260101.jsonl")
+        val lines = listOf(
+            JSONObject().put("t", 1).put("l", "DEBUG").put("c", "PIPELINE")
+                .put("m", "请求 old 角色归属明细").put("d", "Attribution(kind=LEAD_IN, evidence=$marker\n)=1 · incomplete"),
+            JSONObject().put("t", 2).put("l", "DEBUG").put("c", "PIPELINE")
+                .put("m", "请求 new 角色归属统计").put("d", "LEAD_IN(HIGH=2)"),
+        ).joinToString("\n") + "\n"
+        original.writeText(lines)
+        val reader = DiagnosticsLogger()
+        try {
+            reader.attachStore(root)
+            reader.restoreRecent(10)
+            assertTrue(reader.awaitWrites())
+            val restored = reader.entries()
+            assertEquals(2, restored.size)
+            assertEquals("[旧版角色归属明细已隐藏]", restored.first().detail)
+            assertEquals("LEAD_IN(HIGH=2)", restored.last().detail)
+            val history = reader.history()
+            val page = history.page(LogCursor()) { true }
+            assertEquals(restored.asReversed(), page.entries)
+            assertNull(page.next)
+            for (selection in listOf(restored.asSequence(), page.entries.asSequence(), history.entries())) {
+                val exported = buildString { writeLogs(selection) }
+                assertFalse(exported.contains(marker))
+                assertTrue(exported.contains("LEAD_IN(HIGH=2)"))
+                assertTrue(exported.contains("旧版角色归属明细已隐藏"))
+            }
+            reader.setVerbosity(LogVerbosity.BASIC)
+            assertFalse(reader.history().entries().toList().toString().contains(marker))
+            reader.setVerbosity(LogVerbosity.OFF)
+            assertFalse(buildString { writeLogs(reader.history().entries()) }.contains(marker))
+            assertEquals(lines, original.readText())
+        } finally {
+            reader.reset()
+        }
     }
 
     @Test

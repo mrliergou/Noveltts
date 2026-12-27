@@ -51,6 +51,7 @@ import app.noveltts.engine.Category
 import app.noveltts.engine.DiagnosticsLog
 import app.noveltts.engine.Level
 import app.noveltts.engine.LogEntry
+import app.noveltts.engine.hideLegacyAttributionDetail
 import app.noveltts.ui.common.AppIcon
 import app.noveltts.ui.common.AppIconGlyph
 import app.noveltts.ui.common.Badge
@@ -115,12 +116,13 @@ private enum class LevelFilter {
 }
 
 /** 把日志列表序列化成纯文本，供剪贴板与文件导出共用。 */
-private fun Appendable.writeLogs(entries: Sequence<LogEntry>): Int {
+internal fun Appendable.writeLogs(entries: Sequence<LogEntry>): Int {
     val timeFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.getDefault())
-    appendLine("NovelTTS 诊断日志 · 最新在前 · 已脱敏")
+    appendLine("NovelTTS 诊断日志 · 最新在前")
     appendLine("导出时间 ${timeFormat.format(Date())}")
     var count = 0
-    entries.forEach { entry ->
+    entries.forEach { raw ->
+        val entry = raw.hideLegacyAttributionDetail()
         append(timeFormat.format(Date(entry.timeMillis)))
         append(" [").append(entry.level.label()).append("] [").append(entry.category.label()).append("] ")
         append(entry.message)

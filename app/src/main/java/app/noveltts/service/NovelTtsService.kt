@@ -290,15 +290,14 @@ class NovelTtsService : TextToSpeechService() {
             val summary = ruleNames.take(8).joinToString("、") + if (ruleNames.size > 8) " 等 ${ruleNames.size} 条" else ""
             DiagnosticsLog.info(Category.SPEECH, "请求 $requestId 替换规则命中 ${replacementTraces.size} 次", "规则：$summary")
         }
-        val attributionCounts = plan.segments
-            .mapNotNull { it.segment.attribution?.toString() }
-            .groupingBy { it }
-            .eachCount()
-        if (attributionCounts.isNotEmpty()) {
+        val attributionSummary = DiagnosticsLog.attributionSummary(
+            plan.segments.asSequence().mapNotNull { it.segment.attribution },
+        )
+        if (attributionSummary.isNotEmpty()) {
             DiagnosticsLog.debug(
                 Category.PIPELINE,
-                "请求 $requestId 角色归属明细",
-                attributionCounts.entries.joinToString(" · ") { "${it.key}=${it.value}" },
+                "请求 $requestId 角色归属统计",
+                attributionSummary,
             )
         }
         app.noveltts.audio.BgmCoordinator.onSystemTtsRequestStart(this, generation)
