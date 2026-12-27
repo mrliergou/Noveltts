@@ -13,7 +13,9 @@ import app.noveltts.engine.DiagnosticsLog
 internal class FreezeGuardGate(
     private val idleTimeoutMs: Long = DEFAULT_IDLE_TIMEOUT_MS,
 ) {
-    private var lastActivityMs: Long? = null
+    @Volatile
+    var lastActivityMs: Long? = null
+        private set
     private var holdingAudio: Boolean = false
 
     val isHoldingAudio: Boolean get() = holdingAudio
@@ -140,6 +142,7 @@ internal class SilentKeepAliveTrack : SilentAudioDriver {
 internal class ForwardFreezeGuard(
     private val driver: SilentAudioDriver = SilentKeepAliveTrack(),
     private val idleTimeoutMs: Long = FreezeGuardGate.DEFAULT_IDLE_TIMEOUT_MS,
+    private val diagnostics: FreezeGuardDiagnostics? = null,
     private val onMediaActiveChanged: (Boolean) -> Unit = {},
 ) {
     private val lock = Any()
@@ -148,6 +151,9 @@ internal class ForwardFreezeGuard(
     private var active = false
 
     val isActive: Boolean get() = active
+
+    /** 仅观测两个可见字段，不参与状态判定；不能等保活锁，否则会掩盖回调已到达但音轨调用阻塞的现场。 */
+    fun diagnosticSnapshot(): FreezeGuardSnapshot = FreezeGuardSnapshot(active, gate.lastActivityMs, idleTimeoutMs)
 
     fun remainingIdleMs(nowMs: Long): Long? = synchronized(lock) {
         gate.remainingIdleMs(nowMs)
@@ -162,10 +168,15 @@ internal class ForwardFreezeGuard(
         var transition = 0
         var started = false
         synchronized(lock) {
-            if (enabled && forwardRunning) gate.recordActivity(nowMs)
+            if (enabled && forwardRunning) {
+                gate.recordActivity(nowMs)
+                diagnostics?.activity(diagnosticSnapshot())
+            }
             transition = gate.evaluate(enabled, forwardRunning, independentMusicPlaying, nowMs)
             if (transition > 0) {
+                diagnostics?.event("forward-guard-start-call", diagnosticSnapshot(), "reason=request")
                 started = driver.start()
+                diagnostics?.event("forward-guard-start-return", diagnosticSnapshot(), "started=$started")
                 if (!started) {
                     // 音频轨启动失败时仅回滚持有态，保留活跃窗口以便下次活动重试。
                     gate.resetHolding()
@@ -174,8 +185,10 @@ internal class ForwardFreezeGuard(
                 active = true
                 DiagnosticsLog.info(Category.ENGINE, "HTTP 转发静音保活已启动", "空闲 ${idleTimeoutMs / 60_000} 分钟后自动停用")
             } else if (transition < 0) {
+                diagnostics?.event("forward-guard-stop-call", diagnosticSnapshot(), "reason=${stopCode(enabled, forwardRunning, independentMusicPlaying)}")
                 driver.stop()
                 active = false
+                diagnostics?.event("forward-guard-stop-return", diagnosticSnapshot())
                 DiagnosticsLog.info(Category.ENGINE, "HTTP 转发静音保活已停用", stopReason(enabled, forwardRunning, independentMusicPlaying))
             }
         }
@@ -194,7 +207,9 @@ internal class ForwardFreezeGuard(
         synchronized(lock) {
             transition = gate.evaluate(enabled, forwardRunning, independentMusicPlaying, nowMs)
             if (transition > 0) {
+                diagnostics?.event("forward-guard-start-call", diagnosticSnapshot(), "reason=sync")
                 started = driver.start()
+                diagnostics?.event("forward-guard-start-return", diagnosticSnapshot(), "started=$started")
                 if (!started) {
                     gate.resetHolding()
                     return
@@ -202,8 +217,10 @@ internal class ForwardFreezeGuard(
                 active = true
                 DiagnosticsLog.info(Category.ENGINE, "HTTP 转发静音保活已启动", "独立背景音乐已让位")
             } else if (transition < 0) {
+                diagnostics?.event("forward-guard-stop-call", diagnosticSnapshot(), "reason=${stopCode(enabled, forwardRunning, independentMusicPlaying)}")
                 driver.stop()
                 active = false
+                diagnostics?.event("forward-guard-stop-return", diagnosticSnapshot())
                 DiagnosticsLog.info(Category.ENGINE, "HTTP 转发静音保活已停用", stopReason(enabled, forwardRunning, independentMusicPlaying))
             }
         }
@@ -215,12 +232,21 @@ internal class ForwardFreezeGuard(
         val wasActive: Boolean
         synchronized(lock) {
             wasActive = active
+            if (wasActive) diagnostics?.event("forward-guard-stop-call", diagnosticSnapshot(), "reason=destroy")
             gate.clearActivity()
             gate.evaluate(enabled = false, forwardRunning = false, independentMusicPlaying = false, nowMs = 0L)
             driver.stop()
             active = false
+            if (wasActive) diagnostics?.event("forward-guard-stop-return", diagnosticSnapshot())
         }
         if (wasActive) DiagnosticsLog.info(Category.ENGINE, "HTTP 转发静音保活已停用", "服务销毁")
+    }
+
+    private fun stopCode(enabled: Boolean, forwardRunning: Boolean, independentMusicPlaying: Boolean): String = when {
+        !forwardRunning -> "server-stopped"
+        !enabled -> "disabled"
+        independentMusicPlaying -> "music"
+        else -> "idle"
     }
 
     private fun stopReason(enabled: Boolean, forwardRunning: Boolean, independentMusicPlaying: Boolean): String = when {

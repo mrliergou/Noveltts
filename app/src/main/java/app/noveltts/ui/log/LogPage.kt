@@ -152,6 +152,19 @@ private fun eventDisplayName(event: String): String? = when (event) {
     "playback-restart-pending" -> "播放服务等待重启"
     "playback-stop-requested" -> "播放服务请求停止"
     "playback-stop-release-locks" -> "播放服务停止并释放锁"
+    "forward-guard-service-create" -> "转发保活服务已创建"
+    "forward-guard-dispatch" -> "保活定时请求已投递"
+    "forward-guard-scheduled" -> "保活定时任务排入结果"
+    "forward-guard-timeout" -> "保活定时任务开始执行"
+    "forward-guard-cancelled" -> "保活定时任务已取消"
+    "forward-guard-renewed" -> "保活活跃窗口已续期"
+    "forward-guard-screen-on" -> "亮屏时保活状态"
+    "forward-guard-start-call" -> "静音轨开始启动"
+    "forward-guard-start-return" -> "静音轨启动调用返回"
+    "forward-guard-stop-call" -> "静音轨开始停止"
+    "forward-guard-stop-return" -> "静音轨停止调用返回"
+    "forward-guard-destroy-start" -> "转发保活服务开始销毁"
+    "forward-guard-destroy-finish" -> "转发保活服务销毁清理完成"
     else -> null
 }
 

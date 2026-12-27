@@ -43,6 +43,8 @@ class LogMessageTest {
             Triple(Category.SPEECH, "playback-restart-pending", "播放服务等待重启"),
             Triple(Category.SPEECH, "playback-stop-requested", "播放服务请求停止"),
             Triple(Category.SPEECH, "playback-stop-release-locks", "播放服务停止并释放锁"),
+            Triple(Category.ENGINE, "forward-guard-timeout", "保活定时任务开始执行"),
+            Triple(Category.ENGINE, "forward-guard-stop-return", "静音轨停止调用返回"),
         )
         cases.forEach { (category, raw, expected) ->
             val event = LogEntry(1L, Level.INFO, category, raw, "attempt=2")

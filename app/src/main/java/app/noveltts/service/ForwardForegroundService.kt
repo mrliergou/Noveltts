@@ -47,7 +47,8 @@ class ForwardForegroundService : Service() {
     @Volatile private var freezeGuardTimeoutScheduled = false
     private var idleClearScheduled = false
     private var screenOnReceiverRegistered = false
-    private val freezeGuard = ForwardFreezeGuard {
+    private val freezeGuardDiagnostics = FreezeGuardDiagnostics(SystemClock::elapsedRealtime, SystemClock::uptimeMillis)
+    private val freezeGuard = ForwardFreezeGuard(diagnostics = freezeGuardDiagnostics) {
         mainHandler.post { if (!destroyed) syncOwners() }
     }
     private var pendingCommands = 0
@@ -58,6 +59,9 @@ class ForwardForegroundService : Service() {
 
     private val screenOnReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_SCREEN_ON) {
+                freezeGuardDiagnostics.screenOn(freezeGuard.diagnosticSnapshot(), freezeGuardTimeoutScheduled, destroyed)
+            }
             if (!destroyed && intent?.action == Intent.ACTION_SCREEN_ON) {
                 scheduleNotificationUpdate(immediate = true)
             }
@@ -65,6 +69,7 @@ class ForwardForegroundService : Service() {
     }
 
     private val freezeGuardTimeoutRunnable: Runnable = Runnable {
+        freezeGuardDiagnostics.executed(freezeGuard.diagnosticSnapshot())
         freezeGuardTimeoutScheduled = false
         if (destroyed) return@Runnable
         syncFreezeGuard()
@@ -100,6 +105,7 @@ class ForwardForegroundService : Service() {
         powerManager = getSystemService(PowerManager::class.java)
         app.noveltts.data.backup.ConfigurationRecovery.recover(this)
         settingsStore = SettingsStore(this).also { it.attachDiagnostics() }
+        freezeGuardDiagnostics.event("forward-guard-service-create", freezeGuard.diagnosticSnapshot())
         freezeGuardEnabled = settingsStore.forwardFreezeGuard
         server = ForwardServer(
             context = this,
@@ -294,7 +300,8 @@ class ForwardForegroundService : Service() {
             nowMs = SystemClock.elapsedRealtime(),
         )
         if (freezeGuard.isActive && !freezeGuardTimeoutScheduled) {
-            mainHandler.post { if (!destroyed) scheduleFreezeGuardTimeoutOnMain() }
+            val accepted = mainHandler.post { if (!destroyed) scheduleFreezeGuardTimeoutOnMain() }
+            freezeGuardDiagnostics.event("forward-guard-dispatch", freezeGuard.diagnosticSnapshot(), "accepted=$accepted")
         }
     }
 
@@ -314,13 +321,17 @@ class ForwardForegroundService : Service() {
             cancelFreezeGuardTimeout()
         } else if (!freezeGuardTimeoutScheduled) {
             freezeGuardTimeoutScheduled = true
-            mainHandler.postDelayed(freezeGuardTimeoutRunnable, remaining.coerceAtLeast(1L))
+            val delay = remaining.coerceAtLeast(1L)
+            val observation = freezeGuardDiagnostics.scheduling(delay)
+            val accepted = mainHandler.postDelayed(freezeGuardTimeoutRunnable, delay)
+            freezeGuardDiagnostics.scheduled(observation, accepted, freezeGuard.diagnosticSnapshot())
         }
     }
 
     private fun cancelFreezeGuardTimeout() {
         mainHandler.removeCallbacks(freezeGuardTimeoutRunnable)
         freezeGuardTimeoutScheduled = false
+        freezeGuardDiagnostics.cancelled(freezeGuard.diagnosticSnapshot())
     }
 
     private fun currentIdleClearDelayMs(): Long? {
@@ -352,6 +363,7 @@ class ForwardForegroundService : Service() {
 
     override fun onDestroy() {
         destroyed = true
+        freezeGuardDiagnostics.event("forward-guard-destroy-start", freezeGuard.diagnosticSnapshot(), "scheduled=$freezeGuardTimeoutScheduled")
         if (screenOnReceiverRegistered) {
             screenOnReceiverRegistered = false
             runCatching { unregisterReceiver(screenOnReceiver) }
@@ -363,6 +375,7 @@ class ForwardForegroundService : Service() {
         scope.cancel()
         if (music.active) BgmCoordinator.setIndependent(this, IndependentBgm.OFF)
         if (::server.isInitialized) server.shutdown()
+        freezeGuardDiagnostics.event("forward-guard-destroy-finish", freezeGuard.diagnosticSnapshot())
         ForwardController.publish(
             ForwardController.state.value.copy(
                 running = false,
