@@ -105,6 +105,7 @@ Status: implemented
   - 系统 TTS `lookahead = true` 双并发连接不再互相踢出连接池，消除无谓冷握手代价，同时保留 beta.10 的 15 秒短 TTL 与重试强制新连接防陈旧护栏；
   - 消除取消预取时的空消息错误日志噪声。
 - **代价与后续观察点**：
+  - [beta.15 非插电复测](../testing/2026-12-27-beta15-battery-and-idle-audio.md)在一加 PJX110 记录到空闲超出 5 分钟期限约 4 小时 54 分钟才停轨。该路径的自动退出仍需修复和原机锁屏复验。
   - 少数 ROM 未来若对全零静态 `AudioTrack` 采取静默回收策略，需以真机复测为准再决定是否引入极低幅值抖动或 `MediaSession` 联动，暂不提前增加复杂度；
-  - 极端弱网下若健康 Edge 流偶发停顿 8–10 秒会提前断连重试，但 HTTP 转发整段可重试换新连通常 1–2 秒即可恢复；
+  - 极端弱网下若健康 Edge 流偶发停顿 8–10 秒会提前断连重试。能否恢复还取决于剩余预算。[beta.15 四笔 HTTP 超时](../testing/2026-12-27-beta15-http-504-and-reader-replay.md)中两笔换新连时截止，两笔再次收到部分 PCM 后截止。
   - Android 14+ 在 `SPECIAL_USE` 与 `MEDIA_PLAYBACK | SPECIAL_USE` 间动态调用 `startForeground` 严格限制在 `ForwardForegroundService` 前台活跃且 `!destroyed` 路径内，须关注真机长测下前台类型切换日志。

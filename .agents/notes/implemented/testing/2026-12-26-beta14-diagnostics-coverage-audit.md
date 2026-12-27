@@ -4,18 +4,18 @@ Status: implemented
 
 ## Problem
 
-2026-12-25 为排查“第一次点击开始阅读没反应、取消重试才正常”，在 HTTP 转发异常日志中补充了请求 ID、处理阶段和 `Broken pipe` 关联。该改动解决了“错误发生在哪一阶段”的一部分问题，但当前代码又新增了 Edge 首批 PCM 后流停顿续传和系统 TTS 前台服务保温生命周期，需要确认现有诊断日志是否足以验证这两个修复，并继续区分阅读器问题与 NovelTTS 问题。
+2026-12-25 为排查“第一次点击开始阅读没反应、取消重试才正常”，在 HTTP 转发异常日志中补充了请求 ID、处理阶段和 `Broken pipe` 关联。该改动解决了“错误发生在哪一阶段”的一部分问题；随后新增的 Edge 首批 PCM 后流停顿续传和系统 TTS 前台服务保温生命周期还需要直接观测，以区分阅读器问题与 NovelTTS 问题。
 
 ## Decision
 
-以 NovelTTS 诊断 JSONL 作为请求级主证据，以系统 `usagestats`/logcat 作为进程与通知行为交叉证据。现有日志已经覆盖 HTTP 请求阶段、请求 ID、Edge 超时和系统首音，但对 Edge 续传、`PlaybackForegroundService` 保温生命周期和 HTTP 监听启停仍缺少直接观测点。按 [Edge 续传、FGS 保温与 HTTP 转发观测点](../bug-fix/2026-12-26-edge-resume-fgs-and-forwarding-observability.md) 补齐关键事件；只记录低频状态迁移，不按句或按通知刷日志。
+以 NovelTTS 诊断 JSONL 作为请求级主证据，以系统 `usagestats`/logcat 作为进程与通知行为交叉证据。按 [Edge 续传、FGS 保温与 HTTP 转发观测点](../bug-fix/2026-12-26-edge-resume-fgs-and-forwarding-observability.md) 补齐审计发现的关键事件缺口；只记录低频状态迁移，不按句或按通知刷日志。该批观测已在 `297108e` 提交，并随 beta.15 交付，以下矩阵保留补齐前的证据边界。
 
 ## Evidence
 
 ### 审计时的日志覆盖范围
 
 - 2026-12-25 修改了 [TtsHttpHandler.kt](../../../../app/src/main/java/app/noveltts/forward/TtsHttpHandler.kt)、[ForwardProtocolTest.kt](../../../../app/src/test/java/app/noveltts/forward/ForwardProtocolTest.kt) 和[播放诊断时间线笔记](../bug-fix/2026-12-17-playback-diagnostic-timeline.md)：HTTP 异常改为带请求 ID 的关键事件，并记录 `read-request`、`parse-tts-request`、`synthesize`、`write-audio-response` 阶段；测试覆盖 `stage=write-audio-response error=IOException · Broken pipe`。
-- `beta.14` 安装包早于这批改动，跨夜日志缺少 `stage=` 字段，无法用它核对请求在哪个阶段断开。
+- `beta.14` 安装包早于这批改动，跨夜日志缺少 `stage=` 字段，无法用它核对请求在哪个阶段断开。后续 beta.15 已具备阶段与写回计数，实测范围见[逐笔复盘](2026-12-27-beta15-http-504-and-reader-replay.md)。
 - 既有日志体系提交：`d6c77d0`（日志分级）、`37cc6c3`（按容量保留、分页、关键事件直通）、`3bcb909`（播放诊断时间线、Edge 连接序号、系统首音区分）。
 - 相关既有决策：[三档日志分级](../feature/2026-12-12-diagnostics-log-verbosity-tiers.md)、[按容量保留与历史](../feature/2026-12-17-diagnostics-byte-budget-and-history.md)、[播放诊断时间线](../bug-fix/2026-12-17-playback-diagnostic-timeline.md)。
 
@@ -56,6 +56,6 @@ Status: implemented
 
 ## Consequences
 
-- 已补齐 Edge 续传、FGS 保温生命周期、HTTP 监听启停、阶段上下文和写回字节数观测点。
+- 已补齐 Edge 续传、FGS 保温生命周期、HTTP 监听启停、阶段上下文和写回字节数观测点；beta.15 未触发续传与保温自然到期，不能把日志可观测等同于行为已验收。
 - 复测时必须使用 `VERBOSE + 32 MiB`，并在日志导出中保留原始阶段名、请求 ID 和关键事件。
 - 仍不能从 NovelTTS 单侧证明阅读器点击/取消/实际播放状态；若新日志仍不足以区分，需要同步采集阅读器侧日志或系统音频焦点事件。

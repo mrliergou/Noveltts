@@ -77,6 +77,6 @@ Status: implemented
 ## Consequences
 
 - **收益**：确认 `beta.12–13` 核心听书稳定性与 `huoshan` 适配达标；厘清 NovelTTS 在耗电榜长期靠前的双重原因（71.2% 为静音保活导致的 Android 音频双记账，20.2% 为可实打实削减的真实高 CPU/I/O），为下一轮降耗提供精确的 P0/P1 优先级与复测对比基线。
-- **代价与待补测项**：本轮长测未覆盖 `huoshan` 19 个 MP3 音色在真机上的连续播放，也未在优化前单独测算关闭 `forwardFreezeGuard` 的对照 `batterystats`；P0 优化装机后需在同机复测 `prepare` P50、`cpu` 耗电与 `NotificationManagerService` 推送次数以量化收益。
+- **代价与待补测项**：本轮长测未覆盖 `huoshan` 19 个 MP3 音色在真机上的连续播放，也未在优化前单独测算关闭 `forwardFreezeGuard` 的对照 `batterystats`；[beta.15 非插电复测](2026-12-27-beta15-battery-and-idle-audio.md)已定位静音轨空闲超时，`prepare` P50、CPU 与通知投递的优化幅度仍需同负载复测。
 
 [历史快照：「阅读」转发与系统 TTS 长时间停声的分段排查](../../archived/testing/2026-12-16-http-and-system-tts-stall-investigation.md)
