@@ -15,13 +15,21 @@ class LogMessageTest {
             "Attribution(kind=LEAD_IN, evidence=UNIQUE_EXPORT_27)=3 · truncated")
         val current = old.copy(message = "请求 xyz 角色归属统计", detail = "LEAD_IN(HIGH=3)")
         val timing = LogEntry(3L, Level.INFO, Category.ENGINE, "forward-guard-timeout", "lateE=50 lateU=50")
-        val text = buildString { assertEquals(3, writeLogs(sequenceOf(old, current, timing))) }
+        val cached = LogEntry(4L, Level.INFO, Category.SPEECH, "请求 cache · segment:0:0 已输出", "缓存 · 等待 2 ms · 耗时 3 ms")
+        val synthesized = cached.copy(message = "请求 synth · segment:0:0 已输出", detail = "合成 · 等待 20 ms · 耗时 30 ms")
+        assertEquals("${cached.message} · NovelTTS 缓存", cached.displayMessage())
+        assertEquals("${synthesized.message} · 合成", synthesized.displayMessage())
+        assertEquals(cached.message, cached.copy(detail = "来源未知").displayMessage())
+        val text = buildString { assertEquals(5, writeLogs(sequenceOf(old, current, timing, cached, synthesized))) }
         assertFalse(text.contains("UNIQUE_EXPORT_27"))
         assertFalse(text.contains("已脱敏"))
         assertTrue(text.contains("旧版角色归属明细已隐藏"))
         assertTrue(text.contains("LEAD_IN(HIGH=3)"))
         assertTrue(text.contains("forward-guard-timeout — lateE=50 lateU=50"))
-        assertTrue(text.contains("共 3 条"))
+        assertTrue(text.contains("${cached.message} — ${cached.detail}"))
+        assertTrue(text.contains("${synthesized.message} — ${synthesized.detail}"))
+        assertFalse(text.contains("NovelTTS 缓存"))
+        assertTrue(text.contains("共 5 条"))
         assertTrue(old.detail!!.contains("UNIQUE_EXPORT_27"))
     }
 

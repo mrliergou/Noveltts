@@ -170,8 +170,16 @@ private fun eventDisplayName(event: String): String? = when (event) {
     else -> null
 }
 
-/** 保留导出的原始阶段名，界面上补充用户能直接判断的等待阶段与耗时。 */
+/** 保留原始日志与导出，界面上展示已有的音频来源、等待阶段与耗时。 */
 internal fun LogEntry.displayMessage(): String {
+    if (category == Category.SPEECH && message.endsWith(" 已输出")) {
+        val source = when (detail?.substringBefore(" · ")) {
+            "缓存" -> "NovelTTS 缓存"
+            "合成" -> "合成"
+            else -> null
+        }
+        if (source != null) return "$message · $source"
+    }
     val stage = message.substringBefore(" · limit=")
     val event = stage.substringAfterLast(" · ")
     eventDisplayName(event)?.let { label ->

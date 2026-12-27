@@ -154,8 +154,10 @@ class NotificationFormatterTest {
             nowMs = baseTime + NotificationFormatter.FORWARD_IDLE_CLEAR_MS + 1_000L,
         )
         assertEquals("HTTP 转发 · 待机", longIdle.title)
-        assertEquals("监听 127.0.0.1:8080 · 等待阅读器连接", longIdle.text)
-        assertNull(longIdle.bigText)
+        assertEquals("监听 127.0.0.1:8080 · 等待新请求", longIdle.text)
+        assertTrue(longIdle.bigText!!.contains("实际播放状态请以阅读器为准"))
+        assertFalse(longIdle.bigText.contains("陈默"))
+        assertFalse(longIdle.bigText.contains("账本"))
     }
 
     @Test

@@ -44,7 +44,7 @@ Status: implemented
 - **专属品牌单色状态栏小图标**：在 `app/src/main/res/drawable/` 新增 `ic_notif_speech.xml`（精简「气泡 + 三柱声波」）、`ic_notif_forward.xml`（双侧声波信号节点）及 `ic_notif_{prev,next,pause,play,stop}.xml` 媒体动作矢量图标，取代系统 `android.R.drawable.ic_media_play`。
 - **应用内朗读（原生 `MediaStyle` 媒体卡片）**：[PlaybackAudioPolicy.kt](../../../../app/src/main/java/app/noveltts/audio/PlaybackAudioPolicy.kt) 暴露既有 `MediaSession.Token` 并新增 `updateMetadata`（仅写入角色·音色与规则/段数进度，绝不写入小说正文）；[AppPlaybackController.kt](../../../../app/src/main/java/app/noveltts/ui/AppPlaybackController.kt) 在启动、选声、切段与待合成时更新 `PlaybackSession.Lease`，由 `PlaybackForegroundService` 以 `Notification.MediaStyle` 呈现当前台词并提供「上一段 / 暂停或继续 / 下一段 / 停止」。
 - **系统 TTS 朗读（跟句卡片 + 一键纠错）**：[NovelTtsService.kt](../../../../app/src/main/java/app/noveltts/service/NovelTtsService.kt) 通过 `MultiSegmentSynthesizer` 的 `onProgress` / `onPlayback.onVoiceSelected` 持续上报说话人、音色、句子与临时回落；绝不使用 `MediaStyle`、绝不触碰外部阅读器音频焦点，采用 `Notification.BigTextStyle` 并提供「角色规则」（经 `MainActivity` `open=books` 直达当前配音规则页）与「停止」。
-- **HTTP 语音转发**。[ForwardServer.kt](../../../../app/src/main/java/app/noveltts/forward/ForwardServer.kt) 追踪角色、音色、台词与最近活跃时间。通知显示合成状态、并发与排队数，静置 `120 s` 后清除上次角色。默认提供「角色规则」与「停止转发」。[独立播放](2026-12-15-independent-background-music.md)期间共享通知，提供音乐暂停、继续与结束操作，转发运行时保留停止转发。
+- **HTTP 语音转发**。[ForwardServer.kt](../../../../app/src/main/java/app/noveltts/forward/ForwardServer.kt) 追踪角色、音色、台词与最近活跃时间。通知显示合成状态、并发与排队数，静置 `120 s` 后清除上次角色。待机显示「等待新请求」，展开说明「阅读器可继续播放已获取的音频，实际播放状态请以阅读器为准」；无请求只表示本服务当前空闲，不据此判断阅读器未连接、已停播或正在播放缓存。默认提供「角色规则」与「停止转发」。[独立播放](2026-12-15-independent-background-music.md)期间共享通知，提供音乐暂停、继续与结束操作，转发运行时保留停止转发。
 - **节流防抖与锁屏隐私**：应用内与系统 TTS 通知采用 `NotificationThrottle(380 ms)`，HTTP 转发通知收敛至 `NotificationThrottle(1_500 ms)` 并在灭屏期间抑制非关键的纯台词滚动刷新、亮屏时立即补刷（详见[热路径配置与缓存降耗及转发服务事件驱动改造](../architecture/2026-12-25-hotpath-io-cache-and-forward-power-optimization.md)）；两处服务均在已启动的前台服务上通过 `NotificationManager.notify` + `setOnlyAlertOnce(true)` 合并刷新，并对展示文本做空白规整与长度截断（折叠 `48` 字 / 展开 `140` 字）；所有通知统一采用 `Notification.VISIBILITY_PRIVATE` + 不含正文台词的 `publicVersion`，不新增冗余设置开关。
 
 ## 历史决策审计与关联
@@ -60,14 +60,16 @@ Status: implemented
 - **点击顶栏音乐图标改为弹出氛围快控抽屉**：与此前「避免抽屉堆砌」的设计共识冲突，且 L2「氛围与音效」页已将切章音效置顶，单击直达更利落，故不采纳。
 - **系统 TTS 通知也使用 `MediaStyle`**：会抢占外部阅读器自身的锁屏媒体卡片与耳机键控，破坏阅读器交互契约，故严格限定仅应用内朗读使用 `MediaStyle`。
 - **锁屏公开显示小说正文或新增「锁屏隐藏通知台词」开关**：日常听书无需在锁屏看台词，默认 `VISIBILITY_PRIVATE` + 简洁 `publicVersion` 即可兼顾隐私与清爽，无需再堆低频开关，故不采纳。
+- **无新请求时显示「正在播放缓存音频」**：能直接解释用户听见声音却看不到转发活动的困惑，但当前 HTTP 接口没有阅读器播放回报，停止、其他音源和播放已获取音频均可能没有新请求，故仅说明可继续播放，不把推测显示为实时状态。本应用缓存来源复用[已有诊断记录](2026-12-12-diagnostics-log-verbosity-tiers.md)展示。
 
 ## Verification
 
 - [StatefulIconsTest.kt](../../../../app/src/test/java/app/noveltts/ui/common/StatefulIconsTest.kt) 覆盖 `AmbienceIndicator.resolve` 全部四态 + 空歌单/缺权限/报错异常态及 TalkBack 播报，以及 `resolveForwardIconState` 三态映射。
-- [NotificationFormatterTest.kt](../../../../app/src/test/java/app/noveltts/service/NotificationFormatterTest.kt) 覆盖文本空白规整与截断、三入口文案与展开信息、`publicVersion` 零正文隐私断言、HTTP 转发 `120 s` 静置回落及 `NotificationThrottle` 节流合并行为。
+- [NotificationFormatterTest.kt](../../../../app/src/test/java/app/noveltts/service/NotificationFormatterTest.kt) 覆盖文本空白规整与截断、三入口文案与展开信息、`publicVersion` 零正文隐私断言、HTTP 转发 `120 s` 静置回落、待机说明不保留过期角色/台词及 `NotificationThrottle` 节流合并行为。待机文案与缓存来源展示的定点回归通过（本套件 8 项、`LogMessageTest` 4 项，0 失败、0 跳过），尚未打包或装机验收。
 - 2026-12-14 执行 `.\gradlew.bat --console=plain :app:testDebugUnitTest :app:compileDebugAndroidTestKotlin :app:assembleDebug` 通过：**63 套件 / 453 项 JVM 单测（452 通过、1 项显式本机替换评估跳过、0 失败、0 错误）**；构建 `1.3.1-beta.2 / code 21` Debug APK（`67,258,077` 字节，SHA-256 `7f2eb82a2bcfc6b616cbbb3c483acc0614e5e53ac2ce533d9a4eb030c290a4b2`）。真机状态栏图标、一加 `MediaStyle` 锁屏卡片与实际跟句手感待用户授权安装后核验。
 
 ## Consequences
 
 - **收益**：用户无需翻页即可从顶栏与设置首页分辨切章音效/背景音乐四态及空开异常、当前昼夜主题与 HTTP 转发运行状态；朗读中声部与当前段落状态一目了然且底栏无红点打扰；应用内朗读获得原生媒体播控卡片，系统 TTS 与 HTTP 转发通知不再死板，可直接看到正在合成的角色与句子并一键跳转修改角色规则。
 - **代价与边界**：外部阅读器连续极短句合成受 `380 ms` 节流保护，通知展示会以最后一条为准平滑跳帧而非逐毫秒闪动；应用内朗读暂停时沿用原 `AppPlaybackController` 释放前台服务与唤醒锁的省电策略，不维持常驻后台服务。
+- **待评估体验反馈**：用户报告「转发开启 + 阅读本机听书」时出现双通知，复现与通知归属尚待核实。通知整合方案尚未决定，后续评估须保留实际服务状态、各自停止操作及阅读器播控边界。

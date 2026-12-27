@@ -174,6 +174,8 @@ flowchart TD
 - **播放控制（`ReadingControls`）**：朗读页与迷你播放条共用状态机（空闲 / 准备中 / 朗读中 / 已暂停 / 试听中 / 可恢复失败）；`stopPreview` 仅停试听不清空暂停会话；全局滑块拖动更新局部草稿、松手保存，物理音量键固定调节媒体音量；清空正文、移出单首 BGM 与移出单条忽略称呼均支持就地撤销。
 - **设置与手动检查更新**：设置首页按「朗读与听感 / 外观 / 接入其他应用 / 合成与维护 / 关于」5 组无重复呈现（移除重复「在线服务」，收拢「诊断日志」，合并 BGM 与切章音效至「氛围与音效」且在朗读页顶栏提供直达）。备用音色归入系统语音，最近文本和缓存管理归入备份与缓存。切章控制可展开，歌单与单曲增益分别设置，清空只移除歌单与文件夹记录。「关于与更新」（`SettingsDetailPage.ABOUT`）仅在用户手动点击时查询 `mrliergou/Noveltts` 最新正式版 Release（复用 OkHttp + `ETag` 304 缓存，`403/429` 限流时自动 `HEAD /releases/latest` 读取正式版标签，强制 HTTPS 与 GitHub 域白名单，零新增权限）。
 
+- **音频来源与阅读器状态**：诊断日志列表从既有「已输出」记录的 detail 显示「NovelTTS 缓存 / 合成」，不增加采集或持久化字段，复制和导出保留原始记录。HTTP 转发待机通知显示「等待新请求」，展开说明阅读器可继续播放已获取的音频；当前接口没有阅读器播放回报，不能把无请求等同于未连接、停止或正在播放缓存。通知与日志的具体边界见[动态通知](../.agents/notes/implemented/feature/2026-12-14-stateful-icon-cues-and-live-notifications.md)及[日志分级](../.agents/notes/implemented/feature/2026-12-12-diagnostics-log-verbosity-tiers.md)。
+
 ## 进程、权限与关键取舍
 
 - **双进程与服务**。主进程承载 UI、三入口和合成，`:rules` 仅执行用户正则。`PlaybackForegroundService` 承载朗读；系统 TTS 最后一个 lease 关闭后保留 30 秒保温窗口，窗口内新 lease 复用服务，仅 `SYSTEM_TTS` 来源保温，到期停止并释放 WakeLock/WiFiLock，旧实例销毁保留待重启的保温截止时间与通知快照。`ForwardForegroundService` 按需承载转发（`specialUse`）和独立音乐（`mediaPlayback`），共用一张通知；当用户开启可选 `forwardFreezeGuard` 且转发处于活跃窗口时，`ForwardFreezeGuard` 按需运行 8 kHz 单声道全零 `MODE_STATIC` 循环 `AudioTrack`（永不申请音频焦点、连续 5 分钟无请求自动停用、独立音乐播放时自动让位）并同步补齐 `mediaPlayback` 前台服务类型。单独播放不启动监听。成功关闭正在运行的转发后按 `bgmStopWithForward`（默认开启）结束独立播放。继续播放默认从当前曲目开头开始，开启 `bgmRememberPosition` 才在本次会话内保留同曲进度，备份仅包含偏好。
