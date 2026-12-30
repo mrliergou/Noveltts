@@ -61,7 +61,23 @@ class FakeAdb {
         }
         if (!cmd.StartsWith("shell -T ")) return 3;
         cmd = cmd.Substring(9);
-        if (cmd == "date +%s.%N") Console.WriteLine(mode == "badclock" ? "bad" : "1798506611.123456789");
+        if (cmd.StartsWith("date +%s.%N;")) {
+            if (cmd != "date +%s.%N; echo noveltts; pidof app.noveltts; cat /sys/fs/cgroup/uid_12345/pid_410/cgroup.events; echo reader; pidof org.test.reader; cat /sys/fs/cgroup/uid_22456/pid_548/cgroup.events; echo sockets; netstat -tane; date +%s.%N") return 4;
+            var marker = Path.Combine(root,"pending");
+            var pending = !File.Exists(marker);
+            File.WriteAllText(marker,"1");
+            Console.WriteLine("1798506611.123456789\nnoveltts\n410\npopulated 1\nfrozen " + (pending ? "1" : "0"));
+            Console.WriteLine("reader\n" + (mode == "changed" ? "549" : "548") + "\npopulated 1\nfrozen 0\nsockets");
+            Console.WriteLine("Proto Recv-Q Send-Q Local Address Foreign Address State User Inode");
+            Console.WriteLine("tcp6 " + (pending ? "2" : "0") + " 0 ::ffff:127.0.0.1:9876 [::]:* LISTEN 12345 1234");
+            Console.WriteLine("tcp 0 0 127.0.0.1:98760 0.0.0.0:* LISTEN 12345 5678");
+            if (pending) foreach (int port in new int[] { 43310, 57074 }) {
+                Console.WriteLine("tcp6 0 0 ::ffff:127.0.0.1:" + port + " ::ffff:127.0.0.1:9876 ESTABLISHED 22456 4567");
+                Console.WriteLine("tcp6 526 0 ::ffff:127.0.0.1:9876 ::ffff:127.0.0.1:" + port + " ESTABLISHED 0 0");
+            }
+            Console.WriteLine("1798506611.223456789");
+        }
+        else if (cmd == "date +%s.%N") Console.WriteLine(mode == "badclock" ? "bad" : "1798506611.123456789");
         else if (cmd == "pidof app.noveltts") Console.WriteLine("410");
         else if (cmd == "pidof org.test.reader") {
             if (mode == "missing") return 1;
@@ -85,6 +101,7 @@ class FakeAdb {
         else if (cmd == "cat /proc/net/tcp6") { Console.WriteLine("Permission denied"); return 0; }
         else if (cmd == "dumpsys -l") Console.WriteLine("Currently running services:\n  OAppNetControlService\n  unrelated\n  malformed; echo bad");
         else if (cmd == "dumpsys game" && mode == "fallback") Console.WriteLine("Can't find service: game");
+        else if (cmd == "dumpsys OAppNetControlService" && mode == "fallback") Console.WriteLine("Exception occurred while dumping:\njava.lang.ArrayIndexOutOfBoundsException");
         else if (cmd == "dumpsys power" && mode == "missing") Thread.Sleep(10000);
         else Console.WriteLine("ok");
         return 0;
@@ -105,6 +122,7 @@ function Read-I025Result([string]$Path) {
     $folder = Split-Path $Path -Parent
     $files = @(foreach ($entry in $data.records) { $entry.stdout; $entry.stderr })
     if ($data.events) { $files += $data.events }
+    if ($data.queues) { $files += $data.queues }
     foreach ($file in $files) {
         $item = Get-Item -LiteralPath (Join-Path $folder $file.path)
         if ($item.Length -ne $file.bytes -or (Get-FileHash -LiteralPath $item.FullName).Hash -ne $file.sha256) {
@@ -155,6 +173,21 @@ try {
     $fallback = Read-I025Result (& $collector @options -Label fallback)
     Confirm-I025 ($fallback.state -eq 'partial' -and $fallback.sockets.source -eq 'netstat') 'ss failure falls back'
     Confirm-I025 (($fallback.records | Where-Object name -eq 'game').status -eq 'unavailable') 'zero exit service failure'
+    Confirm-I025 (($fallback.records | Where-Object name -eq 'oem-OAppNetControlService').status -eq 'unavailable') 'zero exit vendor dump exception'
+    $env:I025_MOCK = 'queues'
+    $samplePath = & $collector @options -Mode Watch -Label queues -DurationSeconds 4 -SampleQueues
+    $sampled = Read-I025Result $samplePath
+    $series = @(Get-Content -LiteralPath (Join-Path (Split-Path $samplePath) 'queues.jsonl') | ConvertFrom-Json)
+    Confirm-I025 ($sampled.state -eq 'complete' -and $sampled.queueSamples.count -eq $series.Count -and $series.Count -ge 2) 'two independent queue samples during quiet logcat'
+    Confirm-I025 ($series[0].novelttsFrozen -eq 1 -and $series[0].readerFrozen -eq 0 -and $series[0].rows.Count -eq 5) 'frozen listener does not imply frozen reader'
+    Confirm-I025 (($series[0].rows -match '^tcp6 526 0 ').Count -eq 2 -and ($series[0].rows -match 'ESTABLISHED 22456 ').Count -eq 2) 'both loopback peers, queue sizes and UID preserved'
+    Confirm-I025 ($series[1].novelttsFrozen -eq 0 -and $series[1].rows.Count -eq 1 -and $series[1].rows[0] -match '^tcp6 0 0 ') 'thaw and empty queue are independent observations'
+    Confirm-I025 ($series[0].start -eq '1798506611.123456789' -and $series[0].end -eq '1798506611.223456789') 'device interval retains nanoseconds'
+    $env:I025_MOCK = 'changed'
+    $changedPath = & $collector @options -Mode Watch -Label changed -DurationSeconds 2 -SampleQueues
+    $changed = Read-I025Result $changedPath
+    $restarted = Get-Content -LiteralPath (Join-Path (Split-Path $changedPath) 'queues.jsonl') -TotalCount 1 | ConvertFrom-Json
+    Confirm-I025 ($changed.state -eq 'partial' -and $changed.queueSamples.partial -gt 0 -and $restarted.readerPid -eq '549' -and $null -eq $restarted.readerFrozen) 'new PID cannot inherit old frozen flag'
     $env:I025_MOCK = 'missing'
     $partial = Read-I025Result (& $collector @options -Label missing)
     Confirm-I025 ($partial.targets.reader.uid -eq '22456' -and -not $partial.targets.reader.pid -and -not $partial.targets.reader.groups.Count) 'missing process remains unknown'

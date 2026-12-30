@@ -50,6 +50,7 @@
 
 - **本机可选样本评估**：`OnlinePackTest` 中读取本机旧包的两项用例与 `ReplacementFixtureAssessmentTest`（需设置 `NOVELTTS_FIXTURE_ASSESSMENT=1`）均带条件跳过；缺少本机 `test-fixtures/` 目录时常规单测全部自动通过。
 - **真机验证规范**：获明确授权后再安装或运行探针；操作前备份 `files/config` 与 `shared_prefs`，完成后完整还原并校验 SHA-256；默认采用无障碍节点采集（零截图），不改系统安全设置。
+- **单独验证 HTTP 接入**。Debug 宿主及配套仪器包使用 `RulesProcessProbe` 的 `-e mode forward-admission`。探针在持有配置锁时保持第一条连接不发请求，第二条连接访问未定义路径须在 2 秒内返回 404，停止监听后第一条连接须在解锁前关闭。成功返回 `forwardAdmissionPassed=true`。此模式无需语音包，不启动系统 TTS，也不改超时设置。`-e mode audit` 仍先做相同检查，再运行语音审计。
 
 ### I-025 停声现场采集
 
@@ -63,8 +64,8 @@ Windows PowerShell 7.4 及以上从仓库根目录运行。先用 [Test-I025.ps1
 
 ```powershell
 # 第一轮结束后再开始第二轮
-.\tools\Collect-I025.ps1 -Mode Watch -Label reader -DurationSeconds 4500
-.\tools\Collect-I025.ps1 -Mode Watch -Label game -DurationSeconds 4500
+.\tools\Collect-I025.ps1 -Mode Watch -Label reader -DurationSeconds 4500 -SampleQueues
+.\tools\Collect-I025.ps1 -Mode Watch -Label game -DurationSeconds 4500 -SampleQueues
 ```
 
 **停声时先留在原应用。** 即使没有触发提示，也在第二个 PowerShell 窗口运行下面第一条命令，标签中的 042 换成最后听清的编号。快照完成后再尝试恢复，记下操作、时间及实际听到的第一段，运行第二条命令。需要提前结束时，在第二个窗口执行监视器启动时打印的 `New-Item` 命令，等待清单写完。
@@ -74,7 +75,11 @@ Windows PowerShell 7.4 及以上从仓库根目录运行。先用 [Test-I025.ps1
 .\tools\Collect-I025.ps1 -Mode Snapshot -Label after-043
 ```
 
-`Watch` 默认录制 3600 秒，实时日志上限 512 MiB，自动快照最多 8 份，同类事件间隔 10 秒。按需设置 `-MaxLogMiB`、`-MaxSnapshots`、`-CooldownSeconds`。快照另占空间。采集只读设备，不清空日志、不发 HTTP 探针、不启动应用。USB 连接可能影响复现。日志与系统快照可能含正文、设备信息和其他应用活动，仅保存在本机 `.tmp`，不要直接外发。
+`Watch` 默认录制 3600 秒，实时日志上限 512 MiB，自动快照最多 8 份，同类事件间隔 10 秒。按需设置 `-MaxLogMiB`、`-MaxSnapshots`、`-CooldownSeconds`。快照和可选采样另占空间。采集只读设备，不清空日志、不发 HTTP 探针、不启动应用。USB 连接可能影响复现。日志与系统快照可能含正文、设备信息和其他应用活动，仅保存在本机 `.tmp`，不要直接外发。
+
+游戏对照在切入游戏前启动，等到恢复首段后再结束。可选 `-SampleQueues` 在两轮都开启时便于对比。每次采样后等两秒，再取两端 PID、进程组 `frozen` 与 `netstat -tane` 目标端口行。即使 logcat 没有触发快照，`queues.jsonl` 仍保留设备起止时间、状态和最多 32 行连接。命令超过三秒、缺字段、读取受限、进程更换或截断时按不完整样本处理。PID 变化后重新开始一轮才能绑定新进程组。此选项增加设备查询，勿用于非插电耗电测量。
+
+先用监听行与客户端行的 UID 确认归属。将同一时段的监听端口、客户端源端口与详细日志「接入连接」的 `listen-port`、`loopback-port` 对齐，再按请求 ID 核对「开始处理」「收到合成请求」和最终写回。旧版缺少接入事件，端口可能复用，队列变空也可能是连接关闭。分别记录打开 NovelTTS、阅读恢复或跳转、首次听清编号，不能把恢复后的新请求当成积压请求补读。
 
 - 查看 `events.jsonl` 的设备时间、原始行号与触发结果，再按标签查 `verification.json` 的 `snapshots`。`partial` 或 `interrupted` 时检查每条命令的退出码、标准错误、时间与文件哈希。无触发只能说明未匹配到对应日志。
 - 快照中 `targets` 的 `groups` 区分实际冻结与冻结请求。`lastHansUpdate` 仅代表留存日志里该 UID 最近一次更新。`sockets.rows` 保留目标端口两侧的原始行，按 `source` 解释队列字段。空行或读取受限不能证明监听已退出。工具无法读取正式阅读包的内部下载任务、播放器队列或实听位置，仍需对照阅读错误导出和编号记录。详见[取证依据](../.agents/notes/implemented/testing/2026-12-28-beta16-reader-restart-and-idle-release.md#现场采集顺序与验证边界)。

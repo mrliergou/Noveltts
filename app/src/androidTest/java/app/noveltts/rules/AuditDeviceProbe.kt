@@ -7,8 +7,14 @@ import android.speech.tts.UtteranceProgressListener
 import app.noveltts.data.settings.SettingsStore
 import app.noveltts.data.voicepack.VoicePackStore
 import app.noveltts.data.voicepack.VoiceRegistry
+import app.noveltts.forward.ForwardConfig
+import app.noveltts.forward.ForwardServer
 import app.noveltts.service.PlaybackSession
 import java.io.File
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketException
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -18,6 +24,34 @@ import org.json.JSONObject
 
 /** Explicit, reversible system-framework regression probe; no rule, package or credential writes. */
 internal object AuditDeviceProbe {
+    fun checkForwardAdmission(context: Context, store: SettingsStore = SettingsStore(context)) {
+        val loopback = InetAddress.getByName("127.0.0.1")
+        val port = ServerSocket(0, 1, loopback).use { it.localPort }
+        val server = ForwardServer(context)
+        try {
+            check(server.start(ForwardConfig(enabled = true, port = port, token = UUID.randomUUID().toString()))) {
+                server.lastError.orEmpty()
+            }
+            store.withConfigurationLock {
+                // Keep the first socket open. The second must be served and stop must close the first before unlock.
+                Socket(loopback, port).use { first ->
+                    first.soTimeout = 2_000
+                    Socket(loopback, port).use { second ->
+                        second.soTimeout = 2_000
+                        second.getOutputStream().write("GET /audit-probe HTTP/1.1\r\n\r\n".toByteArray())
+                        val status = second.getInputStream().bufferedReader().readLine()
+                        check(status?.startsWith("HTTP/1.1 404 ") == true) { "Second client received $status" }
+                    }
+                    server.stop()
+                    val closed = try { first.getInputStream().read() == -1 } catch (_: SocketException) { true }
+                    check(closed) { "Pending client survived stop" }
+                }
+            }
+        } finally {
+            server.shutdown()
+        }
+    }
+
     fun run(context: Context): Bundle {
         val report = JSONObject().put("startedAt", System.currentTimeMillis())
         val store = SettingsStore(context)
@@ -28,6 +62,8 @@ internal object AuditDeviceProbe {
         report.put("cases", cases)
         val output = File(context.filesDir, "audit-probe-${UUID.randomUUID()}").apply { mkdirs() }
         try {
+            checkForwardAdmission(context, store)
+            report.put("forwardAdmissionPassed", true)
             val ready = CountDownLatch(1)
             var initialized = false
             client = TextToSpeech(context, { initialized = it == TextToSpeech.SUCCESS; ready.countDown() }, context.packageName)

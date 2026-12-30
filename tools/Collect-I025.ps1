@@ -20,6 +20,7 @@ param(
     [ValidateRange(1,2048)][int]$MaxLogMiB = 512,
     [ValidateRange(1,30)][int]$MaxSnapshots = 8,
     [ValidateRange(1,300)][int]$CooldownSeconds = 10,
+    [switch]$SampleQueues,
     [Parameter(DontShow)][ValidatePattern('^i025-[a-zA-Z0-9-]+([\\/]i025-[a-zA-Z0-9-]+)?\z')][string]$ParentSession
 )
 $ErrorActionPreference = 'Stop'
@@ -115,7 +116,7 @@ function Save-I025Command([string]$Name, [string[]]$Arguments, [switch]$Live) {
         # Some ROM services print denial text with exit code zero.
         if ($record.status -eq 'ok') {
             $head = @(Get-Content -LiteralPath $outPath,$errPath -TotalCount 4) -join [Environment]::NewLine
-            if ($head -match "(?im)^(?:.*permission deni(?:ed|al)|.*operation not permitted|can't find service|.*not found$|.*no such file or directory)") {
+            if ($head -match "(?im)^(?:.*permission deni(?:ed|al)|.*operation not permitted|can't find service|Exception occurred while dumping:|.*not found$|.*no such file or directory)") {
                 $record.status = 'unavailable'
             } elseif ($record.stdout.bytes -eq 0) { $record.status = 'empty' }
         }
@@ -171,7 +172,7 @@ function Save-I025Targets {
     }
 }
 
-function Save-I025Groups {
+function Save-I025Groups([switch]$LeafOnly) {
     $mounts = Save-I025Shell 'mountinfo' @('cat','/proc/self/mountinfo')
     foreach ($role in $packages.Keys) {
         $target = $manifest.targets[$role]
@@ -194,11 +195,82 @@ function Save-I025Groups {
                 $flag = Save-I025Shell "$role-$depth-freeze" @('cat',"$current/cgroup.freeze")
                 if ($flag -match '^\s*([01])\s*$') { $state.requested = [int]$Matches[1] }
                 $target.groups += $state
-                if ($current -eq $mount) { break }
+                if ($LeafOnly -or $current -eq $mount) { break }
                 $current = $current.Substring(0,$current.LastIndexOf('/'))
             }
             break
         }
+    }
+}
+
+function Start-I025QueueSamples([string]$Path, $Stop) {
+    # A single read-only shell round trip brackets both process flags and the socket table.
+    $commands = @('date +%s.%N')
+    foreach ($role in $packages.Keys) {
+        $target = $manifest.targets[$role]
+        $commands += "echo $role", "pidof $($packages[$role])"
+        if ($target.groups.Count) {
+            $group = $target.groups[0].path
+            if ($group -match "^/[a-zA-Z0-9_./-]+/pid_$($target.pid)$") { $commands += "cat $group/cgroup.events" }
+        }
+    }
+    $command = ($commands + @('echo sockets','netstat -tane','date +%s.%N')) -join '; '
+    $manifest.queueCommand = $command
+    $pids = @{ noveltts = $manifest.targets.noveltts.pid; reader = $manifest.targets.reader.pid }
+    Start-ThreadJob -ArgumentList $Path,$Stop,$AdbPath,$Serial,$command,$pids,$Port,$DurationSeconds -ScriptBlock {
+        param($outputPath,$signal,$exe,$device,$query,$initial,$portNumber,$seconds)
+        $ErrorActionPreference = 'Stop'
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $count = $gaps = 0
+        while (-not $signal.IsSet -and $clock.Elapsed.TotalSeconds -lt $seconds) {
+            $sample = [ordered]@{ recordedAt = (Get-Date).ToString('o'); status = 'partial'; rows = @() }
+            $process = [Diagnostics.Process]::new()
+            $info = $process.StartInfo
+            $info.FileName = $exe
+            $info.UseShellExecute = $false
+            $info.CreateNoWindow = $true
+            $info.RedirectStandardOutput = $info.RedirectStandardError = $true
+            foreach ($arg in '-s',$device,'shell','-T',$query) { $info.ArgumentList.Add($arg) }
+            try {
+                $null = $process.Start()
+                $stdout = $process.StandardOutput.ReadToEndAsync()
+                $stderr = $process.StandardError.ReadToEndAsync()
+                if (-not $process.WaitForExit(3000)) {
+                    $sample.status = 'timeout'
+                    $process.Kill($true)
+                    $process.WaitForExit()
+                }
+                $sample.exitCode = $process.ExitCode
+                $sample.stderr = $stderr.GetAwaiter().GetResult().Trim()
+                $lines = $stdout.GetAwaiter().GetResult().Trim() -split '\r?\n'
+            } finally { $process.Dispose() }
+            if ($lines[0] -match '^\d{10}\.\d+$') { $sample.start = $lines[0] }
+            if ($lines[-1] -match '^\d{10}\.\d+$') { $sample.end = $lines[-1] }
+            # Never reuse a previous process's frozen flag following a restart.
+            $section = ''
+            foreach ($line in $lines) {
+                if ($line -in 'noveltts','reader','sockets') { $section = $line; continue }
+                if ($section -in 'noveltts','reader') {
+                    if ($line -match '^\d+$') { $sample["$($section)Pid"] = $line }
+                    if ($line -match '^frozen ([01])$' -and $initial[$section] -and $sample["$($section)Pid"] -eq $initial[$section]) {
+                        $sample["$($section)Frozen"] = [int]$Matches[1]
+                    }
+                } elseif ($section -eq 'sockets') {
+                    if ($line -match 'Recv-Q\s+Send-Q.*\bUser\b') { $sample.header = $line }
+                    if ($line -match '^\s*tcp6?\s' -and $line -match ":$portNumber(?=\s|$)") {
+                        if ($sample.rows.Count -lt 32) { $sample.rows += $line } else { $sample.truncated = $true }
+                    }
+                }
+            }
+            if ($sample.status -ne 'timeout' -and $sample.exitCode -eq 0 -and -not $sample.stderr -and
+                $sample.start -and $sample.end -and $sample.header -and -not $sample.truncated -and
+                $null -ne $sample.novelttsFrozen -and $null -ne $sample.readerFrozen) { $sample.status = 'ok' }
+            if ($sample.status -ne 'ok') { $gaps++ }
+            Add-Content -LiteralPath $outputPath -Value (ConvertTo-Json -InputObject $sample -Compress) -Encoding utf8
+            $count++
+            if ($signal.Wait(2000)) { break }
+        }
+        return @{ count = $count; partial = $gaps }
     }
 }
 
@@ -335,6 +407,7 @@ function Read-I025Stream($InputStream, $OutputStream, $Clock) {
 function Watch-I025Events([string]$StartTime) {
     if ($StartTime -notmatch '^\d{10}\.\d{1,9}$') { throw 'Device time unavailable. Refusing to trigger on historical logcat entries.' }
     Save-I025Targets
+    if ($SampleQueues) { Save-I025Groups -LeafOnly }
     $jobs = [Collections.Generic.List[object]]::new()
     $lastCapture = @{}
     $eventPath = Join-Path $directory 'events.jsonl'
@@ -345,9 +418,29 @@ function Watch-I025Events([string]$StartTime) {
     Write-I025Manifest
     Write-Host "Watching for up to $DurationSeconds seconds. Keep the phone in the original foreground app."
     Write-Host "To finish early from a second PowerShell window: New-Item -ItemType File -Path '$(($directory -replace "'","''"))\STOP'"
+    if ($SampleQueues) {
+        $queuePath = Join-Path $directory 'queues.jsonl'
+        [IO.File]::WriteAllText($queuePath,'')
+        $stopSamples = [Threading.ManualResetEventSlim]::new()
+        $queueJob = Start-I025QueueSamples $queuePath $stopSamples
+        Write-I025Manifest
+    }
     try {
         $manifest.stopReason = Save-I025Command 'logcat-live' @('logcat','-b','all','-v','threadtime','-T',$StartTime) -Live
     } finally {
+        if ($SampleQueues) {
+            $stopSamples.Set()
+            try {
+                $manifest.queueSamples = Receive-Job -Job $queueJob -Wait -ErrorAction Stop
+            } catch {
+                $manifest.queueSamples = @{ count = 0; error = $_.Exception.Message }
+                Write-Warning "Queue sampling failed. $($_.Exception.Message)"
+            } finally {
+                Remove-Job -Job $queueJob -Force
+                $stopSamples.Dispose()
+                $manifest.queues = Get-I025FileInfo $queuePath
+            }
+        }
         $manifest.events = Get-I025FileInfo $eventPath
         foreach ($item in $jobs) {
             $capture = [ordered]@{ label = $item.label; state = 'failed' }
@@ -387,6 +480,7 @@ try {
         if ($manifest.sockets.source -eq 'unavailable') { $incomplete += 'sockets' }
     } else {
         $incomplete += @($manifest.snapshots | Where-Object state -ne 'complete')
+        if ($SampleQueues -and (-not $manifest.queueSamples.count -or $manifest.queueSamples.partial)) { $incomplete += 'queues' }
     }
     $manifest.state = if ($gaps.Count -or $incomplete.Count) { 'partial' } else { 'complete' }
 } finally {

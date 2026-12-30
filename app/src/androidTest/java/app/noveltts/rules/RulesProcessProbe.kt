@@ -23,14 +23,23 @@ class RulesProcessProbe : Instrumentation() {
     }
 
     override fun onStart() {
-        if (probeArguments.getString("mode") == "audit") {
+        val mode = probeArguments.getString("mode")
+        if (mode == "audit") {
             val result = AuditDeviceProbe.run(targetContext)
             finish(if (result.getBoolean("ok")) Activity.RESULT_OK else Activity.RESULT_CANCELED, result)
             return
         }
         val report = Bundle()
-        val roles = BuiltInRoleSettings()
         try {
+            if (mode == "forward-admission") {
+                report.putString("stage", mode)
+                AuditDeviceProbe.checkForwardAdmission(targetContext)
+                report.putBoolean("forwardAdmissionPassed", true)
+                report.putBoolean("ok", true)
+                finish(Activity.RESULT_OK, report)
+                return
+            }
+            val roles = BuiltInRoleSettings()
             report.putString("stage", "initial")
             val initial = TextPipeline.build("worker healthy", roles, emptyList(), emptyList(), false)
             check(initial.segments.isNotEmpty())
