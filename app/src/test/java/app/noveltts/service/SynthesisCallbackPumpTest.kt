@@ -5,6 +5,8 @@ import app.noveltts.engine.api.SynthesisHandle
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
@@ -112,6 +114,132 @@ class SynthesisCallbackPumpTest {
         pump.stop(); pump.onError(-6, null); pump.onComplete()
         val sink = Sink(); pump.drain(sink)
         assertTrue(sink.calls.isEmpty())
+    }
+    @Test fun platformStopDuringFinalBufferDoesNotCompleteOrDeliverMoreAudio() {
+        for (failed in listOf(false, true)) {
+            val pump = SynthesisCallbackPump(prebufferMaxWaitMs = 60_000)
+            val started = CountDownLatch(1)
+            val sink = object : Sink() {
+                override fun start(sampleRate: Int, format: Int, channels: Int): Int {
+                    started.countDown()
+                    return super.start(sampleRate, format, channels)
+                }
+                override fun audio(bytes: ByteArray, offset: Int, length: Int): Int {
+                    pump.stop()
+                    return super.audio(bytes, offset, length)
+                }
+            }
+            pump.onStart(24_000, 2, 1)
+            pump.onAudio(byteArrayOf(1, 0), 0, 2)
+            // Wait until the consumer has buffered the short tail and is polling for the terminal event.
+            val consumer = Thread { pump.drain(sink) }
+            consumer.start()
+            assertTrue(started.await(2, TimeUnit.SECONDS))
+            val limit = System.nanoTime() + 2_000_000_000L
+            while (consumer.state != Thread.State.TIMED_WAITING && System.nanoTime() < limit) Thread.sleep(1)
+            if (failed) pump.onError(-8, "next batch failed") else pump.onComplete()
+            consumer.join(2_000)
+            assertFalse(consumer.isAlive)
+            assertEquals(2, sink.audio.size())
+            assertEquals(listOf("start"), sink.calls)
+        }
+    }
+    @Test fun notificationStopDuringCompletionKeepsItsErrorInsteadOfReportingSuccess() {
+        val pump = SynthesisCallbackPump()
+        pump.onComplete()
+        val sink = object : Sink() {
+            override fun start(sampleRate: Int, format: Int, channels: Int): Int {
+                pump.fail(-4, "notification-stop")
+                return super.start(sampleRate, format, channels)
+            }
+        }
+        pump.drain(sink)
+        assertEquals(listOf("start", "error:-4", "done"), sink.calls)
+    }
+    @Test fun platformStopWhileCheckingForCompletionSuppressesStaleTerminalCallbacks() {
+        for (failed in listOf(false, true)) {
+            val pump = SynthesisCallbackPump()
+            if (failed) pump.onError(-8, "offline") else pump.onComplete()
+            val sink = object : Sink() {
+                override fun hasFinished(): Boolean { pump.stop(); return false }
+            }
+            pump.drain(sink)
+            assertEquals(if (failed) emptyList<String>() else listOf("start"), sink.calls)
+        }
+    }
+    @Test fun notificationStopDuringSplitAudioDiscardsTheRestAndReportsError() {
+        val pump = SynthesisCallbackPump(prebufferBytes = 0)
+        pump.onStart(24_000, 2, 1)
+        pump.onAudio(byteArrayOf(1, 0, 2, 0), 0, 4)
+        pump.onComplete()
+        val sink = object : Sink(2) {
+            override fun audio(bytes: ByteArray, offset: Int, length: Int): Int {
+                pump.fail(-4, "notification-stop")
+                return super.audio(bytes, offset, length)
+            }
+        }
+        pump.drain(sink)
+        assertArrayEquals(byteArrayOf(1, 0), sink.audio.toByteArray())
+        assertEquals(listOf("start", "error:-4", "done"), sink.calls)
+    }
+    @Test fun completionClaimRejectsNotificationAndPlatformStopsDuringDoneAndAfterDrain() {
+        for (during in listOf(true, false)) for (platform in listOf(false, true)) {
+            val id = "done-$during-$platform"
+            val pump = SynthesisCallbackPump(requestId = id)
+            val cancellations = AtomicInteger()
+            pump.attach(object : SynthesisHandle { override fun cancel() { cancellations.incrementAndGet() } })
+            pump.onComplete()
+            fun lateStop() = if (platform) pump.stop() else pump.fail(-4, "notification-stop")
+            val sink = object : Sink() {
+                override fun done() {
+                    if (during) lateStop()
+                    super.done()
+                }
+            }
+            pump.drain(sink)
+            if (!during) lateStop()
+            assertEquals(listOf("start", "done"), sink.calls)
+            assertEquals(id, 0, cancellations.get())
+            assertTrue(id, DiagnosticsLog.entries().none { it.message.startsWith("系统请求 $id ") })
+        }
+    }
+    @Test fun alreadyFinishedPlatformCallbackAlsoClosesTheRequest() {
+        val id = "already-finished"
+        val pump = SynthesisCallbackPump(requestId = id)
+        pump.onComplete()
+        val sink = object : Sink() { override fun hasFinished() = true }
+        pump.drain(sink)
+        pump.fail(-4, "notification-stop")
+        pump.stop()
+        assertEquals(listOf("start"), sink.calls)
+        assertTrue(DiagnosticsLog.entries().none { it.message.startsWith("系统请求 $id ") })
+    }
+    @Test fun platformStopDuringErrorStillSuppressesDoneAndLateFailureCannotReplaceTheError() {
+        for (platform in listOf(true, false)) {
+            val id = "report-error-$platform"
+            val pump = SynthesisCallbackPump(requestId = id)
+            pump.onError(-8, "offline")
+            val sink = object : Sink() {
+                override fun error(code: Int) {
+                    super.error(code)
+                    if (platform) pump.stop() else pump.fail(-4, "notification-stop")
+                }
+            }
+            pump.drain(sink)
+            assertEquals(if (platform) listOf("error:-3") else listOf("error:-3", "done"), sink.calls)
+            assertTrue(DiagnosticsLog.entries().none { it.message == "系统请求 $id 终止" })
+        }
+    }
+    @Test fun longestCallbackRetainsItsOwnResultEvenIfALaterCallIsRejected() {
+        val stats = SystemAudioCallbackStats()
+        assertEquals("max-callback-ms=0 callbacks=0", stats.summary())
+        stats.record(5_000_000L, 0)
+        stats.record(33_795_000_000L, 0)
+        stats.record(200_000L, -1)
+        assertEquals("max-callback-ms=33795 callbacks=3 max-callback-no=2 max-result=0 last-callback-ms=0 last-result=-1", stats.summary())
+        val rejected = SystemAudioCallbackStats()
+        rejected.record(33_795_000_000L, -1)
+        assertEquals("max-callback-ms=33795 callbacks=1 max-callback-no=1 max-result=-1 last-callback-ms=33795 last-result=-1", rejected.summary())
     }
     @Test fun synthesisFailureDrainsAcceptedAudioBeforeReportingError() {
         val pump = SynthesisCallbackPump()

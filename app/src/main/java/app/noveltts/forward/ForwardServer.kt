@@ -64,6 +64,7 @@ class ForwardServer(
 ) {
     private val app = context.applicationContext
     private val settings = SettingsStore(app)
+    private val timeoutSeconds = settings.forwardTimeoutSeconds()
     private val lock = Any()
     @Volatile private var socket: ServerSocket? = null
     @Volatile private var acceptThread: Thread? = null
@@ -199,14 +200,28 @@ class ForwardServer(
                     }
                     continue
                 }
-                val timeoutMs = settings.requestTimeoutSec.coerceIn(10, 180) * 1000L
-                val context = ForwardRequestContext(timeoutMs)
-                clients[client] = context
+                val loopbackPort = client.port.takeIf { client.inetAddress.isLoopbackAddress }
+                val context = ForwardRequestContext.accepted(config.port, loopbackPort, timeoutSeconds.value * 1000L)
+                synchronized(lock) {
+                    if (socket !== bound) {
+                        context.cancel("HTTP 转发已停止", 503, "service_stopped")
+                        client.close()
+                        return
+                    }
+                    clients[client] = context
+                }
+                val remainingMs = context.remainingMs()
+                if (remainingMs == 0L) {
+                    context.cancel("请求等待或合成超时", 504, "request_timeout")
+                    clients.remove(client)
+                    client.close()
+                    continue
+                }
                 // A socket close also interrupts a blocked read/write; SO_TIMEOUT only limits idle reads.
                 val deadline = try { deadlines.schedule({
                     context.cancel("请求读取、等待或合成超时", 504, "request_timeout")
                     runCatching { client.close() }
-                }, timeoutMs, TimeUnit.MILLISECONDS) } catch (_: RejectedExecutionException) {
+                }, remainingMs, TimeUnit.MILLISECONDS) } catch (_: RejectedExecutionException) {
                     clients.remove(client)
                     context.finish()
                     client.close()
@@ -284,16 +299,20 @@ internal fun watchForwardConnection(input: InputStream, context: ForwardRequestC
 /** 缓存可以先返回，继承状态按计划提交顺序生效。每个在途请求只保留其后最近一次成功的完整状态。 */
 internal class ForwardDialogueOrder<S : Any> {
     class Ticket<S>(val scope: S?, val allowBypass: Boolean) {
+        var onDelivered: (() -> Unit)? = null
         var following: (() -> Unit)? = null
     }
     private val pending = mutableListOf<Ticket<S>>()
 
-    @Synchronized fun begin(scope: S?): Ticket<S> {
+    @Synchronized fun begin(scope: S?, context: ForwardRequestContext): Ticket<S> {
         val allow = scope != null && pending.isNotEmpty() && pending.all { it.scope == scope }
-        return Ticket(scope, allow).also { pending.add(it) }
+        val ticket = Ticket(scope, allow)
+        pending.add(ticket)
+        context.onAudioResponse = { delivered -> complete(ticket, if (delivered) ticket.onDelivered else null) }
+        return ticket
     }
 
-    @Synchronized fun complete(ticket: Ticket<S>, commit: (() -> Unit)?) {
+    @Synchronized private fun complete(ticket: Ticket<S>, commit: (() -> Unit)?) {
         val index = pending.indexOf(ticket)
         pending.removeAt(index)
         val latest = ticket.following ?: commit ?: return
@@ -404,37 +423,31 @@ internal class EngineForwardBackend(
                 incrementalDelivery = false,
                 allowHttpCacheBypass = allowBypass,
             )
-        var ticket: ForwardDialogueOrder.Ticket<ForwardPlanScope>? = null
-        var commit: (() -> Unit)? = null
-        try {
-            val handle = synchronized(synth) {
-                dependencies.configureSynthesizer(config)
-                context.ensureActive()
-                val pending = dialogue.begin(scope)
-                ticket = pending
-                submit(pending.allowBypass)
-            }
-            context.attach(handle)
-            val audio = collector.await(context)
-            context.detach()
+        val ticket: ForwardDialogueOrder.Ticket<ForwardPlanScope>
+        val handle = synchronized(synth) {
+            dependencies.configureSynthesizer(config)
             context.ensureActive()
-            onRequestFinished()
-            val updatedBook = if (snapshot.book?.discoverCharacters == true) {
-                val usable = voices().filter { it.usable }.associate { it.systemName to it.gender }
-                val hints = runCatching { rules.loadGenderHints() }.getOrDefault(app.noveltts.domain.GenderHintSet())
-                val globalNames = runCatching { app.noveltts.domain.RoleAliases.activeGlobalNames(rules.loadRoles()) }.getOrDefault(emptySet())
-                books.recordCompletedCandidates(snapshot.book, snapshot.text, usable.keys, usable, hints, globalNames, snapshot.cues)?.activeBook
-            } else null
-            val effectiveBook = updatedBook?.takeIf { it.id == snapshot.book?.id } ?: snapshot.book
-            val bookId = effectiveBook?.id.orEmpty()
-            val revision = effectiveBook?.revision.orEmpty()
-            val carryover = if (config.unattributedPolicy == UnattributedPolicy.INHERIT) plan.pipeline.nextCarryover else null
-            context.ensureActive()
-            commit = { DialogueSessionMemory.commit("http", bookId, revision, rolesDigest, carryover) }
-            return audio
-        } finally {
-            ticket?.let { dialogue.complete(it, commit) }
+            ticket = dialogue.begin(scope, context)
+            submit(ticket.allowBypass)
         }
+        context.attach(handle)
+        val audio = collector.await(context)
+        context.detach()
+        context.ensureActive()
+        onRequestFinished()
+        val updatedBook = if (snapshot.book?.discoverCharacters == true) {
+            val usable = voices().filter { it.usable }.associate { it.systemName to it.gender }
+            val hints = runCatching { rules.loadGenderHints() }.getOrDefault(app.noveltts.domain.GenderHintSet())
+            val globalNames = runCatching { app.noveltts.domain.RoleAliases.activeGlobalNames(rules.loadRoles()) }.getOrDefault(emptySet())
+            books.recordCompletedCandidates(snapshot.book, snapshot.text, usable.keys, usable, hints, globalNames, snapshot.cues)?.activeBook
+        } else null
+        val effectiveBook = updatedBook?.takeIf { it.id == snapshot.book?.id } ?: snapshot.book
+        val bookId = effectiveBook?.id.orEmpty()
+        val revision = effectiveBook?.revision.orEmpty()
+        val carryover = if (config.unattributedPolicy == UnattributedPolicy.INHERIT) plan.pipeline.nextCarryover else null
+        context.ensureActive()
+        ticket.onDelivered = { DialogueSessionMemory.commit("http", bookId, revision, rolesDigest, carryover) }
+        return audio
     }
     fun shutdown() { dependencies.close() }
 }

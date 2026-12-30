@@ -8,6 +8,8 @@ import app.noveltts.domain.RolePlaybackSettings
 import app.noveltts.domain.UnattributedPolicy
 import app.noveltts.engine.DiagnosticsLog
 import app.noveltts.engine.api.EngineRequestOptions
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 
 data class SynthesisSettings(
     val narratorVoice: String, val dialogueVoice: String, val systemVoice: String,
@@ -157,8 +159,15 @@ class SettingsStore(context: Context) {
             .coerceIn(REQUEST_TIMEOUT_RANGE)
         }
         set(value) = synchronized(CONFIGURATION_LOCK) {
-            preferences.edit().putInt(KEY_REQUEST_TIMEOUT_SEC, value.coerceIn(REQUEST_TIMEOUT_RANGE)).apply()
+            val seconds = value.coerceIn(REQUEST_TIMEOUT_RANGE)
+            preferences.edit().putInt(KEY_REQUEST_TIMEOUT_SEC, seconds).apply()
+            forwardTimeout?.value = seconds
         }
+
+    // 界面、备份和转发各持有不同的 SettingsStore。只在首次创建监听前读偏好，接入线程只读当前值。
+    internal fun forwardTimeoutSeconds(): StateFlow<Int> = withConfigurationLock {
+        forwardTimeout ?: MutableStateFlow(requestTimeoutSec).also { forwardTimeout = it }
+    }
 
     /** 单段最大字符数（100-1000），默认 500。 */
     var maxSegmentChars: Int
@@ -446,6 +455,10 @@ class SettingsStore(context: Context) {
             previousCredentials?.let(secrets::restoreEncryptedSnapshot)
             error("设置写入失败")
         }
+        if (replace || KEY_REQUEST_TIMEOUT_SEC in values) {
+            val seconds = values[KEY_REQUEST_TIMEOUT_SEC] as? Int ?: DEFAULT_REQUEST_TIMEOUT_SEC
+            forwardTimeout?.value = seconds.coerceIn(REQUEST_TIMEOUT_RANGE)
+        }
         if (replace || KEY_PACK_SPEED_MULTIPLIER in values || KEY_ONLINE_SERVICE_SPEED_MULTIPLIER in values) {
             app.noveltts.data.voicepack.VoicePackEvents.invalidate()
         }
@@ -473,6 +486,7 @@ class SettingsStore(context: Context) {
         private var licenseStatusLoaded = false
         private var licenseStatusKey: String? = null
         private var licenseStatusConfigured = false
+        private var forwardTimeout: MutableStateFlow<Int>? = null
         /**
          * Edge 朗读端点。必须与 edge-tts 参考实现保持一致：
          * 旧版 `api.msedgeservices.com/tts/cognitiveservices/websocket/v1` 会直接返回 403。

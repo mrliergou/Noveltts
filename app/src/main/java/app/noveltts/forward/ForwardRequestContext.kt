@@ -3,6 +3,7 @@ package app.noveltts.forward
 import app.noveltts.engine.api.SynthesisHandle
 import app.noveltts.engine.Category
 import app.noveltts.engine.DiagnosticsLog
+import app.noveltts.engine.ElapsedClock
 import java.io.InputStream
 import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
@@ -10,14 +11,36 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
-internal class ForwardRequestContext(
-    timeoutMs: Long = 300_000,
-    private val clockMs: () -> Long = { app.noveltts.engine.ElapsedClock.millis() },
+internal class ForwardRequestContext private constructor(
+    private val acceptedAt: Long,
+    val id: String,
+    timeoutMs: Long,
+    private val clockMs: () -> Long,
 ) {
-    val id: String = UUID.randomUUID().toString().take(8)
-    private val acceptedAt = clockMs()
+    constructor(timeoutMs: Long = 300_000, clockMs: () -> Long = ElapsedClock::millis) :
+        this(clockMs(), newId(), timeoutMs, clockMs)
+
+    companion object {
+        private fun newId() = UUID.randomUUID().toString().take(8)
+
+        // 接入后不得等待配置锁。即使随后设置改变，本连接仍使用接入时的预算。
+        fun accepted(
+            listenPort: Int,
+            loopbackPort: Int?,
+            timeoutMs: Long,
+            clockMs: () -> Long = ElapsedClock::millis,
+        ): ForwardRequestContext {
+            val start = clockMs()
+            val id = newId()
+            val peer = if (loopbackPort == null) "remote" else "loopback-port=$loopbackPort"
+            DiagnosticsLog.key(Category.ENGINE, "HTTP 请求 $id 接入连接", "listen-port=$listenPort $peer")
+            return ForwardRequestContext(start, id, timeoutMs, clockMs)
+        }
+    }
+
     private val deadline = acceptedAt + timeoutMs
     fun elapsedMs(): Long = clockMs() - acceptedAt
+    fun remainingMs(): Long = (deadline - clockMs()).coerceAtLeast(0L)
     val deadlineNanos = TimeUnit.MILLISECONDS.toNanos(deadline)
     private class Result(val failure: ForwardHttpException?)
     @Volatile private var result: Result? = null
@@ -29,6 +52,8 @@ internal class ForwardRequestContext(
     @Volatile var currentStage: String = "read-request"
         private set
     var onSynthesisStart: () -> Unit = {}
+    // 只由处理本次 /tts 的工作线程登记和结算。
+    var onAudioResponse: ((Boolean) -> Unit)? = null
     val isFinished: Boolean get() = result != null
 
     fun beginResponse(total: Long) {

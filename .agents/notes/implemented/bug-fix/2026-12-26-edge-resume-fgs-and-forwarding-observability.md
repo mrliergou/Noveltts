@@ -33,6 +33,7 @@ Status: implemented
 
 ### 3. HTTP 转发监听、阶段与写回观测
 
+- 「接入连接」在应用取出套接字并读取内存中的超时值后、入队前记录。按同机时间、`listen-port` 和本机源端口 `loopback-port` 对照[系统队列](../testing/2026-12-28-beta16-reader-restart-and-idle-release.md#现场采集顺序与验证边界)。非回环只标 `remote`，不写对端地址、远端端口、请求头或正文。接入不代表已通过授权，端口号可能复用。「开始处理」的 `queue-ms` 从应用接入算到工作线程开始处理，包含登记连接与排队的耗时。接入线程不等配置锁，内核排队和后续读取合成配置的等待均不计入该字段。
 - [ForwardServer.kt](../../../../app/src/main/java/app/noveltts/forward/ForwardServer.kt) 把监听开始升级为 `key`，并记录 `HTTP 转发停止监听`（host/port/reason），覆盖配置关闭、重新配置、服务停止、接收连接失败、监听线程中断和请求调度停止；正常停止不会重复记录。
 - [ForwardRequestContext.kt](../../../../app/src/main/java/app/noveltts/forward/ForwardRequestContext.kt) 以 `@Volatile currentStage` 保存阶段；`cancel()` 的终止日志带当前阶段。`TtsHttpHandler` 同步更新 context 阶段，继续保留请求 ID、状态码、错误类型与 `client_disconnected` 语义。
 - `write-audio-response` 按 `write → flush → record` 统计字节，只有 flush 成功才累计 `response-bytes-written`，并记录 `response-bytes-total`；`BufferedOutputStream` 下短响应最终 flush 失败不会再虚报为已写出 total。[I-025](2026-12-29-i025-staged-playback-recovery.md) 将最终分类与错误响应刷新结果分开。首写开始后不追加 JSON，异常只记录类型。

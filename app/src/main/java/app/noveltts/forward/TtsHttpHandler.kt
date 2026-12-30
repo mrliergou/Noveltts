@@ -181,7 +181,23 @@ internal class TtsHttpHandler(
         }
         context.setStage("synthesize")
         context.beginSynthesis()
-        val audio = backend.synthesize(params.voice, params.text, params.rate, params.pitch, params.volume, context)
+        val audio: ForwardAudio
+        var delivered = false
+        try {
+            audio = backend.synthesize(params.voice, params.text, params.rate, params.pitch, params.volume, context)
+            writeAudio(output, audio, context)
+            delivered = context.finish()
+        } finally {
+            // 合成失败也要释放提交顺序。只有完整刷出且赢得终态裁决的响应才可更新对话记忆。
+            context.onAudioResponse?.invoke(delivered)
+        }
+        if (delivered) {
+            DiagnosticsLog.key(Category.ENGINE, "HTTP 请求 ${context.id} 已写出音频响应",
+                "status=200 bytes=${audio.pcm.size} elapsed=${context.elapsedMs()}ms")
+        }
+    }
+
+    private fun writeAudio(output: OutputStream, audio: ForwardAudio, context: ForwardRequestContext) {
         context.ensureActive()
         context.setStage("write-audio-response")
         val header = "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\n" +
@@ -193,10 +209,6 @@ internal class TtsHttpHandler(
         writeCounted(output, headerBytes, context)
         writeCounted(output, wavHeader, context)
         writeCounted(output, audio.pcm, context)
-        if (context.finish()) {
-            DiagnosticsLog.key(Category.ENGINE, "HTTP 请求 ${context.id} 已写出音频响应",
-                "status=200 bytes=${audio.pcm.size} elapsed=${context.elapsedMs()}ms")
-        }
     }
 
     private fun writeCounted(output: OutputStream, bytes: ByteArray, context: ForwardRequestContext) {

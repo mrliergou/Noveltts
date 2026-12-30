@@ -205,6 +205,136 @@ class ForwardProtocolTest {
             it.message.substringAfterLast(' ') in setOf("已写出音频响应", "处理失败", "终止")
     }
 
+    @Test fun dialogueWaitsForSuccessfulWavFlushAndDiscardsEveryFailure() {
+        for (mode in listOf("success", "synthesis", "disconnect", "header", "wav", "pcm", "deadline", "stop")) {
+            val order = ForwardDialogueOrder<String>()
+            val published = mutableListOf<String>()
+            var now = 0L
+            val ctx = ForwardRequestContext(100) { now }
+            val output = object : ByteArrayOutputStream() {
+                var flushes = 0
+                override fun flush() {
+                    assertTrue(published.isEmpty())
+                    when (++flushes) {
+                        1 -> if (mode == "header") throw java.io.IOException("header interrupted")
+                        2 -> if (mode == "wav") throw java.io.IOException("WAV header interrupted")
+                        3 -> when (mode) {
+                            "pcm" -> throw java.io.IOException("PCM interrupted")
+                            "deadline" -> now = 100
+                            "stop" -> ctx.cancel("停止", 503, "service_stopped")
+                        }
+                    }
+                }
+            }
+            runTts(ctx, output) {
+                val ticket = order.begin("book", it)
+                if (mode == "synthesis") throw ForwardHttpException(500, "synthesis_failed", "failed")
+                ticket.onDelivered = { published.add("old") }
+                if (mode == "disconnect") it.cancel()
+                ForwardAudio(24_000, byteArrayOf(1, 0))
+            }
+            ctx.cancel()
+            assertEquals(mode, 1, outcomes(ctx).size)
+            assertEquals(mode, if (mode == "success") listOf("old") else emptyList<String>(), published)
+            runTts(ForwardRequestContext()) {
+                val next = order.begin("book", it)
+                assertFalse(mode, next.allowBypass)
+                next.onDelivered = { published.add("next") }
+                ForwardAudio(24_000, byteArrayOf(2, 0))
+            }
+            assertEquals(mode, "next", published.last())
+        }
+    }
+
+    @Test fun failedPredecessorReleasesAnAlreadyDeliveredSuccessInSubmissionOrder() {
+        val order = ForwardDialogueOrder<String>()
+        val published = mutableListOf<String>()
+        val first = ForwardRequestContext()
+        val second = ForwardRequestContext()
+        val output = object : ByteArrayOutputStream() {
+            override fun flush() {
+                runTts(second) {
+                    val cached = order.begin("book", it)
+                    assertTrue(cached.allowBypass)
+                    cached.onDelivered = { published.add("cached") }
+                    ForwardAudio(24_000, byteArrayOf(2, 0))
+                }
+                assertTrue(published.isEmpty())
+                throw java.io.IOException("first disconnected")
+            }
+        }
+        runTts(first, output) {
+            val old = order.begin("book", it)
+            old.onDelivered = { published.add("old") }
+            ForwardAudio(24_000, byteArrayOf(1, 0))
+        }
+        assertEquals(listOf("cached"), published)
+    }
+
+    @Test fun timeoutChangeAppliesOnlyToNewConnectionsAndDoesNotRenewAnExpiredRequest() {
+        var now = 390_000L // The time spent in the kernel before accept is unknown to the application.
+        var budget = 100L
+        val ctx = ForwardRequestContext.accepted(8080, 43310, budget) { now }
+        assertEquals("listen-port=8080 loopback-port=43310", DiagnosticsLog.entries().last().detail)
+        budget = 500L
+        now += 101
+        val next = ForwardRequestContext.accepted(8080, 57074, budget) { now }
+        assertEquals(500L, next.remainingMs())
+        assertEquals(101L, ctx.elapsedMs())
+        assertEquals(0L, ctx.remainingMs())
+        val output = ByteArrayOutputStream()
+        TtsHttpHandler(backend) { error("must not read stale configuration") }
+            .handle(input("GET /tts?text=private HTTP/1.1\r\n\r\n"), output, ctx, canRespond = { false })
+        assertEquals(0, output.size())
+        val events = DiagnosticsLog.entries().filter { it.message.contains(ctx.id) }
+        assertEquals(listOf("接入连接", "终止"), events.map { it.message.substringAfterLast(' ') })
+        assertTrue(events.last().detail.orEmpty().contains("status=504"))
+        assertTrue(events.none { it.toString().contains("private") })
+    }
+
+    @Test fun twoPendingLoopbackConnectionsRemainDistinctAfterAcceptAndNextRequestSucceeds() {
+        ServerSocket(0, 2, InetAddress.getByName("127.0.0.1")).use { listener ->
+            listener.soTimeout = 2000
+            Socket("127.0.0.1", listener.localPort).use { first ->
+                Socket("127.0.0.1", listener.localPort).use { second ->
+                    for (client in listOf(first, second)) {
+                        client.soTimeout = 2000
+                        client.getOutputStream().write("GET /tts?text=hello HTTP/1.1\r\n\r\n".toByteArray())
+                        client.shutdownOutput()
+                    }
+                    val ids = mutableSetOf<String>()
+                    val ports = mutableSetOf<Int>()
+                    repeat(2) {
+                        listener.accept().use { server ->
+                            server.soTimeout = 2000
+                            var now = 400_000L
+                            val ctx = ForwardRequestContext.accepted(server.localPort, server.port, 100L) { now }
+                            now += 7
+                            assertEquals(93L, ctx.remainingMs())
+                            ids.add(ctx.id)
+                            ports.add(server.port)
+                            val handler = TtsHttpHandler(object : ForwardSynthesisBackend by backend {
+                                override fun synthesize(voiceId: String?, text: String, rate: Float, pitch: Float,
+                                    volume: Float, context: ForwardRequestContext) = ForwardAudio(24_000, byteArrayOf(1, 0))
+                            }) { ForwardConfig() }
+                            handler.handle(server.getInputStream(), server.getOutputStream(), ctx, loopbackPeer = true)
+                            val events = DiagnosticsLog.entries().filter { it.message.contains(ctx.id) }
+                            assertEquals("listen-port=${listener.localPort} loopback-port=${server.port}", events.first().detail)
+                            assertTrue(events.last().message.endsWith("已写出音频响应"))
+                        }
+                    }
+                    assertEquals(setOf(first.localPort, second.localPort), ports)
+                    assertEquals(2, ids.size)
+                    for (client in listOf(first, second)) {
+                        assertTrue(client.getInputStream().readBytes().toString(Charsets.US_ASCII).startsWith("HTTP/1.1 200"))
+                    }
+                }
+            }
+        }
+        val remote = ForwardRequestContext.accepted(8080, null, 100L)
+        assertEquals("listen-port=8080 remote", DiagnosticsLog.entries().single { it.message.contains(remote.id) }.detail)
+    }
+
     @Test
     fun alreadyClosedDeadlineDoesNotParseInputOrAttemptAnErrorWrite() {
         var now = 0L

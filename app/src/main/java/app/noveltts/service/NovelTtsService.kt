@@ -164,7 +164,7 @@ class NovelTtsService : TextToSpeechService() {
         var completedPolicy = app.noveltts.domain.UnattributedPolicy.DEFAULT
         var delivered = false
         var failed = false
-        var maxCallbackNanos = 0L
+        val callbacks = SystemAudioCallbackStats()
         val wake = SynthesisWakeGuard.acquire(this)
         try {
             try {
@@ -190,7 +190,7 @@ class NovelTtsService : TextToSpeechService() {
                 override fun audio(bytes: ByteArray, offset: Int, length: Int): Int {
                     val before = app.noveltts.engine.ElapsedClock.nanos()
                     return callback.audioAvailable(bytes, offset, length).also { result ->
-                        maxCallbackNanos = maxOf(maxCallbackNanos, app.noveltts.engine.ElapsedClock.nanos() - before)
+                        callbacks.record(app.noveltts.engine.ElapsedClock.nanos() - before, result)
                         if (result == TextToSpeech.SUCCESS) {
                             app.noveltts.audio.BgmCoordinator.onSystemTtsAudio(
                                 this@NovelTtsService,
@@ -236,7 +236,7 @@ class NovelTtsService : TextToSpeechService() {
             if (activeWarmPolicy === allowWarm) activeWarmPolicy = null
             runCatching { wake.close() }
             DiagnosticsLog.key(Category.SPEECH, "系统请求 $requestId 回调结束",
-                "done=$delivered error=$failed max-callback-ms=${maxCallbackNanos / 1_000_000}")
+                "done=$delivered error=$failed ${callbacks.summary()}")
         }
     }
 
@@ -405,5 +405,32 @@ class NovelTtsService : TextToSpeechService() {
 
     private companion object {
         const val TAG = "NovelTtsService"
+    }
+}
+
+/** 每笔只保留最长和最后一次返回，区分长时间等待后拒收与另一次快速拒收。 */
+internal class SystemAudioCallbackStats {
+    private var calls = 0
+    private var longest = 0
+    private var maxNanos = 0L
+    private var maxResult = 0
+    private var lastNanos = 0L
+    private var lastResult = 0
+
+    fun record(nanos: Long, result: Int) {
+        calls++
+        lastNanos = nanos
+        lastResult = result
+        if (calls == 1 || nanos > maxNanos) {
+            longest = calls
+            maxNanos = nanos
+            maxResult = result
+        }
+    }
+
+    fun summary(): String {
+        if (calls == 0) return "max-callback-ms=0 callbacks=0"
+        return "max-callback-ms=${maxNanos / 1_000_000} callbacks=$calls max-callback-no=$longest max-result=$maxResult " +
+            "last-callback-ms=${lastNanos / 1_000_000} last-result=$lastResult"
     }
 }

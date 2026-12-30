@@ -441,30 +441,33 @@ class ForwardServerTest {
     fun earlyCacheResponseCannotReorderDialogueOrCrossConfigurationChanges() {
         val order = ForwardDialogueOrder<String>()
         val published = mutableListOf<String>()
-        val slow = order.begin("book")
-        assertFalse(slow.allowBypass)
-        val hit = order.begin("book")
-        assertTrue(hit.allowBypass)
-        val newest = order.begin("book")
-        order.complete(newest) { published.add("newest") }
-        order.complete(hit) { published.add("hit") }
+        fun submit(name: String, bypass: Boolean, scope: String? = "book"): (Boolean) -> Unit {
+            val context = ForwardRequestContext()
+            val ticket = order.begin(scope, context)
+            assertEquals(bypass, ticket.allowBypass)
+            ticket.onDelivered = { published.add(name) }
+            return requireNotNull(context.onAudioResponse)
+        }
+        val slow = submit("slow", false)
+        val hit = submit("hit", true)
+        val newest = submit("newest", true)
+        newest(true)
+        hit(true)
         assertTrue(published.isEmpty())
-        order.complete(slow) { published.add("slow") }
+        slow(true)
         assertEquals(listOf("newest"), published)
-        val failed = order.begin("book")
-        val following = order.begin("book")
-        order.complete(following) { published.add("after failure") }
-        val changed = order.begin("other")
-        assertFalse(changed.allowBypass)
-        order.complete(failed, null)
+        val failed = submit("failed", false)
+        val following = submit("after failure", true)
+        following(true)
+        val changed = submit("changed", false, "other")
+        failed(false)
         assertEquals(listOf("newest", "after failure"), published)
-        order.complete(changed, null)
-        val discovery = order.begin(null)
-        val normal = order.begin("book")
-        assertFalse(discovery.allowBypass)
-        assertFalse(normal.allowBypass)
-        order.complete(discovery, null)
-        order.complete(normal, null)
+        changed(false)
+        val discovery = submit("discovery", false, null)
+        val normal = submit("normal", false)
+        discovery(false)
+        normal(false)
+        assertEquals(listOf("newest", "after failure"), published)
     }
 
     @Test

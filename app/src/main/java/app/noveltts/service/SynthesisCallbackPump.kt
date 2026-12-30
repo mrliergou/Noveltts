@@ -30,8 +30,13 @@ internal class SynthesisCallbackPump(
         data class Audio(val bytes: ByteArray, val speech: Boolean) : Event
         data object Wake : Event
     }
-    private data class End(val error: Int? = null, val stopped: Boolean = false, val drainAudio: Boolean = false) {
-        val abortsAudio: Boolean get() = stopped || (error != null && !drainAudio)
+    private data class End(
+        val error: Int? = null,
+        val stopped: Boolean = false,
+        val drainAudio: Boolean = false,
+        val closed: Boolean = false,
+    ) {
+        val abortsAudio: Boolean get() = closed || stopped || (error != null && !drainAudio)
     }
     private val queue = ArrayBlockingQueue<Event>(8)
     private val end = AtomicReference<End?>()
@@ -90,7 +95,11 @@ internal class SynthesisCallbackPump(
 
     /** Platform stop already owns its terminal callback; never overwrite its STOPPED status. */
     fun stop(source: String = "platform-stop") {
-        if (end.getAndSet(End(stopped = true))?.stopped == true) return
+        while (true) {
+            val current = end.get()
+            if (current?.stopped == true || current?.closed == true) return
+            if (end.compareAndSet(current, End(stopped = true))) break
+        }
         queue.clear()
         queue.offer(Event.Wake)
         cancelHandle()
@@ -115,14 +124,14 @@ internal class SynthesisCallbackPump(
         var firstSpeechOffset: Int? = null
         var audioDelivered = false
         var speechDelivered = false
-        fun writePcm(bytes: ByteArray, speechOffset: Int?): Boolean {
+        fun writePcm(bytes: ByteArray, speechOffset: Int?) {
             val max = sink.maxBufferSize
             require(max > 0) { "系统合成回调缓冲区大小无效" }
             var offset = 0
             while (offset < bytes.size) {
-                if (end.get()?.abortsAudio == true) return false
+                if (end.get()?.abortsAudio == true) return
                 val count = minOf(max, bytes.size - offset)
-                if (sink.audio(bytes, offset, count) != 0) { stop("audio-rejected"); return false }
+                if (sink.audio(bytes, offset, count) != 0) { stop("audio-rejected"); return }
                 offset += count
                 if (!audioDelivered) {
                     audioDelivered = true
@@ -134,13 +143,12 @@ internal class SynthesisCallbackPump(
                     timing?.mark("system-first-speech", key = true)
                 }
             }
-            return true
         }
 
-        fun flushPrebufferIfNeeded(): Boolean {
-            if (flushedPrebuffer) return true
+        fun flushPrebufferIfNeeded() {
+            if (flushedPrebuffer) return
             flushedPrebuffer = true
-            val buffered = prebuffer?.takeIf { it.size() > 0 }?.toByteArray() ?: return true
+            val buffered = prebuffer?.takeIf { it.size() > 0 }?.toByteArray() ?: return
             val waitedMs = if (firstAudioAtNanos > 0L) TimeUnit.NANOSECONDS.toMillis(app.noveltts.engine.ElapsedClock.nanos() - firstAudioAtNanos) else 0L
             app.noveltts.engine.DiagnosticsLog.debug(
                 app.noveltts.engine.Category.ENGINE,
@@ -148,42 +156,53 @@ internal class SynthesisCallbackPump(
                 "bytes=${buffered.size} · wait=${waitedMs}ms",
             )
             prebuffer.reset()
-            return writePcm(buffered, firstSpeechOffset)
+            writePcm(buffered, firstSpeechOffset)
         }
 
         try {
             while (true) {
                 val terminal = end.get()
-                if (terminal?.stopped == true) return
-                if (terminal?.error != null && (!terminal.drainAudio || queue.isEmpty())) {
-                    if (terminal.drainAudio && !flushPrebufferIfNeeded()) return
-                    if (!sink.hasFinished()) {
-                        try { sink.error(terminal.error) } finally { sink.done() }
+                if (terminal?.stopped == true || terminal?.closed == true) return
+                if (terminal != null && (terminal.abortsAudio || queue.isEmpty())) {
+                    if (terminal.error == null && !started) {
+                        if (sink.start(24_000, 2, 1) != 0) { stop("start-rejected"); return }
+                        started = true
                     }
-                    return
-                }
-                if (terminal != null && terminal.error == null && queue.isEmpty()) {
-                    if (!started && sink.start(24_000, 2, 1) != 0) { stop("start-rejected"); return }
-                    if (!flushPrebufferIfNeeded()) return
-                    if (!sink.hasFinished()) sink.done()
+                    if (!terminal.abortsAudio) flushPrebufferIfNeeded()
+                    // 平台调用可能阻塞。返回后按最新的停止或失败收尾，不沿用调用前的完成状态。
+                    if (end.get() !== terminal) continue
+                    val finished = sink.hasFinished()
+                    val closed = terminal.copy(closed = true)
+                    if (finished || terminal.error == null) {
+                        // 在调用 done 前确定归属。迟到的停止不得再取消句柄或记录相反的终态。
+                        if (!end.compareAndSet(terminal, closed)) continue
+                        if (!finished) sink.done()
+                    } else {
+                        // 错误码一旦交给平台便不能替换。平台仍可在 error 期间停止并接管完成回调。
+                        val reporting = terminal.copy(drainAudio = false)
+                        if (!end.compareAndSet(terminal, reporting)) continue
+                        try {
+                            sink.error(terminal.error)
+                        } finally {
+                            if (end.compareAndSet(reporting, closed)) sink.done()
+                        }
+                    }
                     return
                 }
                 val event = queue.poll(25, TimeUnit.MILLISECONDS)
                 if (end.get()?.abortsAudio == true) continue
                 if (event == null || event === Event.Wake) {
+                    if (end.get() != null) continue
                     if (!flushedPrebuffer && firstAudioAtNanos > 0L &&
                         TimeUnit.NANOSECONDS.toMillis(app.noveltts.engine.ElapsedClock.nanos() - firstAudioAtNanos) >= prebufferMaxWaitMs
                     ) {
-                        if (!flushPrebufferIfNeeded()) return
+                        flushPrebufferIfNeeded()
+                        waitingSince = app.noveltts.engine.ElapsedClock.nanos()
+                        continue
                     }
-                    if (end.get()?.error != null) continue
-                    if (end.get() != null && queue.isEmpty()) {
-                        if (!started && sink.start(24_000, 2, 1) != 0) { stop("start-rejected"); return }
-                        if (!flushPrebufferIfNeeded()) return
-                        if (!sink.hasFinished()) sink.done()
-                        return
+                    if (event == null && TimeUnit.NANOSECONDS.toMillis(app.noveltts.engine.ElapsedClock.nanos() - waitingSince) >= idleTimeoutMillis) {
+                        fail(-7, "idle-timeout")
                     }
-                    if (event == null && TimeUnit.NANOSECONDS.toMillis(app.noveltts.engine.ElapsedClock.nanos() - waitingSince) >= idleTimeoutMillis) fail(-7, "idle-timeout")
                     continue
                 }
                 when (event) {
@@ -200,11 +219,9 @@ internal class SynthesisCallbackPump(
                             prebuffer.write(event.bytes)
                             val reachedBytes = prebuffer.size() >= prebufferBytes
                             val reachedTime = TimeUnit.NANOSECONDS.toMillis(app.noveltts.engine.ElapsedClock.nanos() - firstAudioAtNanos) >= prebufferMaxWaitMs
-                            if (reachedBytes || reachedTime || end.get() != null) {
-                                if (!flushPrebufferIfNeeded()) return
-                            }
+                            if (reachedBytes || reachedTime || end.get() != null) flushPrebufferIfNeeded()
                         } else {
-                            if (!writePcm(event.bytes, if (event.speech) 0 else null)) return
+                            writePcm(event.bytes, if (event.speech) 0 else null)
                         }
                     }
                 }
