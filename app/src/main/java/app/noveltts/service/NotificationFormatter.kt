@@ -251,21 +251,14 @@ object NotificationFormatter {
             (nowMs - snapshot.lastActiveAtMs) in 0L until FORWARD_IDLE_CLEAR_MS
         val idleText = when {
             recentlyActive && label.isNotEmpty() -> listOf(address, "上次：$label").filter { it.isNotEmpty() }.joinToString(" · ")
-            address.isNotEmpty() -> "监听 $address · 等待新请求"
-            else -> "服务已就绪 · 等待新请求"
+            address.isNotEmpty() -> "监听 $address"
+            else -> "等待新请求"
         }
-        val idleBigText = listOf(
-            musicLine,
-            if (address.isNotEmpty()) "监听 $address · 等待新请求" else "服务已就绪 · 等待新请求",
-            if (recentlyActive && label.isNotEmpty()) "上次：$label" else "",
-            "阅读器可继续播放已获取的音频，实际播放状态请以阅读器为准。",
-            if (!recentlyActive) "游戏中停声时，可点此通知打开 NovelTTS，再回阅读器从最后听清的段落重播。" else "",
-        ).filter { it.isNotEmpty() }.joinToString("\n")
 
         return FormattedNotification(
             title = "HTTP 转发 · 待机",
             text = musicLine.ifBlank { idleText },
-            bigText = idleBigText,
+            bigText = if (musicLine.isEmpty()) null else "$musicLine\n$idleText",
             subText = null,
             publicTitle = "NovelTTS HTTP 转发",
             publicText = if (address.isNotEmpty()) "监听 $address" else "服务运行中",

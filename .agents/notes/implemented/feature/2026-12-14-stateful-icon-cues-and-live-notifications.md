@@ -44,7 +44,7 @@ Status: implemented
 - **专属品牌单色状态栏小图标**：在 `app/src/main/res/drawable/` 新增 `ic_notif_speech.xml`（精简「气泡 + 三柱声波」）、`ic_notif_forward.xml`（双侧声波信号节点）及 `ic_notif_{prev,next,pause,play,stop}.xml` 媒体动作矢量图标，取代系统 `android.R.drawable.ic_media_play`。
 - **应用内朗读（原生 `MediaStyle` 媒体卡片）**：[PlaybackAudioPolicy.kt](../../../../app/src/main/java/app/noveltts/audio/PlaybackAudioPolicy.kt) 暴露既有 `MediaSession.Token` 并新增 `updateMetadata`（仅写入角色·音色与规则/段数进度，绝不写入小说正文）；[AppPlaybackController.kt](../../../../app/src/main/java/app/noveltts/ui/AppPlaybackController.kt) 在启动、选声、切段与待合成时更新 `PlaybackSession.Lease`，由 `PlaybackForegroundService` 以 `Notification.MediaStyle` 呈现当前台词并提供「上一段 / 暂停或继续 / 下一段 / 停止」。
 - **系统 TTS 朗读（跟句卡片 + 一键纠错）**：[NovelTtsService.kt](../../../../app/src/main/java/app/noveltts/service/NovelTtsService.kt) 通过 `MultiSegmentSynthesizer` 的 `onProgress` / `onPlayback.onVoiceSelected` 持续上报说话人、音色、句子与临时回落；绝不使用 `MediaStyle`、绝不触碰外部阅读器音频焦点，采用 `Notification.BigTextStyle` 并提供「角色规则」（经 `MainActivity` `open=books` 直达当前配音规则页）与「停止」。
-- **HTTP 语音转发**。[ForwardServer.kt](../../../../app/src/main/java/app/noveltts/forward/ForwardServer.kt) 追踪角色、音色、台词与最近活跃时间。通知显示合成状态、并发与排队数，静置 `120 s` 后清除上次角色。待机显示「等待新请求」，展开说明阅读器可继续播放已获取的音频。没有近期活动时在展开内容中提示[游戏中停声](../testing/2026-12-29-i025-existing-logs-and-exit-audit.md#游戏前台播放缓存后停声与监听队列积压)可点通知打开应用，再回阅读器从最后听清的段落重播。直接跳到下一段可能漏读。无请求只表示本服务当前空闲，不据此判断阅读器未连接、已停播或正在播放缓存。默认提供「角色规则」与「停止转发」。[独立播放](2026-12-15-independent-background-music.md)期间共享通知，提供音乐暂停、继续与结束操作，转发运行时保留停止转发。
+- **HTTP 语音转发**。[ForwardServer.kt](../../../../app/src/main/java/app/noveltts/forward/ForwardServer.kt) 追踪角色、音色、台词与最近活跃时间。通知显示合成状态、并发与排队数，没有合成或排队任务时显示「HTTP 转发 · 待机」和一行监听信息。最近 120 秒内有角色或音色时在地址旁标明「上次」，过期后只显示监听地址。无地址和近期标签时显示「等待新请求」。缓存播放和普通待机都可能没有请求，常驻通知不推测播放状态。[游戏中停声](../testing/2026-12-29-i025-existing-logs-and-exit-audit.md#游戏前台播放缓存后停声与监听队列积压)的恢复方法保留在 [HTTP 使用说明](../../../../docs/HTTP_API.md)。默认提供「角色规则」与「停止转发」。[独立播放](2026-12-15-independent-background-music.md)期间共享通知，折叠显示音乐状态和曲名，展开补充一行转发信息。提供音乐暂停、继续与结束操作，转发运行时保留停止转发。
 - **节流防抖与锁屏隐私**：应用内与系统 TTS 通知采用 `NotificationThrottle(380 ms)`，HTTP 转发通知收敛至 `NotificationThrottle(1_500 ms)` 并在灭屏期间抑制非关键的纯台词滚动刷新、亮屏时立即补刷（详见[热路径配置与缓存降耗及转发服务事件驱动改造](../architecture/2026-12-25-hotpath-io-cache-and-forward-power-optimization.md)）；两处服务均在已启动的前台服务上通过 `NotificationManager.notify` + `setOnlyAlertOnce(true)` 合并刷新，并对展示文本做空白规整与长度截断（折叠 `48` 字 / 展开 `140` 字）；所有通知统一采用 `Notification.VISIBILITY_PRIVATE` + 不含正文台词的 `publicVersion`，不新增冗余设置开关。
 
 ## 历史决策审计与关联
@@ -61,12 +61,12 @@ Status: implemented
 - **点击顶栏音乐图标改为弹出氛围快控抽屉**：与此前「避免抽屉堆砌」的设计共识冲突，且 L2「氛围与音效」页已将切章音效置顶，单击直达更利落，故不采纳。
 - **系统 TTS 通知也使用 `MediaStyle`**：会抢占外部阅读器自身的锁屏媒体卡片与耳机键控，破坏阅读器交互契约，故严格限定仅应用内朗读使用 `MediaStyle`。
 - **锁屏公开显示小说正文或新增「锁屏隐藏通知台词」开关**：日常听书无需在锁屏看台词，默认 `VISIBILITY_PRIVATE` + 简洁 `publicVersion` 即可兼顾隐私与清爽，无需再堆低频开关，故不采纳。
-- **无新请求时显示「正在播放缓存音频」**：能直接解释用户听见声音却看不到转发活动的困惑，但当前 HTTP 接口没有阅读器播放回报，停止、其他音源和播放已获取音频均可能没有新请求，故仅说明可继续播放，不把推测显示为实时状态。本应用缓存来源复用[已有诊断记录](2026-12-12-diagnostics-log-verbosity-tiers.md)展示。
+- **无新请求时显示「正在播放缓存音频」**：能直接解释用户听见声音却看不到转发活动的困惑，但当前 HTTP 接口没有阅读器播放回报，停止、其他音源和播放已获取音频均可能没有新请求，每次空闲都展开缓存说明和故障处理步骤也会挤占通知栏。待机只显示转发状态。本应用缓存来源复用[已有诊断记录](2026-12-12-diagnostics-log-verbosity-tiers.md)展示。
 
 ## Verification
 
 - [StatefulIconsTest.kt](../../../../app/src/test/java/app/noveltts/ui/common/StatefulIconsTest.kt) 覆盖 `AmbienceIndicator.resolve` 全部四态 + 空歌单/缺权限/报错异常态及 TalkBack 播报，以及 `resolveForwardIconState` 三态映射。
-- [NotificationFormatterTest.kt](../../../../app/src/test/java/app/noveltts/service/NotificationFormatterTest.kt) 覆盖文本空白规整与截断、三入口文案与展开信息、`publicVersion` 零正文隐私断言、HTTP 转发 `120 s` 静置回落、待机说明不保留过期角色/台词及 `NotificationThrottle` 节流合并行为。待机文案与缓存来源展示的定点回归通过（本套件 8 项、`LogMessageTest` 4 项，0 失败、0 跳过），尚未打包或装机验收。
+- [NotificationFormatterTest.kt](../../../../app/src/test/java/app/noveltts/service/NotificationFormatterTest.kt) 覆盖文本空白规整与截断、三入口文案与展开信息、`publicVersion` 零正文隐私断言、HTTP 转发 `120 s` 静置回落、初始和普通待机无展开长文、独立音乐共享通知及 `NotificationThrottle` 节流合并行为。
 - 2026-12-14 执行 `.\gradlew.bat --console=plain :app:testDebugUnitTest :app:compileDebugAndroidTestKotlin :app:assembleDebug` 通过：**63 套件 / 453 项 JVM 单测（452 通过、1 项显式本机替换评估跳过、0 失败、0 错误）**；构建 `1.3.1-beta.2 / code 21` Debug APK（`67,258,077` 字节，SHA-256 `7f2eb82a2bcfc6b616cbbb3c483acc0614e5e53ac2ce533d9a4eb030c290a4b2`）。真机状态栏图标、一加 `MediaStyle` 锁屏卡片与实际跟句手感待用户授权安装后核验。
 
 ## Consequences

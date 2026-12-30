@@ -23,7 +23,9 @@ class NotificationFormatterTest {
         val paused = standalone.copy(running = true, music = music.copy(independent = IndependentBgm.PAUSED, isPlaying = false))
         val waiting = NotificationFormatter.formatForward(paused, 1000)
         assertTrue(waiting.title.contains("转发"))
-        assertTrue(waiting.text.contains("已暂停"))
+        assertEquals("音乐已暂停 · 私有曲名", waiting.text)
+        assertEquals("音乐已暂停 · 私有曲名\n等待新请求", waiting.bigText)
+        assertFalse(waiting.publicText.contains("私有曲名"))
         val busy = NotificationFormatter.formatForward(paused.copy(activeRequests = 1, sentence = "小说正文"), 1000)
         assertTrue(busy.bigText!!.contains("音乐已暂停"))
         assertFalse(busy.publicText.contains("小说正文"))
@@ -138,7 +140,7 @@ class NotificationFormatterTest {
         assertEquals("HTTP 转发 · 待机", recentIdle.title)
         assertEquals("127.0.0.1:8080 · 上次：陈默 · 云扬", recentIdle.text)
         assertFalse(recentIdle.text.contains("账本"))
-        assertFalse(recentIdle.bigText.orEmpty().contains("重播"))
+        assertNull(recentIdle.bigText)
 
         val longIdle = NotificationFormatter.formatForward(
             ForwardNotificationSnapshot(
@@ -155,12 +157,22 @@ class NotificationFormatterTest {
             nowMs = baseTime + NotificationFormatter.FORWARD_IDLE_CLEAR_MS + 1_000L,
         )
         assertEquals("HTTP 转发 · 待机", longIdle.title)
-        assertEquals("监听 127.0.0.1:8080 · 等待新请求", longIdle.text)
-        assertTrue(longIdle.bigText!!.contains("实际播放状态请以阅读器为准"))
-        assertTrue(longIdle.bigText.contains("从最后听清的段落重播"))
-        assertFalse(longIdle.publicText.contains("重播"))
-        assertFalse(longIdle.bigText.contains("陈默"))
-        assertFalse(longIdle.bigText.contains("账本"))
+        assertEquals("监听 127.0.0.1:8080", longIdle.text)
+        assertNull(longIdle.bigText)
+        assertEquals("监听 127.0.0.1:8080", longIdle.publicText)
+    }
+
+    @Test
+    fun forwardStartsIdleWithoutPlaybackHints() {
+        val idle = ForwardNotificationSnapshot("127.0.0.1", 8888, running = true)
+        val ready = NotificationFormatter.formatForward(idle, 1000)
+        assertEquals("HTTP 转发 · 待机", ready.title)
+        assertEquals("监听 127.0.0.1:8888", ready.text)
+        assertNull(ready.bigText)
+
+        val noAddress = NotificationFormatter.formatForward(idle.copy(host = "", port = 0), 1000)
+        assertEquals("等待新请求", noAddress.text)
+        assertNull(noAddress.bigText)
     }
 
     @Test
