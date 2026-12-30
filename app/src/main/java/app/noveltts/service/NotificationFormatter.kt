@@ -259,6 +259,7 @@ object NotificationFormatter {
             if (address.isNotEmpty()) "监听 $address · 等待新请求" else "服务已就绪 · 等待新请求",
             if (recentlyActive && label.isNotEmpty()) "上次：$label" else "",
             "阅读器可继续播放已获取的音频，实际播放状态请以阅读器为准。",
+            if (!recentlyActive) "游戏中停声时，可点此通知打开 NovelTTS，再回阅读器从最后听清的段落重播。" else "",
         ).filter { it.isNotEmpty() }.joinToString("\n")
 
         return FormattedNotification(

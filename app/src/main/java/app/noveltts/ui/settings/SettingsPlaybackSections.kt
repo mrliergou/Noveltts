@@ -716,7 +716,7 @@ internal fun ExternalCallSettings(state: MainUiState, viewModel: MainViewModel) 
                 checked = state.forwardFreezeGuard,
                 onCheckedChange = viewModel::setForwardFreezeGuard,
                 subtitle = if (state.forwardFreezeGuard) {
-                    "转发活跃时以静音媒体通道保活，空闲 5 分钟自动停用（不抢音频焦点）；仍建议在系统电池设置中允许后台运行"
+                    "合成时启动静音通道，不抢音频焦点。空闲 5 分钟后停用。阅读器只播放已有音频时不会续期，游戏模式仍可能暂停转发。"
                 } else {
                     "适用于一加 / OPPO / vivo 等易冻结后台转发的机型，默认关闭"
                 },

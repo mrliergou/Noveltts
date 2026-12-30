@@ -138,6 +138,7 @@ class NotificationFormatterTest {
         assertEquals("HTTP 转发 · 待机", recentIdle.title)
         assertEquals("127.0.0.1:8080 · 上次：陈默 · 云扬", recentIdle.text)
         assertFalse(recentIdle.text.contains("账本"))
+        assertFalse(recentIdle.bigText.orEmpty().contains("重播"))
 
         val longIdle = NotificationFormatter.formatForward(
             ForwardNotificationSnapshot(
@@ -156,6 +157,8 @@ class NotificationFormatterTest {
         assertEquals("HTTP 转发 · 待机", longIdle.title)
         assertEquals("监听 127.0.0.1:8080 · 等待新请求", longIdle.text)
         assertTrue(longIdle.bigText!!.contains("实际播放状态请以阅读器为准"))
+        assertTrue(longIdle.bigText.contains("从最后听清的段落重播"))
+        assertFalse(longIdle.publicText.contains("重播"))
         assertFalse(longIdle.bigText.contains("陈默"))
         assertFalse(longIdle.bigText.contains("账本"))
     }
