@@ -44,7 +44,12 @@ fun SettingsPage(
         return
     }
     if (page == SettingsDetailPage.LOGS) {
-        LogPage()
+        LogPage(
+            verbosity = state.logVerbosity,
+            capacity = state.logDiskMiB,
+            onVerbosityChange = viewModel::setLogVerbosity,
+            onCapacityChange = viewModel::setLogDiskMiB,
+        )
         return
     }
     WideContentContainer(modifier = Modifier.fillMaxSize()) {

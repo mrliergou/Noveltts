@@ -12,11 +12,11 @@ Status: implemented
   - `OFF`（关闭）：入口直接返回，0 内存条目、0 磁盘写入。
   - `BASIC`（基础，默认）仅记录 `WARN` / `ERROR`，实时窗口上限 300 条。
   - `VERBOSE`（详细）记录全部 `DEBUG/INFO/WARN/ERROR`，实时窗口上限 2,000 条。
-- **实时切换入口（[LogPage.kt](../../../../app/src/main/java/app/noveltts/ui/log/LogPage.kt)）**：在「诊断日志」页顶部提供「关闭 / 基础 / 详细」三段芯片，切换后持久化到 `SettingsStore.logVerbosity` 并立即生效；`MainViewModel` 与 `NovelTtsService` 启动时同步加载。
+- **实时切换入口**。[日志页](../../../../app/src/main/java/app/noveltts/ui/log/LogPage.kt)在「记录设置」下平铺「关闭 / 基础 / 详细」。`MainViewModel` 负责持久化并立即更新日志器与设置首页。基础和详细共用已选上限，关闭保留历史文件。模式只控制新事件，切换到基础时窗口内仍可能保留此前的详细日志。见[记录设置与分享范围](2026-12-28-log-settings-discoverability-and-capacity-label.md)。
 - **补充脱敏详细埋点**：在 [BgmCoordinator.kt](../../../../app/src/main/java/app/noveltts/audio/BgmCoordinator.kt)（伴播来源、模式、全局×单曲实际音量）、[NovelTtsService.kt](../../../../app/src/main/java/app/noveltts/service/NovelTtsService.kt)（角色归属来源计数与替换规则命中计数）及 [SynthesisCallbackPump.kt](../../../../app/src/main/java/app/noveltts/service/SynthesisCallbackPump.kt)（首包防抖预缓冲刷出字节与等待时长）补齐脱敏 `DEBUG` 日志，绝不输出小说原文。
 - **归属统计只用枚举**：`NovelTtsService` 通过 `DiagnosticsLog.attributionSummary` 按 `AttributionKind + Confidence` 计数，形如 `LEAD_IN(HIGH=2, LOW=1)`，消息为「角色归属统计」。不同原文依据归入同一个计数；`Attribution.evidence` 仍供界面解释使用，不进入日志字符串。
 - **旧版归属明细隔离**：[DiagnosticsLog.kt](../../../../app/src/main/java/app/noveltts/engine/DiagnosticsLog.kt) 在写入前和历史解码时，对 `PIPELINE` 类且消息以「角色归属明细」结尾的记录隐藏整个 detail。该记录可能被 300 字上限截断且原文可含任意分隔符，不从旧字符串解析统计。原 JSONL 保留，应用读取时替换为固定提示；历史恢复、分页、BASIC/OFF 下历史导出均经过同一解码入口。
-- **复制与导出**：`LogPage.writeLogs` 在共享序列化入口应用同一旧明细隔离，移除标题中绝对的「已脱敏」承诺，保留时间、请求 ID、级别、类别及其他事件。直接读取旧 JSONL 的外部工具不受应用过滤保护。
+- **复制与导出**。`LogPage.writeLogs` 统一隐藏旧明细，保留时间、请求 ID、级别、类别及其他事件。复制标记敏感，历史只复制当前页，导出范围跨页时先确认。界面提示分享前检查内容。旧 JSONL 原件仍可能含正文，外部读取原件不经过这层过滤。详见[查看与导出](2026-12-28-log-settings-discoverability-and-capacity-label.md#查看与导出)。
 - **缓存来源直接展示**：`MultiSegmentSynthesizer` 的既有「已输出」关键日志在 detail 首项区分「缓存 / 合成」，另有详细级别的「缓存命中」记录。`LogEntry.displayMessage` 将已有来源追加到列表标题，显示「已输出 · NovelTTS 缓存」或「已输出 · 合成」，旧日志同样适用；未知来源保留原文。此展示不新增日志、正文、音频文件或磁盘字段，不改变分级与容量，复制/导出保留原始 message/detail。它只表示本应用音频交付的来源，不能证明阅读器此刻的播放位置或缓存状态，通知边界见[三入口通知](2026-12-14-stateful-icon-cues-and-live-notifications.md)。
 
 ## Alternatives considered

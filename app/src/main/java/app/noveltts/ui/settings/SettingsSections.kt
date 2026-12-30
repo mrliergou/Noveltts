@@ -37,6 +37,7 @@ import app.noveltts.ui.common.StatefulLeadingIcon
 import app.noveltts.ui.common.WideContentContainer
 import app.noveltts.ui.common.formatSize
 import app.noveltts.ui.common.resolveForwardIconState
+import app.noveltts.ui.log.settingsSummary
 import app.noveltts.ui.theme.AppearanceSelector
 import app.noveltts.ui.theme.Ink
 import app.noveltts.ui.theme.Muted
@@ -149,7 +150,7 @@ internal fun SettingsIndexPage(state: MainUiState, onOpen: (SettingsDetailPage) 
                 InsetListRow(
                     leadingIcon = AppIcon.TERMINAL,
                     title = SettingsDetailPage.LOGS.title,
-                    subtitle = "脱敏运行日志 · 三档记录模式与导出",
+                    subtitle = state.logVerbosity.settingsSummary(state.logDiskMiB),
                     onClick = { onOpen(SettingsDetailPage.LOGS) },
                 )
             }

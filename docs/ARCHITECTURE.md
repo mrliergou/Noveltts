@@ -155,7 +155,7 @@ flowchart TD
 | 逐音色覆盖 / 在线服务 | `files/config/voice-overrides.json`、`online-services.json` | schema 1；服务文件不含 Key |
 | 加密凭据 | `noveltts.secrets`、`noveltts.online.secrets` | Keystore AES-GCM（`noveltts:v1:`），只读兼容旧 `multitts` 密文 |
 | 普通偏好 / 续读 / 正文 / 筛选 | `noveltts`、`noveltts.reading`、`noveltts.text`、`noveltts.voice.filters` | 大字段分文件防抖写；`ReadingWriteQueue` 保序提交 |
-| 诊断日志 | `files/diagnostics/` | 每日脱敏 JSONL，跨日期按总字节数淘汰最旧分片，默认 2 MiB。单片为总容量的 1/16，基础最多 256 KiB，详细最多 1 MiB。实时窗口按写入顺序发布，日志页倒序展示，磁盘历史按快照每页 500 条匹配记录 |
+| 诊断日志 | `files/diagnostics/` | 每日 JSONL，跨日期按总字节数淘汰最旧分片，默认 2 MiB。单片为总容量的 1/16，基础最多 256 KiB，详细最多 1 MiB。实时窗口按写入顺序发布，日志页倒序展示，历史按快照每页最多 500 条匹配记录 |
 
 详细模式下，接收、取消、超时和关键计时独立于普通日志的每秒额度。系统 TTS 区分首次音频和首次正文交付，并记录 `PlaybackForegroundService` 启动、保温调度/复用/到期、停止请求与实际释放锁；HTTP 区分首块合成音频、完整响应写出、监听启停、当前阶段和 `response-bytes-written`；Edge 记录进程内连接序号、年龄、淘汰原因及首批 PCM 后 `edge-resume-start/success/fail/cache-skip`。指标边界见[停声诊断](../.agents/notes/implemented/bug-fix/2026-12-17-playback-diagnostic-timeline.md)与[关键观测点决策](../.agents/notes/implemented/bug-fix/2026-12-26-edge-resume-fgs-and-forwarding-observability.md)。
 
@@ -174,7 +174,8 @@ flowchart TD
 - **播放控制（`ReadingControls`）**：朗读页与迷你播放条共用状态机（空闲 / 准备中 / 朗读中 / 已暂停 / 试听中 / 可恢复失败）；`stopPreview` 仅停试听不清空暂停会话；全局滑块拖动更新局部草稿、松手保存，物理音量键固定调节媒体音量；清空正文、移出单首 BGM 与移出单条忽略称呼均支持就地撤销。
 - **设置与手动检查更新**：设置首页按「朗读与听感 / 外观 / 接入其他应用 / 合成与维护 / 关于」5 组无重复呈现（移除重复「在线服务」，收拢「诊断日志」，合并 BGM 与切章音效至「氛围与音效」且在朗读页顶栏提供直达）。备用音色归入系统语音，最近文本和缓存管理归入备份与缓存。切章控制可展开，歌单与单曲增益分别设置，清空只移除歌单与文件夹记录。「关于与更新」（`SettingsDetailPage.ABOUT`）仅在用户手动点击时查询 `mrliergou/Noveltts` 最新正式版 Release（复用 OkHttp + `ETag` 304 缓存，`403/429` 限流时自动 `HEAD /releases/latest` 读取正式版标签，强制 HTTPS 与 GitHub 域白名单，零新增权限）。
 
-- **音频来源与阅读器状态**：诊断日志列表从既有「已输出」记录的 detail 显示「NovelTTS 缓存 / 合成」，不增加采集或持久化字段，复制和导出保留原始记录。HTTP 转发待机通知显示「等待新请求」，展开说明阅读器可继续播放已获取的音频；当前接口没有阅读器播放回报，不能把无请求等同于未连接、停止或正在播放缓存。通知与日志的具体边界见[动态通知](../.agents/notes/implemented/feature/2026-12-14-stateful-icon-cues-and-live-notifications.md)及[日志分级](../.agents/notes/implemented/feature/2026-12-12-diagnostics-log-verbosity-tiers.md)。
+- **诊断日志设置与分享**。设置首页和日志页共用 `MainUiState.logVerbosity`、`logDiskMiB`，由 `MainViewModel` 同步偏好与日志器。记录模式控制新事件，查看筛选只控制当次结果。基础、详细共用容量，关闭保留历史。实时复制和导出使用当前筛选结果。历史复制限本页，跨页导出前确认，导出沿用打开历史时的快照和当前筛选。剪贴板标为敏感，复制与导出经过同一旧归属明细隔离。见[日志设置与分享范围](../.agents/notes/implemented/feature/2026-12-28-log-settings-discoverability-and-capacity-label.md)。
+- **音频来源与阅读器状态**：诊断日志列表从既有「已输出」记录的 detail 显示「NovelTTS 缓存 / 合成」，不增加采集或持久化字段，复制和导出保留该事件的原始记录。HTTP 转发待机通知显示「等待新请求」，展开说明阅读器可继续播放已获取的音频；当前接口没有阅读器播放回报，不能把无请求等同于未连接、停止或正在播放缓存。通知与日志的具体边界见[动态通知](../.agents/notes/implemented/feature/2026-12-14-stateful-icon-cues-and-live-notifications.md)及[日志分级](../.agents/notes/implemented/feature/2026-12-12-diagnostics-log-verbosity-tiers.md)。
 
 ## 进程、权限与关键取舍
 

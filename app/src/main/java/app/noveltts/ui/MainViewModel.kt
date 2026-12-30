@@ -57,6 +57,8 @@ import app.noveltts.domain.RoleRule
 import app.noveltts.domain.RuleGroup
 import app.noveltts.domain.RuleSet
 import app.noveltts.domain.UnattributedPolicy
+import app.noveltts.engine.DiagnosticsLog
+import app.noveltts.engine.LogVerbosity
 import app.noveltts.service.PlaybackSession
 import java.util.concurrent.atomic.AtomicBoolean
 import app.noveltts.forward.ForwardConfig
@@ -716,6 +718,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     silenceBetweenSegmentsMs = settings.silenceBetweenSegmentsMs,
                     cacheEnabled = settings.cacheEnabled,
                     cacheMaxMb = settings.cacheMaxMb,
+                    logVerbosity = LogVerbosity.fromStorage(settings.logVerbosity),
+                    logDiskMiB = settings.logDiskMiB,
                     bgmEnabled = settings.bgmEnabled,
                     bgmStopWithForward = settings.bgmStopWithForward,
                     bgmRememberPosition = settings.bgmRememberPosition,
@@ -938,6 +942,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         setter = { settings.silenceBetweenSegmentsMs = it },
         render = { state, v -> state.copy(silenceBetweenSegmentsMs = v) },
     )
+
+    fun setLogVerbosity(mode: LogVerbosity) {
+        if (_uiState.value.logVerbosity == mode) return
+        settings.logVerbosity = mode.name
+        DiagnosticsLog.setVerbosity(mode)
+        _uiState.update { it.copy(logVerbosity = mode) }
+    }
+
+    fun setLogDiskMiB(limit: Int) {
+        settings.logDiskMiB = limit
+        DiagnosticsLog.setDiskLimitMiB(limit)
+        _uiState.update { it.copy(logDiskMiB = limit) }
+    }
 
     fun setCacheEnabled(enabled: Boolean) {
         saveBoolSetting(
@@ -1416,6 +1433,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         unattributedPolicy = UnattributedPolicy.fromStorage(settings.unattributedDialogue),
 
         edgeEndpoint = settings.edgeEndpoint,
+        logVerbosity = LogVerbosity.fromStorage(settings.logVerbosity),
+        logDiskMiB = settings.logDiskMiB,
         themeMode = ThemeMode.fromStorage(settings.themeMode),
         themeColor = app.noveltts.data.settings.ThemeColor.fromStorage(settings.themeColor),
         pureBlackDark = settings.pureBlackDark,

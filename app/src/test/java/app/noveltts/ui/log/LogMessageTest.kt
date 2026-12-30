@@ -1,14 +1,124 @@
 package app.noveltts.ui.log
 
 import app.noveltts.engine.Category
+import app.noveltts.engine.DiagnosticsLog
+import app.noveltts.engine.DiagnosticsLogger
 import app.noveltts.engine.Level
+import app.noveltts.engine.LogCursor
 import app.noveltts.engine.LogEntry
+import app.noveltts.engine.LogVerbosity
+import app.noveltts.ui.MainUiState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
 
 class LogMessageTest {
+    @get:Rule val temp = TemporaryFolder()
+
+    @Test
+    fun settingsAndIndexReflectTheSameModeWithoutResettingTheLimit() {
+        val initial = MainUiState()
+        assertEquals(LogVerbosity.BASIC, initial.logVerbosity)
+        assertEquals(2, initial.logDiskMiB)
+        assertEquals("基础记录 · 上限 2 MiB", initial.logVerbosity.settingsSummary(initial.logDiskMiB))
+        val detailed = initial.copy(logVerbosity = LogVerbosity.VERBOSE, logDiskMiB = 32)
+        assertEquals("详细记录 · 上限 32 MiB", detailed.logVerbosity.settingsSummary(detailed.logDiskMiB))
+        val basic = detailed.copy(logVerbosity = LogVerbosity.BASIC)
+        assertEquals("基础记录 · 上限 32 MiB", basic.logVerbosity.settingsSummary(basic.logDiskMiB))
+        assertTrue(basic.logVerbosity.recordingHint().contains("警告和错误"))
+        val off = basic.copy(logVerbosity = LogVerbosity.OFF)
+        assertEquals("已关闭记录 · 可查看和导出历史", off.logVerbosity.settingsSummary(off.logDiskMiB))
+        assertTrue(off.logVerbosity.recordingHint().contains("保留"))
+        assertNull(off.logVerbosity.storageHint(off.logDiskMiB))
+        assertEquals(32, off.logDiskMiB)
+        for (mode in listOf(LogVerbosity.BASIC, LogVerbosity.VERBOSE)) {
+            val hints = DiagnosticsLog.diskOptionsMiB.map { mode.storageHint(it)!! }
+            assertEquals(3, hints.distinct().size)
+            assertTrue(hints.all { it.contains("删除最早") })
+        }
+    }
+
+    @Test
+    fun shrinkingOnlyNeedsConfirmationWhenItWouldDiscardHistory() {
+        val twoMiB = 2L * 1024 * 1024
+        assertFalse(requiresLogTrimConfirmation(32, 2, twoMiB))
+        assertTrue(requiresLogTrimConfirmation(32, 2, twoMiB + 1))
+        assertFalse(requiresLogTrimConfirmation(2, 8, twoMiB + 1))
+    }
+
+    @Test
+    fun changingRecordingModePreservesOlderHistoryAndKeepsLegacyDetailsHidden() {
+        val logger = DiagnosticsLogger()
+        try {
+            logger.setVerbosity(LogVerbosity.VERBOSE)
+            logger.attachStore(temp.root)
+            logger.debug(Category.PIPELINE, "角色归属明细", "SYNTHETIC_SWITCH_27")
+            logger.setVerbosity(LogVerbosity.BASIC)
+            logger.debug(Category.UI, "ignored")
+            logger.warn(Category.UI, "warning")
+            assertEquals(listOf(Level.DEBUG, Level.WARN), logger.entries().map { it.level })
+            logger.setVerbosity(LogVerbosity.OFF)
+            logger.error(Category.UI, "ignored")
+            assertTrue(logger.entries().isEmpty())
+            val history = logger.history()
+            val page = history.selection(history.page(LogCursor()) { true }, 1) { true }
+            assertEquals(listOf(Level.WARN, Level.DEBUG), page.visible.map { it.level })
+            val copied = buildString { writeLogs(page.visible.asSequence()) }
+            val exported = buildString { writeLogs(page.export) }
+            for (text in listOf(copied, exported)) {
+                assertFalse(text.contains("SYNTHETIC_SWITCH_27"))
+                assertTrue(text.contains("旧版角色归属明细已隐藏"))
+                assertTrue(text.contains("warning"))
+            }
+        } finally {
+            logger.reset()
+        }
+    }
+
+    @Test
+    fun onlyMultiPageExportsNeedConfirmationIncludingOnTheLastPage() {
+        val dir = File(temp.root, "diagnostics").apply { mkdirs() }
+        File(dir, "diagnostics-20261201.jsonl").bufferedWriter().use { writer ->
+            repeat(500) { writer.appendLine("""{"t":$it,"l":"WARN","c":"UI","m":"row-$it"}""") }
+            writer.appendLine("""{"t":500,"l":"ERROR","c":"UI","m":"error"}""")
+            writer.appendLine("""{"t":501,"l":"DEBUG","c":"PIPELINE","m":"角色归属明细","d":"SYNTHETIC_27"}""")
+        }
+        val logger = DiagnosticsLogger()
+        try {
+            logger.attachStore(temp.root)
+            val history = logger.history()
+            val warnings = { entry: LogEntry -> entry.level == Level.WARN }
+            val single = history.selection(history.page(LogCursor(), warnings), 1, warnings)
+            assertFalse(single.spansPages)
+            assertEquals(500, single.visible.size)
+            assertEquals(single.visible, single.export.toList())
+            val matches = { entry: LogEntry -> entry.level >= Level.WARN }
+            val page = history.page(LogCursor(), matches)
+            val first = history.selection(page, 1, matches)
+            val last = history.selection(history.page(page.next!!, matches), 2, matches)
+            logger.error(Category.UI, "later")
+            assertTrue(logger.awaitWrites())
+            assertTrue(first.spansPages)
+            assertTrue(last.spansPages)
+            assertEquals(500, first.visible.size)
+            assertEquals(listOf("row-0"), last.visible.map { it.message })
+            assertEquals(first.visible + last.visible, last.export.toList())
+            assertEquals(last.export.toList(), first.export.toList())
+            val all = history.selection(history.page(LogCursor()) { true }, 1) { true }
+            assertFalse(buildString { writeLogs(all.export) }.contains("SYNTHETIC_27"))
+            val live = LogSelection(first.visible + last.visible)
+            assertFalse(live.spansPages)
+            assertEquals(live.visible, live.export.toList())
+        } finally {
+            logger.reset()
+        }
+    }
+
     @Test
     fun clipboardAndFileWriterHideLegacyDetailsAndKeepOtherRecords() {
         val old = LogEntry(1L, Level.DEBUG, Category.PIPELINE, "请求 abc 角色归属明细",

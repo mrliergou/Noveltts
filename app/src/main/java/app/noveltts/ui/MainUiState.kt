@@ -25,7 +25,9 @@ import app.noveltts.domain.RuleSet
 import app.noveltts.domain.UnattributedPolicy
 import app.noveltts.domain.VoiceId
 import app.noveltts.domain.VoicePreference
+import app.noveltts.engine.DiagnosticsLog
 import app.noveltts.engine.EngineHealthResult
+import app.noveltts.engine.LogVerbosity
 import app.noveltts.forward.ForwardConfig
 import app.noveltts.ui.settings.SettingsDetailPage
 import app.noveltts.ui.theme.ThemeMode
@@ -245,6 +247,8 @@ data class MainUiState(
     val silenceBetweenSegmentsMs: Int = SettingsStore.DEFAULT_SILENCE_MS,
     val cacheEnabled: Boolean = SettingsStore.DEFAULT_CACHE_ENABLED,
     val cacheMaxMb: Int = SettingsStore.DEFAULT_CACHE_MAX_MB,
+    val logVerbosity: LogVerbosity = LogVerbosity.DEFAULT,
+    val logDiskMiB: Int = DiagnosticsLog.DEFAULT_DISK_MIB,
     val bgmEnabled: Boolean = SettingsStore.DEFAULT_BGM_ENABLED,
     val bgmStopWithForward: Boolean = SettingsStore.DEFAULT_BGM_STOP_WITH_FORWARD,
     val bgmRememberPosition: Boolean = SettingsStore.DEFAULT_BGM_REMEMBER_POSITION,

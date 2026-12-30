@@ -30,7 +30,7 @@
 
 ## 按改动选择回归
 
-单元测试位于 `app/src/test/java/app/noveltts/`（67 个常规套件 + 1 个显式启用的本机样本评估套件），仪器探针位于 `app/src/androidTest/java/app/noveltts/rules/`：
+单元测试位于 `app/src/test/java/app/noveltts/`，仪器探针位于 `app/src/androidTest/java/app/noveltts/rules/`。
 
 | 改动领域 | 对应测试套件 |
 | --- | --- |
@@ -45,6 +45,7 @@
 | 多段合成、预取合并、调度重试与缓存 | `MultiSegmentSynthesizerTest`、`SynthesizerPrefetchAndBatchTest`、`BackendSchedulerAndRetryTest`、`AudioCacheTest` |
 | 系统 TTS 回调与 HTTP 转发 | `SynthesisCallbackPumpTest`、`OnlineSystemPrefetchTest`、`TtsLanguageProtocolTest`、`ForwardProtocolTest`、`ForwardServerTest`、`ForwardFreezeGuardTest`、真机探针 `AuditDeviceProbe` |
 | 备份恢复、身份边界、续读与日志脱敏 | `BackupManagerTest`、`RestoreTransactionTest`、`VoiceIdentityBoundaryTest`、`IdentityPreferencesTest`、`ReadingSnapshotTest`、`JsonInputTest`、`DiagnosticsLogTest` |
+| 日志设置、历史分页与分享范围 | `DiagnosticsLogVerbosityTest`、`DiagnosticsLogTest`、`LogMessageTest`、`UiStateAndNavigationTest` |
 | 页面状态、导航、主题、更新检查与 Edge | `UiStateAndNavigationTest`、`ImportConflictPresentationTest`、`ThemeTest`、`BgmVolumeTest`、`AppUpdateCheckerTest`、`EdgeGecTest`、`EdgeFramesTest` |
 
 - **本机可选样本评估**：`OnlinePackTest` 中读取本机旧包的两项用例与 `ReplacementFixtureAssessmentTest`（需设置 `NOVELTTS_FIXTURE_ASSESSMENT=1`）均带条件跳过；缺少本机 `test-fixtures/` 目录时常规单测全部自动通过。
