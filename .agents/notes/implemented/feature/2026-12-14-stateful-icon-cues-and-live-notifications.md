@@ -53,6 +53,7 @@ Status: implemented
 - **扩展并互链**：[真机交互精简、开放式模型选择与识别入口收敛](2026-12-13-ui-ergonomics-and-open-model-selection.md) — 在常驻「旁白｜默认对话」双栏上补充播放态轻量联动，并保持零新增抽屉。
 - **保持不变量**：[页面操作与播放归属](../architecture/2026-12-05-page-operations-and-playback-ownership.md) — `PlaybackAudioPolicy` 仍只归应用内朗读独占，系统 TTS 与 HTTP 转发绝不申请音频焦点或激活 `MediaSession`；`PlaybackSession` 仍按 lease 引用计数安全释放，停止与播控动作按 `sessionId` 严格隔离。
 - **转发控制**：[HTTP 转发即时启停与「阅读」导入](2026-12-14-http-forward-toggle-and-reader-import.md)维护开关、参数与导入行为，通知栏和设置入口共用实际运行状态。
+- [通知与电池管理入口提案](../../proposed/feature/2026-12-30-background-notification-and-battery-settings.md)讨论授权后如何继续管理通知类别，不改变通知内容与播控归属。
 
 ## Alternatives considered
 

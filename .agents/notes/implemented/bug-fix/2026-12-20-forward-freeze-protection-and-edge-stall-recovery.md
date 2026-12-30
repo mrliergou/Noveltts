@@ -41,6 +41,8 @@ Status: implemented
 
 [HTTP 转发弱网恢复](2026-12-25-http-edge-weak-network-recovery.md)单独讨论免账号 Edge 仍有同音色重试机会时的新连接首帧等待与断连退避。
 
+[通知与电池管理入口提案](../../proposed/feature/2026-12-30-background-notification-and-battery-settings.md)讨论用户如何查看系统设置。电池优化豁免与静音保活分别管理。
+
 - **部分重叠并翻转两条重访参数（互链）**：[锁屏深睡防挂起、含休眠计时与 Edge 连接池收敛](2026-12-19-lockscreen-suspend-wakelock-and-edge-pool.md)。保留其 `ElapsedClock`、`SynthesisWakeGuard`、`IDLE_TTL_MS = 15_000`、复用首帧 `3_500 ms` 与 `preferFreshConnection = true` 等核心机制；按该篇 `## Consequences` 明确登记的两条重访条件，翻转其中「暂不对厂商 cgroup 进程冻结扩展前台服务类型」与「`MAX_IDLE_SOCKETS = 1`」两项决定。
 - **部分重叠并互链**：[流式合成等待上限与转发队列过期处理](2026-12-16-streaming-timeouts-and-forward-queue.md)。在其统一绝对截止时间与首帧超时基础上，补充首帧后帧间停顿超时与 HTTP 整段缓冲可重试契约。
 - **部分重叠并互链**：[Edge TTS 流式解码、连接复用与规则规划缓存](../architecture/2026-12-09-edge-streaming-and-rules-ipc-cache.md)。沿用其流式 MP3 解码与连接复用架构，调整空闲槽位与帧间停顿超时参数。
