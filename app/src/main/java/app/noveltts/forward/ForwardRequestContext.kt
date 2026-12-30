@@ -9,7 +9,6 @@ import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicReference
 
 internal class ForwardRequestContext(
     timeoutMs: Long = 300_000,
@@ -20,14 +19,27 @@ internal class ForwardRequestContext(
     private val deadline = acceptedAt + timeoutMs
     fun elapsedMs(): Long = clockMs() - acceptedAt
     val deadlineNanos = TimeUnit.MILLISECONDS.toNanos(deadline)
-    private val failure = AtomicReference<ForwardHttpException?>()
-    private val handle = AtomicReference<SynthesisHandle?>()
-    private val completed = AtomicBoolean()
+    private class Result(val failure: ForwardHttpException?)
+    @Volatile private var result: Result? = null
+    private var handle: SynthesisHandle? = null
     private val started = AtomicBoolean()
+    @Volatile var responseBytes = 0L
+        private set
+    @Volatile private var flushedBytes = 0L
     @Volatile var currentStage: String = "read-request"
         private set
     var onSynthesisStart: () -> Unit = {}
-    val isFinished: Boolean get() = completed.get() || failure.get() != null
+    val isFinished: Boolean get() = result != null
+
+    fun beginResponse(total: Long) {
+        ensureActive()
+        responseBytes = total
+    }
+
+    fun recordFlush(count: Int) {
+        flushedBytes += count
+        ensureActive()
+    }
 
     fun setStage(stage: String) {
         currentStage = stage
@@ -50,23 +62,60 @@ internal class ForwardRequestContext(
     }
 
     fun attach(value: SynthesisHandle) {
-        handle.set(value)
-        if (failure.get() != null || completed.get()) handle.getAndSet(null)?.cancel()
+        synchronized(this) {
+            if (!isFinished) {
+                handle = value
+                return
+            }
+        }
+        cancelHandle(value)
     }
+    @Synchronized fun detach() { handle = null }
+
     fun beginSynthesis() { ensureActive(); if (started.compareAndSet(false, true)) onSynthesisStart() }
     fun ensureActive() {
         if (clockMs() >= deadline) cancel("请求等待或合成超时", 504, "request_timeout")
-        failure.get()?.let { throw it }
+        result?.failure?.let { throw it }
     }
     fun cancel(message: String = "调用方已断开连接", status: Int = 499, code: String = "client_disconnected") {
-        if (completed.get()) return
-        if (failure.compareAndSet(null, ForwardHttpException(status, code, message))) {
-            runCatching { handle.getAndSet(null)?.cancel() }
-            DiagnosticsLog.key(Category.ENGINE, "HTTP 请求 $id 终止",
-                "stage=$currentStage · reason=$code · status=$status · elapsed=${elapsedMs()}ms")
+        settle(ForwardHttpException(status, code, message), terminated = true)
+    }
+
+    fun fail(error: ForwardHttpException, cause: Exception? = null): ForwardHttpException {
+        settle(error, cause = cause)
+        return requireNotNull(result?.failure)
+    }
+
+    fun finish(): Boolean = settle(null)
+
+    // 只在锁内裁决结果、移交句柄。上游取消可能阻塞或同步回调。
+    private fun settle(error: ForwardHttpException?, terminated: Boolean = false, cause: Exception? = null): Boolean {
+        val failure: ForwardHttpException?
+        val pending: SynthesisHandle?
+        synchronized(this) {
+            if (result != null) return false
+            failure = if (clockMs() >= deadline) ForwardHttpException(504, "request_timeout", "请求等待或合成超时")
+                else error
+            result = Result(failure)
+            pending = handle
+            handle = null
+        }
+        if (failure == null) return true
+        val progress = if (responseBytes == 0L) "" else
+            " response-bytes-written=$flushedBytes response-bytes-total=$responseBytes"
+        val extra = if (cause != null && error === failure) " error=${cause.javaClass.simpleName}" else ""
+        val event = if (terminated || failure.code == "request_timeout") "终止" else "处理失败"
+        DiagnosticsLog.key(Category.ENGINE, "HTTP 请求 $id $event",
+            "stage=$currentStage$progress status=${failure.status} code=${failure.code}$extra elapsed=${elapsedMs()}ms")
+        pending?.let(::cancelHandle)
+        return false
+    }
+
+    private fun cancelHandle(value: SynthesisHandle) {
+        try { value.cancel() } catch (error: Exception) {
+            DiagnosticsLog.warn(Category.ENGINE, "HTTP 请求 $id 取消合成失败", error.javaClass.simpleName)
         }
     }
-    fun finish() { completed.set(true); handle.set(null) }
 }
 
 internal class ForwardRequestQueue(workers: Int = 3, capacity: Int = 9) {

@@ -46,6 +46,23 @@ class RuleWireTest {
     }
 
     @Test
+    fun clientFailuresRemainTypedWithoutChangingWorkerRepliesOrPreview() {
+        val previous = RuleRuntime.remote
+        try {
+            val timeout = RuleProcessException(RuleProcessException.Reason.TIMEOUT, "same")
+            RuleRuntime.remote = { _, preview -> if (preview) throw timeout else RuleReply(error = "same") }
+            val previewFailure = assertThrows(PipelineLimitException::class.java) {
+                RuleRuntime.preview { RuleRuntime.execute(RuleWork()) }
+            }
+            assertEquals(timeout, previewFailure)
+            val limit = assertThrows(PipelineLimitException::class.java) { RuleRuntime.execute(RuleWork()) }
+            assertEquals(PipelineLimitException::class.java, limit.javaClass)
+        } finally {
+            RuleRuntime.remote = previous
+        }
+    }
+
+    @Test
     fun unexpectedClassesAreRejected() {
         val output = ByteArrayOutputStream()
         ObjectOutputStream(output).use { it.writeObject(File("private")) }

@@ -1,6 +1,8 @@
 package app.noveltts.forward
 
 import app.noveltts.data.voicepack.VoiceDescriptor
+import app.noveltts.domain.PipelineLimitException
+import app.noveltts.domain.RuleProcessException
 import app.noveltts.engine.Category
 import app.noveltts.engine.DiagnosticsLog
 import app.noveltts.engine.api.PcmAudio
@@ -54,11 +56,11 @@ internal class TtsHttpHandler(
 ) {
 
     fun handle(input: InputStream, output: OutputStream, context: ForwardRequestContext = ForwardRequestContext(),
-        loopbackPeer: Boolean = false) {
+        loopbackPeer: Boolean = false, canRespond: () -> Boolean = { true }) {
         val requestInput = context.guardInput(input)
         context.setStage("read-request")
-        val responseProgress = ResponseWriteProgress()
         try {
+            context.ensureActive()
             val snapshot = config()
             val token = snapshot.token
             context.ensureActive()
@@ -72,19 +74,20 @@ internal class TtsHttpHandler(
             when (target.path) {
                 "/health" -> {
                     requireMethod(request.method, "GET")
-                    handleHealth(output)
+                    handleHealth(output, context)
                 }
 
                 "/voices" -> {
                     requireAuthorized(token, headers, query)
                     requireMethod(request.method, "GET")
-                    handleVoices(output)
+                    handleVoices(output, context)
                 }
 
                 "/tts" -> {
                     requireAuthorized(token, headers, query)
                     DiagnosticsLog.key(Category.ENGINE, "HTTP 请求 ${context.id} 收到合成请求", "elapsed=${context.elapsedMs()}ms")
-                    handleTts(output, request.method, requestInput, headers, query, context, responseProgress)
+                    handleTts(output, request.method, requestInput, headers, query, context)
+                    return
                 }
                 "/legado", "/legado/import" -> {
                     requireMethod(request.method, "GET")
@@ -98,25 +101,36 @@ internal class TtsHttpHandler(
                     }
                     writeResponse(output, 200, "application/json; charset=utf-8",
                         LegadoIntegration.configJson(snapshot).toByteArray(Charsets.UTF_8),
-                        listOf("Cache-Control" to "no-store"))
+                        listOf("Cache-Control" to "no-store"), context)
                 }
 
                 else -> throw ForwardHttpException(404, "not_found", "未知路径：${target.path}")
             }
-        } catch (error: ForwardHttpException) {
-            DiagnosticsLog.key(Category.ENGINE, "HTTP 请求 ${context.id} 处理失败",
-                "stage=${context.currentStage}${responseProgress.detailSuffix()} status=${error.status} code=${error.code}")
-            writeJsonError(output, error.status, error.code, error.message.orEmpty(), error.allow)
+            context.finish()
         } catch (error: Exception) {
-            DiagnosticsLog.key(Category.ENGINE, "HTTP 请求 ${context.id} 处理失败",
-                "stage=${context.currentStage}${responseProgress.detailSuffix()} error=${error.javaClass.simpleName} · ${error.message?.take(160).orEmpty()}")
-            writeJsonError(output, 500, "internal_error", "服务内部错误")
+            val candidate = when (error) {
+                is ForwardHttpException -> error
+                is RuleProcessException -> when (error.reason) {
+                    RuleProcessException.Reason.TIMEOUT -> ForwardHttpException(504, "rules_timeout", "规则处理超时")
+                    RuleProcessException.Reason.UNAVAILABLE -> ForwardHttpException(503, "rules_unavailable", "规则进程不可用")
+                    RuleProcessException.Reason.CANCELLED -> ForwardHttpException(503, "rules_cancelled", "规则请求已取消")
+                }
+                is PipelineLimitException -> ForwardHttpException(400, "rules_limit", error.message ?: "规则处理失败")
+                is java.io.IOException if context.responseBytes > 0 ->
+                    ForwardHttpException(499, "response_interrupted", "响应写出中断")
+                else -> ForwardHttpException(500, "internal_error", "服务内部错误")
+            }
+            val failure = context.fail(candidate, error.takeUnless { it is ForwardHttpException })
+            // 第一次 write 也可能只写出部分响应头。此后不能再发第二组响应头。
+            if (context.responseBytes == 0L && failure.status != 499 && failure.code != "service_stopped" && canRespond()) {
+                writeJsonError(output, failure, context)
+            }
         }
     }
 
-    private fun handleHealth(output: OutputStream) {
+    private fun handleHealth(output: OutputStream, context: ForwardRequestContext) {
         val count = backend.voices().count { it.usable }
-        writeJson(output, 200, JSONObject().put("status", "ok").put("voices", count))
+        writeJson(output, 200, JSONObject().put("status", "ok").put("voices", count), context)
     }
 
     private fun validateSource(headers: Map<String, String>, snapshot: ForwardConfig) {
@@ -131,7 +145,7 @@ internal class TtsHttpHandler(
             throw ForwardHttpException(403, "host_denied", "本机监听只接受本机 Host")
     }
 
-    private fun handleVoices(output: OutputStream) {
+    private fun handleVoices(output: OutputStream, context: ForwardRequestContext) {
         val array = JSONArray()
         for (voice in backend.voices()) {
             array.put(
@@ -144,7 +158,7 @@ internal class TtsHttpHandler(
                     .put("locale", voice.localeTag),
             )
         }
-        writeJson(output, 200, JSONObject().put("voices", array))
+        writeJson(output, 200, JSONObject().put("voices", array), context)
     }
 
     private fun handleTts(
@@ -154,7 +168,6 @@ internal class TtsHttpHandler(
         headers: Map<String, String>,
         query: Map<String, String>,
         context: ForwardRequestContext,
-        responseProgress: ResponseWriteProgress,
     ) {
         context.setStage("parse-tts-request")
         val params = when (method) {
@@ -176,20 +189,24 @@ internal class TtsHttpHandler(
             "Content-Disposition: inline; filename=\"tts.wav\"\r\nConnection: close\r\n\r\n"
         val headerBytes = header.toByteArray(Charsets.US_ASCII)
         val wavHeader = PcmAudio.wavHeader(audio.pcm.size, audio.sampleRateHz)
-        responseProgress.begin(headerBytes.size.toLong() + wavHeader.size + audio.pcm.size)
-        writeCounted(output, headerBytes, responseProgress)
-        writeCounted(output, wavHeader, responseProgress)
-        writeCounted(output, audio.pcm, responseProgress)
-        DiagnosticsLog.key(Category.ENGINE, "HTTP 请求 ${context.id} 已写出音频响应",
-            "status=200 bytes=${audio.pcm.size} elapsed=${context.elapsedMs()}ms")
+        context.beginResponse(headerBytes.size.toLong() + wavHeader.size + audio.pcm.size)
+        writeCounted(output, headerBytes, context)
+        writeCounted(output, wavHeader, context)
+        writeCounted(output, audio.pcm, context)
+        if (context.finish()) {
+            DiagnosticsLog.key(Category.ENGINE, "HTTP 请求 ${context.id} 已写出音频响应",
+                "status=200 bytes=${audio.pcm.size} elapsed=${context.elapsedMs()}ms")
+        }
     }
 
-    private fun writeCounted(output: OutputStream, bytes: ByteArray, progress: ResponseWriteProgress) {
+    private fun writeCounted(output: OutputStream, bytes: ByteArray, context: ForwardRequestContext) {
         if (bytes.isEmpty()) return
+        context.ensureActive()
         output.write(bytes, 0, bytes.size)
+        context.ensureActive()
         // Production wraps the socket in BufferedOutputStream; flush before recording so buffered bytes are not counted as sent.
         output.flush()
-        progress.record(bytes.size)
+        context.recordFlush(bytes.size)
     }
 
     private fun requireAuthorized(expected: String, headers: Map<String, String>, query: Map<String, String>) {
@@ -205,30 +222,33 @@ internal class TtsHttpHandler(
         }
     }
 
-    private fun writeJson(output: OutputStream, status: Int, payload: JSONObject) {
+    private fun writeJson(output: OutputStream, status: Int, payload: JSONObject, context: ForwardRequestContext) {
         writeResponse(
             output = output,
             status = status,
             contentType = "application/json; charset=utf-8",
             body = payload.toString().toByteArray(Charsets.UTF_8),
             extraHeaders = listOf("Cache-Control" to "no-store"),
+            context = context,
         )
     }
 
-    private fun writeJsonError(output: OutputStream, status: Int, code: String, message: String, allow: String? = null) {
-        val payload = JSONObject().put("error", code).put("message", message.take(300))
-        runCatching {
+    private fun writeJsonError(output: OutputStream, failure: ForwardHttpException, context: ForwardRequestContext) {
+        val payload = JSONObject().put("error", failure.code).put("message", failure.message.orEmpty().take(300))
+        val flushed = try {
             writeResponse(
                 output = output,
-                status = status,
+                status = failure.status,
                 contentType = "application/json; charset=utf-8",
                 body = payload.toString().toByteArray(Charsets.UTF_8),
                 extraHeaders = listOfNotNull(
                     "Cache-Control" to "no-store",
-                    allow?.let { "Allow" to it },
+                    failure.allow?.let { "Allow" to it },
                 ),
             )
-        }
+            true
+        } catch (_: java.io.IOException) { false }
+        DiagnosticsLog.key(Category.ENGINE, "HTTP 请求 ${context.id} 错误响应写回", "flushed=$flushed")
     }
 
     private fun writeResponse(
@@ -237,6 +257,7 @@ internal class TtsHttpHandler(
         contentType: String,
         body: ByteArray,
         extraHeaders: List<Pair<String, String>> = emptyList(),
+        context: ForwardRequestContext? = null,
     ) {
         val header = buildString {
             append("HTTP/1.1 ").append(status).append(' ').append(reasonPhrase(status)).append("\r\n")
@@ -248,28 +269,11 @@ internal class TtsHttpHandler(
             append("Connection: close\r\n")
             append("\r\n")
         }
-        output.write(header.toByteArray(Charsets.US_ASCII))
+        val bytes = header.toByteArray(Charsets.US_ASCII)
+        context?.beginResponse(bytes.size.toLong() + body.size)
+        output.write(bytes)
         if (body.isNotEmpty()) output.write(body)
         output.flush()
-    }
-
-    private class ResponseWriteProgress {
-        var writtenBytes: Long = 0L
-            private set
-        var totalBytes: Long = 0L
-            private set
-
-        fun begin(total: Long) {
-            writtenBytes = 0L
-            totalBytes = total
-        }
-
-        fun record(bytes: Int) {
-            writtenBytes += bytes
-        }
-
-        fun detailSuffix(): String = if (totalBytes == 0L) "" else
-            " response-bytes-written=$writtenBytes response-bytes-total=$totalBytes"
     }
 
     private fun reasonPhrase(status: Int): String = when (status) {

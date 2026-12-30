@@ -59,6 +59,37 @@ class EdgeFramesTest {
         assertEquals(0L, fresh.remainingMs(sent + 300_000_000_000L))
     }
 
+    @Test fun shortFreshWindowKeepsSlowSuccessesAndOnlySavesTimeOnSilentAttempts() {
+        // 时间从发出 SSML 算起，连接重置先于时限时不计任何节省。
+        fun replay(short: Boolean, firstMs: Long?, resetMs: Long?): Pair<Long, Int> {
+            val limit = EdgeFirstFrame(false, 0, short)
+            val elapsed = minOf(firstMs ?: Long.MAX_VALUE, resetMs ?: Long.MAX_VALUE, limit.limitMs)
+            if (firstMs == elapsed && limit.remainingMs(elapsed * 1_000_000) > 0) return elapsed to 1
+            // 相同的退避及末次重试序列，最后一次允许慢首帧。
+            val last = EdgeFirstFrame(false, 0)
+            assertTrue(last.remainingMs(9_999_000_000) > 0)
+            return (elapsed + 250 + 9_999) to 2
+        }
+        for (normal in listOf(3_658L, 4_879L, 5_999L)) {
+            assertEquals(normal to 1, replay(true, normal, null))
+            assertEquals(replay(false, normal, null), replay(true, normal, null))
+        }
+        for (reset in listOf(1L, 2_670L, 5_999L)) {
+            assertEquals(replay(false, null, reset), replay(true, null, reset))
+        }
+        assertEquals(16_249L to 2, replay(true, null, null))
+        assertEquals(20_249L to 2, replay(false, null, null))
+        // 超过候选上限的成功样本存在重发风险，不能把 4 秒当作实测加速。
+        assertEquals(1, replay(false, 6_001, null).second)
+        assertEquals(2, replay(true, 6_001, null).second)
+        for (policy in listOf(EdgeFirstFrame(true, 0), EdgeFirstFrame(false, 0, true), EdgeFirstFrame(false, 0))) {
+            val cutoff = policy.limitMs * 1_000_000
+            assertEquals(1L, policy.remainingMs(cutoff - 1))
+            assertEquals(0L, policy.remainingMs(cutoff))
+            assertEquals(0L, policy.remainingMs(cutoff + 1))
+        }
+    }
+
     private fun frame(header: String, payload: ByteArray): ByteArray {
         val headerBytes = header.toByteArray(Charsets.ISO_8859_1)
         val length = headerBytes.size

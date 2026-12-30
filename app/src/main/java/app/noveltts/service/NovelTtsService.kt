@@ -335,6 +335,7 @@ class NovelTtsService : TextToSpeechService() {
         try {
             session.attach(synthesizer.synthesize(plan.segments, rate, pitch, volume,
                 session, options = config.options, requestId = requestId,
+                systemTts = true,
                 onProgress = { index, _, _ ->
                     plan.segments.getOrNull(index)?.let { lease.update(systemNotification(it)) }
                 },

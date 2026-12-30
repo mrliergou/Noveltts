@@ -117,17 +117,17 @@ Invoke-WebRequest -Uri 'http://127.0.0.1:8080/tts?text=%E4%BD%A0%E5%A5%BD' -Head
 
 | 状态码 | 含义 |
 | --- | --- |
-| 400 | 参数非法、JSON 格式或结构不合法、音色不存在或不可用（`unknown_voice`）、不支持的 `format` |
+| 400 | 参数非法、JSON 格式或结构不合法、音色不存在或不可用（`unknown_voice`）、不支持的 `format`、规则输入或展开超限（`rules_limit`） |
 | 401 | 令牌缺失或错误（`unauthorized`） |
 | 403 | 请求含 Origin（`browser_origin_denied`），或本机监听收到非本机 Host（`host_denied`）；Host 格式错误返回 400 `invalid_host` |
 | 404 | 路径不存在 |
 | 405 | 方法不支持；响应带 `Allow` 头 |
 | 411 | 请求体缺少长度信息 |
 | 413 | 请求体超过 4 MB，或合成结果超过资源上限 |
-| 503 | 连接队列已满，或合成后端繁忙 |
-| 504 | 请求超过截止时间 |
+| 503 | 连接队列已满、合成后端繁忙、规则进程不可用（`rules_unavailable`）或规则任务被取消（`rules_cancelled`） |
+| 504 | 请求超过总截止时间（`request_timeout`）、规则排队或执行超时（`rules_timeout`）、剩余时间不足以完成重试退避（`retry_budget_exhausted`） |
 
-超时发生在阻塞的读写过程中时，连接可能被直接断开而没有响应体。
+从接入连接起计算请求总时限，排队、规划、合成、退避和写回共享同一预算。已经断连、服务停止或读写阻塞时，连接可能直接关闭。开始写出 WAV 响应后，发生中断也不会再追加 JSON 或另一组响应头。客户端应核对 `Content-Length`，丢弃不完整的音频。服务端记录的写出结果只表示本地刷新状态。
 
 语音包里声明但后端不支持的音色（例如 `xfpeiyin`、`bdetts` 等尚未接入的引擎音色）请求时会返回 400 `unknown_voice`。
 

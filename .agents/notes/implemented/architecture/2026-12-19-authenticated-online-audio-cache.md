@@ -41,7 +41,7 @@ Status: implemented
 
 ### 4. 并发去重效果与存储生命周期
 
-- **HTTP 重复请求去重路径**：`ForwardRequestQueue` 并发接收来自阅读器的重复请求后进入 `MultiSegmentSynthesizer` 单线程执行器 `noveltts-plan` 串行排队；第一条请求完成合成并落盘 `AudioCache` 后，紧随其后的第二条相同请求在 `cachedFor` 命中本地 PCM，零额外上游请求完成响应。
+- **HTTP 重复请求去重路径**。同配置下已具备完整缓存的短请求可在 HTTP 入口的预取线程先读，按批次获取租约并再次核对账号。部分命中或前一请求仍在合成时，仍在 `noveltts-plan` 串行复查缓存。前一请求成功落盘后，下一请求即可复用，不额外启动付费调用。权限变化、失败未落盘和跨入口同时未命中不能保证去重。详见 [I-025](../bug-fix/2026-12-29-i025-staged-playback-recovery.md)。
 - **隐私与清理**：所有缓存文件存放在应用私有目录 `cacheDir/audiocache/`（不透明 SHA-256 文件名、不纳入备份），受 `cacheMaxMb` LRU 自动淘汰，可通过设置页「音频缓存」开关关闭或「清理缓存」一键清空。
 
 ## Existing decisions

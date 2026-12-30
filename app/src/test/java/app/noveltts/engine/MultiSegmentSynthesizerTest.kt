@@ -370,6 +370,180 @@ class MultiSegmentSynthesizerTest {
     }
 
     @Test
+    fun httpReadyCacheCanFinishDuringUnrelatedStallWithoutStartingAnotherProvider() {
+        val dir = temp.newFolder()
+        val calls = CopyOnWriteArrayList<String>()
+        val pending = LinkedBlockingQueue<SynthesisListener>()
+        fun sound(listener: SynthesisListener, value: Int) {
+            listener.onStart(24_000, 2, 1)
+            listener.onAudio(byteArrayOf(value.toByte(), 0), 0, 2)
+            listener.onComplete()
+        }
+        val synth = MultiSegmentSynthesizer(spoolDir = temp.newFolder(), cacheDir = dir,
+            silenceBetweenSegmentsMs = 1, engineCall = { _, request, listener ->
+                calls += request.text
+                if (request.text == "slow") pending.put(listener) else sound(listener, calls.size)
+                object : SynthesisHandle { override fun cancel() {} }
+            })
+        fun submit(vararg texts: String, rate: Float = 1f): Recorder = Recorder().also { out ->
+            synth.synthesize(texts.map { PlannedSegment(PipelineSegment(it, false, primary.systemName), primary) },
+                rate, 1f, 1f, out, incrementalDelivery = false, allowHttpCacheBypass = true,
+                requestDeadlineNanos = ElapsedClock.nanos() + TimeUnit.SECONDS.toNanos(10))
+        }
+        try {
+            val prefix = "prefix0123456789"
+            val ready = prefix + "A"
+            val different = prefix + "B"
+            val seed = submit(ready, "end")
+            assertTrue(seed.done.await(3, TimeUnit.SECONDS))
+            val slow = submit("slow")
+            val held = pending.poll(3, TimeUnit.SECONDS)!!
+            val follow = submit("slow")
+            val partial = submit(ready, different)
+            val otherRate = submit(ready, rate = 1.5f)
+            val cached = submit(ready, "end")
+            assertTrue("fully cached request queued behind upstream", cached.done.await(1, TimeUnit.SECONDS))
+            assertArrayEquals(seed.pcm.toByteArray(), cached.pcm.toByteArray())
+            assertEquals(52, cached.pcm.size())
+            assertFalse(slow.done.await(1, TimeUnit.MILLISECONDS))
+            assertEquals(0, partial.pcm.size())
+            assertEquals(0, otherRate.pcm.size())
+            assertEquals(listOf(ready, "end", "slow"), calls.toList())
+            sound(held, 3)
+            for (result in listOf(slow, follow, partial, otherRate)) {
+                assertTrue(result.done.await(3, TimeUnit.SECONDS))
+                assertEquals(0, result.error)
+            }
+            assertArrayEquals(slow.pcm.toByteArray(), follow.pcm.toByteArray())
+            assertEquals(4, partial.pcm.toByteArray()[50].toInt())
+            assertEquals(5, otherRate.pcm.toByteArray().first().toInt())
+            assertEquals(listOf(ready, "end", "slow", different, ready), calls.toList())
+            assertTrue(dir.listFiles().orEmpty().none { app.noveltts.data.cache.ActiveAudioFiles.isProtected(it) })
+        } finally { synth.shutdown() }
+    }
+
+    @Test
+    fun httpCacheCancellationAndRevocationReleaseAllLeasesAndNeverResubmit() {
+        val dir = temp.newFolder()
+        val valid = AtomicBoolean(true)
+        val paid = primary.copy(connection = OnlineConnection(origin = "https://example.invalid", auth = "bearer",
+            path = "/tts", method = "POST", fields = emptyMap(), format = "pcm", model = "test", bodyEncoding = "json"))
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val reading = CountDownLatch(1)
+        val calls = AtomicInteger()
+        val synth = MultiSegmentSynthesizer(spoolDir = temp.newFolder(), cacheDir = dir, silenceBetweenSegmentsMs = 0,
+            accountCheck = { valid.get() }, engineCall = { _, request, listener ->
+                calls.incrementAndGet()
+                if (request.text == "slow") started.countDown() else {
+                    listener.onStart(24_000, 2, 1)
+                    listener.onAudio(byteArrayOf(1, 0), 0, 2)
+                    listener.onComplete()
+                }
+                object : SynthesisHandle { override fun cancel() {} }
+            })
+        fun submit(out: Recorder, vararg texts: String, progress: SegmentProgressListener? = null) =
+            synth.synthesize(texts.map { PlannedSegment(PipelineSegment(it, false, paid.systemName), paid) },
+                1f, 1f, 1f, out, onProgress = progress, incrementalDelivery = false,
+                allowHttpCacheBypass = true, requestDeadlineNanos = ElapsedClock.nanos() + TimeUnit.SECONDS.toNanos(15))
+        try {
+            val seed = Recorder()
+            submit(seed, "left", "right")
+            assertTrue(seed.done.await(3, TimeUnit.SECONDS))
+            val head = submit(Recorder(), "slow")
+            assertTrue(started.await(3, TimeUnit.SECONDS))
+            val cancelled = Recorder()
+            val hit = submit(cancelled, "left", "right") { _, _, _ ->
+                reading.countDown()
+                release.await(3, TimeUnit.SECONDS)
+            }
+            assertTrue(reading.await(3, TimeUnit.SECONDS))
+            assertEquals(2, dir.listFiles().orEmpty().count { app.noveltts.data.cache.ActiveAudioFiles.isProtected(it) })
+            hit.cancel()
+            release.countDown()
+            val revoked = Recorder()
+            submit(revoked, "left", "right") { _, _, _ -> valid.set(false) }
+            assertTrue(revoked.done.await(3, TimeUnit.SECONDS))
+            assertEquals(401, revoked.error)
+            assertEquals(0, revoked.pcm.size())
+            valid.set(true)
+            val retry = Recorder()
+            submit(retry, "right")
+            assertTrue(retry.done.await(3, TimeUnit.SECONDS))
+            assertEquals(0, retry.error)
+            assertEquals(0, cancelled.starts.get())
+            assertEquals(0, cancelled.pcm.size())
+            assertEquals(0, cancelled.completions.get())
+            assertEquals(3, calls.get())
+            assertTrue(dir.listFiles().orEmpty().none { app.noveltts.data.cache.ActiveAudioFiles.isProtected(it) })
+            head.cancel()
+        } finally {
+            release.countDown()
+            synth.shutdown()
+        }
+    }
+
+    @Test
+    fun systemEdgeRetriesOnlyShortenEligibleFreshWaitBeforeAudio() {
+        val calls = CopyOnWriteArrayList<SynthesisRequest>()
+        val synth = MultiSegmentSynthesizer(spoolDir = temp.newFolder(), retryPolicy = RetryPolicy(2),
+            engineCall = { _, request, listener ->
+                calls += request
+                if (request.attemptNumber == 1) listener.onError(SynthesisError.NETWORK_FAILED, "reset")
+                else {
+                    listener.onStart(24_000, 2, 1)
+                    listener.onAudio(byteArrayOf(1, 0), 0, 2)
+                    listener.onComplete()
+                }
+                object : SynthesisHandle { override fun cancel() {} }
+            })
+        fun run(voice: VoiceDescriptor, system: Boolean): List<Boolean> {
+            calls.clear()
+            val out = Recorder()
+            synth.synthesize(listOf(PlannedSegment(PipelineSegment("test", false, voice.systemName), voice)),
+                1f, 1f, 1f, out, systemTts = system)
+            assertTrue(out.done.await(3, TimeUnit.SECONDS))
+            if (voice.requiresAccount) {
+                assertEquals(SynthesisError.NETWORK_FAILED, out.error)
+            } else {
+                assertEquals(listOf(1, 2), calls.map { it.attemptNumber })
+                assertEquals(listOf(false, true), calls.map { it.preferFreshConnection })
+                assertArrayEquals(byteArrayOf(1, 0), out.pcm.toByteArray())
+            }
+            return calls.map { it.shortEdgeFirstFrame }
+        }
+        try {
+            assertEquals(listOf(true, false), run(edgeVoice(), true))
+            assertEquals(listOf(false, false), run(edgeVoice(), false))
+            assertEquals(listOf(false, false), run(primary, true))
+            val account = OnlineConnection(origin = "https://example.invalid", auth = "bearer",
+                path = "/tts", method = "POST", fields = emptyMap(), format = "pcm", model = "test", bodyEncoding = "json")
+            assertEquals(listOf(false), run(edgeVoice().copy(connection = account), true))
+        } finally { synth.shutdown() }
+    }
+
+    @Test
+    fun httpDoesNotWaitForImpossibleBackoffOrStartAnotherAttempt() {
+        val calls = AtomicInteger()
+        val synth = MultiSegmentSynthesizer(spoolDir = temp.newFolder(), retryPolicy = RetryPolicy(2),
+            engineCall = { _, _, listener ->
+                calls.incrementAndGet()
+                listener.onError(SynthesisError.NETWORK_FAILED, "reset")
+                object : SynthesisHandle { override fun cancel() {} }
+            })
+        try {
+            val out = Recorder()
+            val edge = edgeVoice()
+            synth.synthesize(listOf(PlannedSegment(PipelineSegment("test", false, edge.systemName), edge)),
+                1f, 1f, 1f, out, incrementalDelivery = false,
+                requestDeadlineNanos = ElapsedClock.nanos() + TimeUnit.MILLISECONDS.toNanos(240))
+            assertTrue(out.done.await(3, TimeUnit.SECONDS))
+            assertEquals(SynthesisError.RETRY_BUDGET_EXHAUSTED, out.error)
+            assertEquals(1, calls.get())
+        } finally { synth.shutdown() }
+    }
+
+    @Test
     fun expiredQueueEntryAndRetryDoNotRestartHttpBudget() {
         val calls = CopyOnWriteArrayList<String>()
         val pending = LinkedBlockingQueue<SynthesisListener>()

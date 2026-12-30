@@ -1,10 +1,21 @@
 package app.noveltts.forward
 
 import app.noveltts.data.voicepack.VoiceDescriptor
+import app.noveltts.domain.PipelineLimitException
+import app.noveltts.domain.PipelineSegment
+import app.noveltts.domain.RuleProcessException
+import app.noveltts.engine.MultiSegmentSynthesizer
+import app.noveltts.engine.PlannedSegment
 import app.noveltts.engine.api.PcmAudio
+import app.noveltts.engine.api.SynthesisHandle
+import app.noveltts.engine.api.SynthesisListener
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.net.URI
+import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -15,6 +26,7 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 /**
  * HTTP 转发服务的纯逻辑与请求处理测试。
@@ -359,6 +371,118 @@ class ForwardServerTest {
         assertEquals(405, response.status)
         assertEquals("GET", response.headers["allow"])
         assertEquals("method_not_allowed", response.json().getString("error"))
+    }
+
+    @Test
+    fun cachedHttpWavAndNextSentenceSurviveAnotherRequestsCancellation() {
+        val temp = TemporaryFolder().apply { create() }
+        val worker = Executors.newSingleThreadExecutor()
+        val calls = AtomicInteger()
+        val blocked = LinkedBlockingQueue<SynthesisListener>()
+        val voices = listOf(sampleVoice())
+        val synth = MultiSegmentSynthesizer(spoolDir = temp.newFolder(), cacheDir = temp.newFolder(),
+            engineCall = { _, req, listener ->
+                val sequence = calls.incrementAndGet()
+                if (req.text == "slow") blocked.put(listener) else {
+                    listener.onStart(24_000, 2, 1)
+                    listener.onAudio(byteArrayOf(sequence.toByte(), 0), 0, 2)
+                    listener.onComplete()
+                }
+                object : SynthesisHandle { override fun cancel() = Unit }
+            })
+        val backend = object : ForwardSynthesisBackend {
+            override fun voices() = voices
+            override fun synthesize(voiceId: String?, text: String, rate: Float, pitch: Float, volume: Float,
+                context: ForwardRequestContext): ForwardAudio {
+                val voice = voices.single()
+                val segment = PlannedSegment(PipelineSegment(text, false, voice.systemName), voice)
+                val collector = ForwardPcmCollector(context = context)
+                context.attach(synth.synthesize(listOf(segment), rate, pitch, volume, collector,
+                    requestId = context.id, requestDeadlineNanos = context.deadlineNanos,
+                    incrementalDelivery = false, allowHttpCacheBypass = true))
+                return collector.await(context).also { context.detach() }
+            }
+        }
+        val handler = TtsHttpHandler(backend) { ForwardConfig() }
+        fun read(text: String, ctx: ForwardRequestContext = ForwardRequestContext(3_000)): ByteArray {
+            val stream = ByteArrayOutputStream()
+            handler.handle("GET /tts?text=$text HTTP/1.1\r\n\r\n".byteInputStream(), stream, ctx)
+            return stream.toByteArray()
+        }
+        val slow = ForwardRequestContext(10_000)
+        try {
+            val first = parseResponse(read("first"))
+            assertEquals(200, first.status)
+            val interrupted = worker.submit<ByteArray> { read("slow", slow) }
+            val upstream = blocked.poll(3, TimeUnit.SECONDS)!!
+            val cached = parseResponse(read("first"))
+            assertEquals(200, cached.status)
+            assertEquals("audio/wav", cached.headers["content-type"])
+            assertEquals(cached.body.size.toString(), cached.headers["content-length"])
+            assertTrue(first.body.contentEquals(cached.body))
+            assertFalse(interrupted.isDone)
+            slow.cancel()
+            upstream.onAudio(byteArrayOf(9, 0), 0, 2)
+            upstream.onComplete()
+            assertEquals(0, interrupted.get(3, TimeUnit.SECONDS).size)
+            val next = parseResponse(read("next"))
+            assertEquals(200, next.status)
+            assertEquals(3, next.body[44].toInt())
+            assertEquals(3, calls.get())
+        } finally {
+            slow.cancel()
+            worker.shutdownNow()
+            synth.shutdown()
+            temp.delete()
+        }
+    }
+
+    @Test
+    fun earlyCacheResponseCannotReorderDialogueOrCrossConfigurationChanges() {
+        val order = ForwardDialogueOrder<String>()
+        val published = mutableListOf<String>()
+        val slow = order.begin("book")
+        assertFalse(slow.allowBypass)
+        val hit = order.begin("book")
+        assertTrue(hit.allowBypass)
+        val newest = order.begin("book")
+        order.complete(newest) { published.add("newest") }
+        order.complete(hit) { published.add("hit") }
+        assertTrue(published.isEmpty())
+        order.complete(slow) { published.add("slow") }
+        assertEquals(listOf("newest"), published)
+        val failed = order.begin("book")
+        val following = order.begin("book")
+        order.complete(following) { published.add("after failure") }
+        val changed = order.begin("other")
+        assertFalse(changed.allowBypass)
+        order.complete(failed, null)
+        assertEquals(listOf("newest", "after failure"), published)
+        order.complete(changed, null)
+        val discovery = order.begin(null)
+        val normal = order.begin("book")
+        assertFalse(discovery.allowBypass)
+        assertFalse(normal.allowBypass)
+        order.complete(discovery, null)
+        order.complete(normal, null)
+    }
+
+    @Test
+    fun rulesFailureTypeDeterminesStatusRegardlessOfLocalizedText() {
+        for ((failure, status, code) in listOf(
+            Triple(PipelineLimitException("same"), 400, "rules_limit"),
+            Triple(RuleProcessException(RuleProcessException.Reason.TIMEOUT, "same"), 504, "rules_timeout"),
+            Triple(RuleProcessException(RuleProcessException.Reason.UNAVAILABLE, "same"), 503, "rules_unavailable"),
+            Triple(RuleProcessException(RuleProcessException.Reason.CANCELLED, "same"), 503, "rules_cancelled"),
+        )) {
+            val backend = object : ForwardSynthesisBackend by FakeBackend() {
+                override fun synthesize(voiceId: String?, text: String, rate: Float, pitch: Float, volume: Float,
+                    context: ForwardRequestContext): ForwardAudio = throw failure
+            }
+            val response = request("GET", "/tts?text=hi", backend = backend)
+            assertEquals(status, response.status)
+            assertEquals(code, response.json().getString("error"))
+        }
     }
 
     @Test

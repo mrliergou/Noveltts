@@ -2,7 +2,7 @@ package app.noveltts.domain
 
 import java.util.concurrent.ConcurrentHashMap
 
-class PipelineLimitException(message: String) : IllegalArgumentException(message)
+open class PipelineLimitException(message: String) : IllegalArgumentException(message)
 
 /** Pre-filtered and lazily compiled replacement cache shared across requests within the :rules worker. */
 internal class CompiledReplacements(

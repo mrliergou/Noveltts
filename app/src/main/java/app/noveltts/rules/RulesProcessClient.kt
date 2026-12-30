@@ -3,6 +3,7 @@ package app.noveltts.rules
 import android.content.*
 import android.os.*
 import app.noveltts.domain.*
+import app.noveltts.domain.RuleProcessException.Reason
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
@@ -48,13 +49,19 @@ internal class RulesProcessClient(context: Context) {
         val generation = if (coalescible) latestPreview.incrementAndGet() else 0
         val timeoutMs = if (preview) 2_000L else 10_000L
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
-        if (!gate.tryLock(timeoutMs, TimeUnit.MILLISECONDS)) throw PipelineLimitException("规则队列等待超时，请稍后重试")
+        val acquired = try { gate.tryLock(timeoutMs, TimeUnit.MILLISECONDS) }
+        catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw RuleProcessException(Reason.CANCELLED, "规则请求已取消")
+        }
+        if (!acquired) throw RuleProcessException(Reason.TIMEOUT, "规则队列等待超时，请稍后重试")
         return try {
             if (coalescible && generation != latestPreview.get()) throw PipelineLimitException("预览已被更新请求替代")
             callbackHandler.removeCallbacks(idleUnbind)
             var forceFullReplacements = false
             var lastReply: RuleReply? = null
             for (attempt in 0 until 2) {
+                if (deadline - System.nanoTime() <= 0) throw timeout(preview)
                 val reused = activeConnection?.isAlive() == true
                 val connection = ensureConnection(deadline, preview)
                 val canCache = work.validation == null && work.replacements.isNotEmpty()
@@ -98,7 +105,7 @@ internal class RulesProcessClient(context: Context) {
                 lastReply = reply
                 break
             }
-            lastReply ?: throw PipelineLimitException("规则进程已断开")
+            lastReply ?: throw RuleProcessException(Reason.UNAVAILABLE, "规则进程已断开")
         } finally {
             if (activeConnection != null) callbackHandler.postDelayed(idleUnbind, IDLE_UNBIND_MS)
             gate.unlock()
@@ -110,8 +117,12 @@ internal class RulesProcessClient(context: Context) {
         if (current != null && current.isAlive()) return current
         releaseConnection(killWorker = false)
         val connection = WorkerConnection(callbacks.looper)
-        val bound = app.bindService(Intent(app, RulesProcessService::class.java), connection.serviceConnection, Context.BIND_AUTO_CREATE)
-        check(bound) { "规则进程启动失败" }
+        val bound = try {
+            app.bindService(Intent(app, RulesProcessService::class.java), connection.serviceConnection, Context.BIND_AUTO_CREATE)
+        } catch (_: SecurityException) {
+            throw RuleProcessException(Reason.UNAVAILABLE, "规则进程无法绑定")
+        }
+        if (!bound) throw RuleProcessException(Reason.UNAVAILABLE, "规则进程启动失败")
         connection.bound = true
         activeConnection = connection
         try {
@@ -148,6 +159,7 @@ internal class RulesProcessClient(context: Context) {
             input.outputStream().use { RuleWire.write(it, work) }
             inputFd = ParcelFileDescriptor.open(input, ParcelFileDescriptor.MODE_READ_ONLY)
             outputFd = ParcelFileDescriptor.open(output, ParcelFileDescriptor.MODE_WRITE_ONLY or ParcelFileDescriptor.MODE_TRUNCATE)
+            if (deadline - System.nanoTime() <= 0) throw timeout(preview)
             try {
                 requireNotNull(connection.endpoint.get()).send(Message.obtain(null, 2).apply {
                     replyTo = connection.replyMessenger
@@ -156,26 +168,26 @@ internal class RulesProcessClient(context: Context) {
             } catch (_: Exception) {
                 releaseConnection(killWorker = false)
                 if (allowRetryOnDead) return null
-                throw PipelineLimitException("规则进程连接失败")
+                throw RuleProcessException(Reason.UNAVAILABLE, "规则进程连接失败")
             }
             val remaining = deadline - System.nanoTime()
             if (remaining <= 0 || !done.await(remaining, TimeUnit.NANOSECONDS)) {
                 terminateWorker = true
-                throw PipelineLimitException(if (preview) "规则预览超时（2 秒），请简化正则后重试" else "规则规划超时（10 秒），请简化正则后重试")
+                throw timeout(preview)
             }
             val failure = failed.get()
             if (failure != null) {
                 val workerDead = connection.dead.get()
                 releaseConnection(killWorker = !workerDead)
                 if (workerDead && allowRetryOnDead) return null
-                throw PipelineLimitException(failure)
+                throw RuleProcessException(Reason.UNAVAILABLE, failure)
             }
             require(output.length() <= RuleWire.MAX_BYTES) { "规则结果超过传输预算" }
             return output.inputStream().use { RuleWire.read(it) as RuleReply }
         } catch (error: InterruptedException) {
             terminateWorker = true
             Thread.currentThread().interrupt()
-            throw PipelineLimitException("规则请求已取消")
+            throw RuleProcessException(Reason.CANCELLED, "规则请求已取消")
         } finally {
             connection.inFlight.compareAndSet(inFlight, null)
             if (terminateWorker) releaseConnection(killWorker = true)
@@ -184,16 +196,19 @@ internal class RulesProcessClient(context: Context) {
         }
     }
 
+    private fun timeout(preview: Boolean) = RuleProcessException(Reason.TIMEOUT,
+        if (preview) "规则预览超时（2 秒），请简化正则后重试" else "规则规划超时（10 秒），请简化正则后重试")
+
     private fun awaitLatch(latch: CountDownLatch, failed: AtomicReference<String?>, deadline: Long, preview: Boolean) {
         try {
             val remaining = deadline - System.nanoTime()
             if (remaining <= 0 || !latch.await(remaining, TimeUnit.NANOSECONDS)) {
-                throw PipelineLimitException(if (preview) "规则预览超时（2 秒），请简化正则后重试" else "规则规划超时（10 秒），请简化正则后重试")
+                throw timeout(preview)
             }
-            failed.get()?.let { throw PipelineLimitException(it) }
+            failed.get()?.let { throw RuleProcessException(Reason.UNAVAILABLE, it) }
         } catch (error: InterruptedException) {
             Thread.currentThread().interrupt()
-            throw PipelineLimitException("规则请求已取消")
+            throw RuleProcessException(Reason.CANCELLED, "规则请求已取消")
         }
     }
 

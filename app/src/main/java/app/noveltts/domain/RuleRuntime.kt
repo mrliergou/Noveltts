@@ -2,6 +2,11 @@ package app.noveltts.domain
 
 import java.io.Serializable
 
+/** 仅由调用端产生，不改变 RuleReply 的序列化格式及预览的异常契约。 */
+internal class RuleProcessException(val reason: Reason, message: String) : PipelineLimitException(message) {
+    enum class Reason { TIMEOUT, UNAVAILABLE, CANCELLED }
+}
+
 internal data class RuleWork(
     val text: String = "", val builtIn: BuiltInRoleSettings = BuiltInRoleSettings(),
     val roles: List<RoleRule> = emptyList(), val replacements: List<ReplacementRule> = emptyList(),

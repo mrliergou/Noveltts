@@ -2,8 +2,14 @@ package app.noveltts.forward
 
 import android.content.Context
 import app.noveltts.data.settings.SettingsStore
+import app.noveltts.data.settings.SynthesisSettings
 import app.noveltts.data.voicepack.VoiceDescriptor
+import app.noveltts.data.voicepack.VoicePackEvents
+import app.noveltts.domain.DialogueSessionMemory
+import app.noveltts.domain.ReplacementRule
+import app.noveltts.domain.RuleSet
 import app.noveltts.domain.SynthesisPlanBuilder
+import app.noveltts.domain.UnattributedPolicy
 import app.noveltts.engine.Category
 import app.noveltts.engine.DiagnosticsLog
 import app.noveltts.engine.ElapsedClock
@@ -208,10 +214,15 @@ class ForwardServer(
                     return
                 }
                 if (!pool.execute { try { serve(client, handler, context) } finally { deadline.cancel(false) } }) {
-                    DiagnosticsLog.key(Category.ENGINE, "HTTP 请求 ${context.id} 排队失败", "status=503")
-                    runCatching { client.getOutputStream().write("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nRetry-After: 1\r\nConnection: close\r\n\r\n".toByteArray()) }
+                    val failure = context.fail(ForwardHttpException(503, "queue_full", "转发请求队列已满"))
+                    if (failure.code == "queue_full" && !client.isClosed) {
+                        try {
+                            client.getOutputStream().write("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nRetry-After: 1\r\nConnection: close\r\n\r\n".toByteArray())
+                        } catch (error: IOException) {
+                            DiagnosticsLog.key(Category.ENGINE, "HTTP 请求 ${context.id} 错误响应写回", "flushed=false")
+                        }
+                    }
                     clients.remove(client)
-                    context.finish()
                     client.close()
                     deadline.cancel(false)
                 }
@@ -241,7 +252,7 @@ class ForwardServer(
                 }, "noveltts-http-disconnect").apply { isDaemon = true; start() }
             }
             handler.handle(input, BufferedOutputStream(client.getOutputStream()), context,
-                loopbackPeer = client.inetAddress.isLoopbackAddress)
+                loopbackPeer = client.inetAddress.isLoopbackAddress, canRespond = { !client.isClosed })
         } catch (error: Exception) {
             if (error !is SocketTimeoutException) DiagnosticsLog.warn(Category.ENGINE,
                 "HTTP 请求 ${context.id} 连接结束", error.javaClass.simpleName)
@@ -270,6 +281,31 @@ internal fun watchForwardConnection(input: InputStream, context: ForwardRequestC
     }
 }
 
+/** 缓存可以先返回，继承状态按计划提交顺序生效。每个在途请求只保留其后最近一次成功的完整状态。 */
+internal class ForwardDialogueOrder<S : Any> {
+    class Ticket<S>(val scope: S?, val allowBypass: Boolean) {
+        var following: (() -> Unit)? = null
+    }
+    private val pending = mutableListOf<Ticket<S>>()
+
+    @Synchronized fun begin(scope: S?): Ticket<S> {
+        val allow = scope != null && pending.isNotEmpty() && pending.all { it.scope == scope }
+        return Ticket(scope, allow).also { pending.add(it) }
+    }
+
+    @Synchronized fun complete(ticket: Ticket<S>, commit: (() -> Unit)?) {
+        val index = pending.indexOf(ticket)
+        pending.removeAt(index)
+        val latest = ticket.following ?: commit ?: return
+        if (index == 0) latest() else pending[index - 1].following = latest
+    }
+}
+
+private data class ForwardPlanScope(
+    val settings: SynthesisSettings, val bookId: String?, val bookRevision: String?,
+    val rolesDigest: String, val replacements: RuleSet<ReplacementRule>, val voiceRevision: Long,
+)
+
 /** Same rules, segmentation, retries and cache as system/app synthesis, without local playback. */
 internal class EngineForwardBackend(
     context: Context,
@@ -282,6 +318,7 @@ internal class EngineForwardBackend(
     private val rules get() = dependencies.rules
     private val books get() = dependencies.books
     private val synth get() = dependencies.synthesizer
+    private val dialogue = ForwardDialogueOrder<ForwardPlanScope>()
 
     override fun voices(): List<VoiceDescriptor> = dependencies.voices()
 
@@ -297,6 +334,7 @@ internal class EngineForwardBackend(
         onRequestStarted()
         val prepareStarted = ElapsedClock.nanos()
         val (snapshot, config, rolesDigest) = rules.withConfigurationLock {
+            context.ensureActive()
             val config = settings.synthesisSnapshot()
             val available = voices()
             val requested = voiceId?.takeIf { it.isNotBlank() }
@@ -308,9 +346,9 @@ internal class EngineForwardBackend(
                     available.associate { it.systemName to it.gender }, rules.loadGenderHints())
                 val book = library.activeBook
                 val cues = library.cues?.active
-                val digest = app.noveltts.domain.DialogueSessionMemory.rolesDigest(rolesSet, cues)
-                val carryover = if (config.unattributedPolicy == app.noveltts.domain.UnattributedPolicy.INHERIT) {
-                    app.noveltts.domain.DialogueSessionMemory.peek(
+                val digest = DialogueSessionMemory.rolesDigest(rolesSet, cues)
+                val carryover = if (config.unattributedPolicy == UnattributedPolicy.INHERIT) {
+                    DialogueSessionMemory.peek(
                         scope = "http",
                         bookId = book?.id.orEmpty(),
                         bookRevision = book?.revision.orEmpty(),
@@ -321,11 +359,12 @@ internal class EngineForwardBackend(
                     config.builtInRoles.withVoices(requested ?: config.narratorVoice, config.dialogueVoice), rolesSet, rules.loadReplacements(), config.punctuationFilter,
                     available, config.maxSegmentChars, config.unattributedPolicy, book, carryover, cues))
             }
+            catch (error: app.noveltts.domain.PipelineLimitException) { throw error }
             catch (_: Exception) { throw ForwardHttpException(503, "rules_unavailable", "规则无法读取，请在应用内恢复配置") }
             Triple(snapshot, config, loadedRoles)
         }
-        val plan = try { snapshot.build() }
-        catch (error: app.noveltts.domain.PipelineLimitException) { throw ForwardHttpException(400, "rules_limit", error.message ?: "规则处理失败") }
+        context.ensureActive()
+        val plan = snapshot.build()
         context.ensureActive()
         if (plan.segments.isEmpty()) throw ForwardHttpException(400, "no_audio", "没有可朗读片段或可用音色")
         val collector = ForwardPcmCollector(context = context)
@@ -334,9 +373,10 @@ internal class EngineForwardBackend(
         fun segmentSpeaker(planned: app.noveltts.engine.PlannedSegment): String =
             planned.segment.roleName?.takeIf { it.isNotBlank() }
                 ?: if (planned.segment.isDialogue) "默认对话" else "旁白"
-        val handle = synchronized(synth) {
-            dependencies.configureSynthesizer(config)
-            context.ensureActive()
+        val scope = if (snapshot.book?.discoverCharacters == true || !config.cacheEnabled) null else
+            ForwardPlanScope(config, snapshot.book?.id, snapshot.book?.revision, rolesDigest,
+                snapshot.replacements, VoicePackEvents.revision)
+        fun submit(allowBypass: Boolean) =
             synth.synthesize(
                 plan.segments,
                 rate,
@@ -362,10 +402,21 @@ internal class EngineForwardBackend(
                 },
                 maxBatchChars = config.maxSegmentChars,
                 incrementalDelivery = false,
+                allowHttpCacheBypass = allowBypass,
             )
-        }
-        context.attach(handle)
-        return try { collector.await(context).also {
+        var ticket: ForwardDialogueOrder.Ticket<ForwardPlanScope>? = null
+        var commit: (() -> Unit)? = null
+        try {
+            val handle = synchronized(synth) {
+                dependencies.configureSynthesizer(config)
+                context.ensureActive()
+                val pending = dialogue.begin(scope)
+                ticket = pending
+                submit(pending.allowBypass)
+            }
+            context.attach(handle)
+            val audio = collector.await(context)
+            context.detach()
             context.ensureActive()
             onRequestFinished()
             val updatedBook = if (snapshot.book?.discoverCharacters == true) {
@@ -375,19 +426,15 @@ internal class EngineForwardBackend(
                 books.recordCompletedCandidates(snapshot.book, snapshot.text, usable.keys, usable, hints, globalNames, snapshot.cues)?.activeBook
             } else null
             val effectiveBook = updatedBook?.takeIf { it.id == snapshot.book?.id } ?: snapshot.book
-            if (config.unattributedPolicy == app.noveltts.domain.UnattributedPolicy.INHERIT) {
-                app.noveltts.domain.DialogueSessionMemory.commit(
-                    scope = "http",
-                    bookId = effectiveBook?.id.orEmpty(),
-                    bookRevision = effectiveBook?.revision.orEmpty(),
-                    rolesDigest = rolesDigest,
-                    carryover = plan.pipeline.nextCarryover,
-                )
-            } else {
-                app.noveltts.domain.DialogueSessionMemory.clear("http")
-            }
-        } }
-        catch (error: Exception) { handle.cancel(); throw error }
+            val bookId = effectiveBook?.id.orEmpty()
+            val revision = effectiveBook?.revision.orEmpty()
+            val carryover = if (config.unattributedPolicy == UnattributedPolicy.INHERIT) plan.pipeline.nextCarryover else null
+            context.ensureActive()
+            commit = { DialogueSessionMemory.commit("http", bookId, revision, rolesDigest, carryover) }
+            return audio
+        } finally {
+            ticket?.let { dialogue.complete(it, commit) }
+        }
     }
     fun shutdown() { dependencies.close() }
 }

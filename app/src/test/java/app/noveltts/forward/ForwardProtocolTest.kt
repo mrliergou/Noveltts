@@ -143,11 +143,10 @@ class ForwardProtocolTest {
             }
             assertEquals(expectedWritten, underlying.writtenBeforeFailure)
             val failure = DiagnosticsLog.entries().last { it.message == "HTTP 请求 ${ctx.id} 处理失败" }
-            assertEquals(
+            assertTrue(failure.detail.orEmpty().startsWith(
                 "stage=write-audio-response response-bytes-written=$expectedWritten " +
-                    "response-bytes-total=$expectedTotal error=IOException · Broken pipe",
-                failure.detail,
-            )
+                    "response-bytes-total=$expectedTotal status=499 code=response_interrupted error=IOException elapsed="))
+            assertFalse(failure.detail.orEmpty().contains("Broken pipe"))
             assertEquals("write-audio-response", ctx.currentStage)
         }
     }
@@ -180,13 +179,161 @@ class ForwardProtocolTest {
             // The component whose flush failed is not counted; only previously flushed components are included.
             val expectedWritten = if (failAtFlush == 1) 0L else headerBytes.size.toLong()
             val failure = DiagnosticsLog.entries().last { it.message == "HTTP 请求 ${ctx.id} 处理失败" }
-            assertEquals(
+            assertTrue(failure.detail.orEmpty().startsWith(
                 "stage=write-audio-response response-bytes-written=$expectedWritten " +
-                    "response-bytes-total=$expectedTotal error=IOException · Broken pipe",
-                failure.detail,
-            )
+                    "response-bytes-total=$expectedTotal status=499 code=response_interrupted error=IOException elapsed="))
+            assertFalse(failure.detail.orEmpty().contains("Broken pipe"))
             assertEquals("write-audio-response", ctx.currentStage)
         }
+    }
+
+    private fun runTts(
+        ctx: ForwardRequestContext,
+        output: ByteArrayOutputStream = ByteArrayOutputStream(),
+        synthesize: (ForwardRequestContext) -> ForwardAudio = { ForwardAudio(24_000, byteArrayOf(1, 0)) },
+    ): ByteArrayOutputStream {
+        val fake = object : ForwardSynthesisBackend by backend {
+            override fun synthesize(voiceId: String?, text: String, rate: Float, pitch: Float, volume: Float,
+                context: ForwardRequestContext) = synthesize(context)
+        }
+        TtsHttpHandler(fake) { ForwardConfig() }.handle(input("GET /tts?text=test HTTP/1.1\r\n\r\n"), output, ctx)
+        return output
+    }
+
+    private fun outcomes(ctx: ForwardRequestContext) = DiagnosticsLog.entries().filter {
+        it.message.substringBeforeLast(' ') == "HTTP 请求 ${ctx.id}" &&
+            it.message.substringAfterLast(' ') in setOf("已写出音频响应", "处理失败", "终止")
+    }
+
+    @Test
+    fun alreadyClosedDeadlineDoesNotParseInputOrAttemptAnErrorWrite() {
+        var now = 0L
+        val ctx = ForwardRequestContext(50) { now }
+        val output = ByteArrayOutputStream()
+        now = 51
+        TtsHttpHandler(backend) { throw AssertionError("expired before configuration") }
+            .handle(input("GET /tts?text=hi HTTP/1.1\r\n\r\n"), output, ctx, canRespond = { false })
+        assertEquals(0, output.size())
+        assertTrue(outcomes(ctx).single().detail.orEmpty().contains("status=504"))
+    }
+
+    @Test
+    fun interruptedErrorResponseIsReportedWithoutChangingClassification() {
+        val ctx = ForwardRequestContext()
+        val broken = object : ByteArrayOutputStream() {
+            override fun flush() { throw java.io.IOException("failed flush") }
+        }
+        runTts(ctx, broken) { throw ForwardHttpException(400, "rules_limit", "test") }
+        assertEquals("rules_limit", error { ctx.ensureActive() }.code)
+        assertEquals(1, outcomes(ctx).size)
+        assertTrue(DiagnosticsLog.entries().any { it.message == "HTTP 请求 ${ctx.id} 错误响应写回" && it.detail == "flushed=false" })
+    }
+
+    @Test
+    fun deadlineWinsOverLateRulesFailureEvenWhenTimerHasNotRun() {
+        for (timerRan in listOf(false, true)) {
+            var now = 0L
+            val ctx = ForwardRequestContext(100) { now }
+            val output = runTts(ctx) {
+                now = 100
+                if (timerRan) it.cancel("超时", 504, "request_timeout")
+                throw ForwardHttpException(400, "rules_limit", "规则展开超限")
+            }
+            assertTrue(output.toString("UTF-8").startsWith("HTTP/1.1 504"))
+            assertEquals("request_timeout", error { ctx.ensureActive() }.code)
+            assertTrue(outcomes(ctx).single().detail.orEmpty().contains("status=504"))
+        }
+    }
+
+    @Test
+    fun cancelledRequestDoesNotWriteErrorsOrCancelTwice() {
+        for (disconnected in listOf(true, false)) {
+            val ctx = ForwardRequestContext()
+            val cancellations = AtomicInteger()
+            val output = runTts(ctx) {
+                it.attach(object : SynthesisHandle { override fun cancel() { cancellations.incrementAndGet() } })
+                if (disconnected) it.cancel() else it.cancel("停止", 503, "service_stopped")
+                throw IllegalStateException("late failure")
+            }
+            ctx.cancel()
+            assertEquals(0, output.size())
+            assertEquals(1, cancellations.get())
+            assertEquals(if (disconnected) 499 else 503, error { ctx.ensureActive() }.status)
+            assertEquals(1, outcomes(ctx).size)
+        }
+    }
+
+    @Test
+    fun interruptedWavNeverAppendsErrorResponseEvenIfStreamRecovers() {
+        for (at in 1..3) {
+            val ctx = ForwardRequestContext()
+            val output = object : ByteArrayOutputStream() {
+                var writes = 0
+                override fun write(bytes: ByteArray, off: Int, len: Int) {
+                    if (++writes == at) {
+                        super.write(bytes, off, 1)
+                        throw java.io.IOException("interrupted")
+                    }
+                    super.write(bytes, off, len)
+                }
+            }
+            runTts(ctx, output)
+            assertEquals(at, output.writes)
+            assertEquals(1, outcomes(ctx).size)
+        }
+    }
+
+    @Test
+    fun elapsedDeadlineDuringFlushStopsNextWriteAndSuppressesLateSuccess() {
+        for (at in 1..3) {
+            var now = 0L
+            val ctx = ForwardRequestContext(100) { now }
+            val output = object : ByteArrayOutputStream() {
+                var flushes = 0
+                override fun flush() { if (++flushes == at) now = 100 }
+            }
+            runTts(ctx, output)
+            assertEquals(at, output.flushes)
+            assertEquals("request_timeout", error { ctx.ensureActive() }.code)
+            assertTrue(outcomes(ctx).single().detail.orEmpty().contains("status=504"))
+        }
+    }
+
+    @Test
+    fun stopDuringLastFlushWinsExactlyOnce() {
+        val ctx = ForwardRequestContext()
+        val flushing = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val pool = Executors.newSingleThreadExecutor()
+        try {
+            val response = pool.submit {
+                runTts(ctx, object : ByteArrayOutputStream() {
+                    var flushes = 0
+                    override fun flush() {
+                        if (++flushes == 3) {
+                            flushing.countDown()
+                            assertTrue(release.await(3, TimeUnit.SECONDS))
+                        }
+                    }
+                })
+            }
+            assertTrue(flushing.await(3, TimeUnit.SECONDS))
+            ctx.cancel("停止", 503, "service_stopped")
+            release.countDown()
+            response.get(3, TimeUnit.SECONDS)
+            assertTrue(outcomes(ctx).single().detail.orEmpty().contains("code=service_stopped"))
+        } finally {
+            release.countDown()
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun successfulResponseCannotBeReclassifiedByLateStop() {
+        val ctx = ForwardRequestContext()
+        runTts(ctx)
+        ctx.cancel("停止", 503, "service_stopped")
+        assertTrue(outcomes(ctx).single().message.endsWith("已写出音频响应"))
     }
 
     @Test
@@ -209,6 +356,10 @@ class ForwardProtocolTest {
     fun collectorConnectionWatcherRequestQueueAndLegadoExport() {
         val emptyCollector = ForwardPcmCollector().apply { onComplete() }
         assertEquals("no_audio", error { emptyCollector.await(ForwardRequestContext()) }.code)
+        val spent = ForwardPcmCollector().apply { onError(SynthesisError.RETRY_BUDGET_EXHAUSTED, "timeout") }
+        val timeout = error { spent.await(ForwardRequestContext()) }
+        assertEquals(504, timeout.status)
+        assertEquals("retry_budget_exhausted", timeout.code)
 
         val limitedBuf = ByteArrayOutputStream()
         val limitedCollector = ForwardPcmCollector(maximumBytes = 8, pcm = limitedBuf).apply {

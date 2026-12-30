@@ -23,8 +23,9 @@ data class SynthesisRequest(
     val timing: app.noveltts.engine.RequestTiming = app.noveltts.engine.RequestTiming(requestId, segmentId),
     /** The foreground voice check publishes success only after inspecting the returned PCM. */
     val voiceCheck: Boolean = false,
-    /** HTTP-only recovery hint for eligible unauthenticated Edge attempts with a same-voice retry left. */
+    /** HTTP or system TTS, only before PCM and with a same-voice Edge retry left. */
     val shortEdgeFirstFrame: Boolean = false,
+    val attemptNumber: Int = 1,
 )
 
 data class EngineRequestOptions(val edgeEndpoint: String, val timeoutSec: Int)
@@ -64,6 +65,7 @@ object SynthesisError {
     const val NO_AUDIO = -11
     const val SERVICE_ACCESS = -12
     const val MODEL_MISMATCH = -13
+    const val RETRY_BUDGET_EXHAUSTED = -14
 }
 
 internal fun synthesisTimeoutMillis(textLength: Int, configuredMillis: Long): Long {

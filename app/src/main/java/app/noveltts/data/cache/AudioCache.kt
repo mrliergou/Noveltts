@@ -45,6 +45,9 @@ class AudioCache(
         }
     }
 
+    /** 仅用于排队前的完整性初筛。实际读取仍需租约，未采用的探测不计入命中率。 */
+    internal fun hasEntry(key: String): Boolean = fileFor(key).isFile
+
     fun acquireRead(key: String): CacheReadLease? = synchronized(lock) {
         val file = lookup(key) ?: return@synchronized null
         val protection = ActiveAudioFiles.protect(file)

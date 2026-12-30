@@ -59,6 +59,7 @@ fun isFatal(code: Int): Boolean = when (code) {
     SynthesisError.MODEL_MISMATCH,
     SynthesisError.RESOURCE_LIMIT,
     SynthesisError.BUSY,
+    SynthesisError.RETRY_BUDGET_EXHAUSTED,
     SynthesisError.CANCELLED,
     401, 403, 429,
     -> true

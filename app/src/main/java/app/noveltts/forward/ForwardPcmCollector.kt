@@ -52,10 +52,15 @@ internal class ForwardPcmCollector(
                 SynthesisError.BAD_REQUEST, SynthesisError.NO_AUDIO -> 400
                 SynthesisError.RESOURCE_LIMIT -> 413
                 SynthesisError.BUSY -> 503
+                SynthesisError.RETRY_BUDGET_EXHAUSTED -> 504
                 else -> 500
             }
-            failure = ForwardHttpException(status,
-                if (code == SynthesisError.NO_AUDIO) "no_audio" else "synthesis_failed", message ?: "语音合成失败")
+            val reason = when (code) {
+                SynthesisError.NO_AUDIO -> "no_audio"
+                SynthesisError.RETRY_BUDGET_EXHAUSTED -> "retry_budget_exhausted"
+                else -> "synthesis_failed"
+            }
+            failure = ForwardHttpException(status, reason, message ?: "语音合成失败")
             finished = true
             done.countDown()
         }

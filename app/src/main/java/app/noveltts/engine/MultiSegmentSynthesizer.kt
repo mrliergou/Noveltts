@@ -117,7 +117,7 @@ class MultiSegmentSynthesizer(
         Thread(runnable, "noveltts-plan").apply { isDaemon = true }
     }
 
-    /** 预取线程：应用内整篇朗读和系统 TTS 在线请求按需创建。 */
+    /** 入口独享。应用内与系统 TTS 预取下一段，HTTP 仅在请求重叠时检查完整缓存。 */
     private val prefetchExecutor = lazy {
         Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "noveltts-prefetch").apply { isDaemon = true }
@@ -191,6 +191,8 @@ class MultiSegmentSynthesizer(
         requestDeadlineNanos: Long? = null,
         /** 是否对支持流式的后端启用首块即交付；整句缓冲型调用方（如 HTTP 转发）关闭后可在中途断流时自动重试。 */
         incrementalDelivery: Boolean = true,
+        systemTts: Boolean = false,
+        allowHttpCacheBypass: Boolean = false,
     ): SynthesisHandle {
         val capturedOptions = options ?: engines?.requestOptions()
         val originalSegments = segments.toList()
@@ -214,7 +216,7 @@ class MultiSegmentSynthesizer(
             playback, retryPolicy, silenceMs, spoolTimeoutMs, capturedOptions, cache?.enabled == true,
             segments.flatMap { listOfNotNull(it.voice, it.standbyVoice) }.distinctBy { it.systemName }.associate { voice -> voice.systemName to
                 if (engines != null && capturedOptions != null) engines.cacheRevision(voice, capturedOptions) else EngineManager.cacheRevisionFor(voice, capturedOptions) }, requestId,
-            lookahead && batches.size > 1, requestDeadlineNanos, incrementalDelivery)
+            lookahead && batches.size > 1, requestDeadlineNanos, incrementalDelivery, systemTts)
         DiagnosticsLog.debug(Category.SPEECH, "请求 $requestId 批次规划",
             "${segments.size} 原片段 → ${batches.size} 合成批次 · lookahead=${job.lookahead}")
         jobs.add(job)
@@ -233,11 +235,8 @@ class MultiSegmentSynthesizer(
             jobs.remove(job)
             return handle
         }
-        enqueue(job) {
-            spoolDir.mkdirs()
-            emitChapterSfxIfNeeded(job)
-            spoolAt(job, 0)
-        }
+        val overlappingHttp = !incrementalDelivery && requestDeadlineNanos != null && !job.lookahead && jobs.size > 1
+        enqueue(job, overlappingHttp, allowHttpCacheBypass)
         return handle
     }
 
@@ -264,18 +263,31 @@ class MultiSegmentSynthesizer(
      * 计划线程的统一入口：执行器可能已经 shutdown（onDestroy 之后仍有请求在路上），
      * 而且任何一段的回调异常都不允许把进程带崩。
      */
-    private fun enqueue(job: Job, block: () -> Unit) {
+    private fun enqueue(job: Job, dispatchHttp: Boolean = false, allowBypass: Boolean = false) {
         val task = Runnable {
             val wake = runCatching { wakeLease?.invoke() }.getOrNull()
+            var ready: List<Prepared.Cached>? = null
             try { runCatching {
                 if (stopped(job)) return@Runnable
                 if (job.expired()) {
                     failJob(job, 0, SynthesisError.SYNTHESIS_FAILED, "排队时请求已超时")
                     return@Runnable
                 }
+                if (dispatchHttp) {
+                    // 所有重叠请求按提交顺序分流。只允许读取现有文件，未命中仍在计划线程串行复查。
+                    if (allowBypass) ready = readyHttpCache(job)
+                    if (ready == null) {
+                        if (!stopped(job)) enqueue(job)
+                        return@Runnable
+                    }
+                }
                 DiagnosticsLog.key(Category.SPEECH, "请求 ${job.requestId} 开始",
-                    "${job.segments.size} 段 · 队列等待 ${job.elapsedMs()} ms")
-                block()
+                    "${job.segments.size} 段 · 队列等待 ${job.elapsedMs()} ms" + if (ready != null) " · http-cache-ready" else "")
+                if (ready == null) {
+                    spoolDir.mkdirs()
+                    emitChapterSfxIfNeeded(job)
+                }
+                spoolAt(job, ready)
             }.onFailure { error ->
                 if (error is InterruptedException && stopped(job)) {
                     Thread.currentThread().interrupt()
@@ -284,11 +296,12 @@ class MultiSegmentSynthesizer(
                 DiagnosticsLog.error(Category.SPEECH, "合成计划线程异常", error.message?.take(200))
                 failJob(job, 0, SynthesisError.SYNTHESIS_FAILED, error.message ?: "合成线程异常")
             } } finally {
+                ready?.forEach { it.release() }
                 runCatching { wake?.close() }
                 if (job.cancelled.get() || job.failed.get() || job.completed.get()) jobs.remove(job)
             }
         }
-        runCatching { executor.execute(task) }.onFailure {
+        runCatching { (if (dispatchHttp) prefetchExecutor.value else executor).execute(task) }.onFailure {
             DiagnosticsLog.warn(Category.SPEECH, "合成执行器已关闭，放弃本次朗读")
             if (!job.cancelled.get()) job.listener.onError(SynthesisError.NOT_READY, "合成线程已关闭")
             jobs.remove(job)
@@ -351,13 +364,21 @@ class MultiSegmentSynthesizer(
      * 下一段要等上一段播完才开始合成。[Job.lookahead] 打开时，当前段一到手就让预取线程
      * 去准备下一段：最多一段在播、一段在备，不会一口气合成整章。
      */
-    private fun spoolAt(job: Job, index: Int) {
+    private fun spoolAt(job: Job, readyCache: List<Prepared.Cached>?) {
         var ahead: Prefetch? = null
         try {
-            for (position in index until job.segments.size) {
+            for (position in job.segments.indices) {
                 if (stopped(job)) return
                 val startedAt = ElapsedClock.nanos()
-                val prepared = if (job.lookahead) {
+                val prepared = if (readyCache != null) {
+                    if (job.expired()) {
+                        failJob(job, position, SynthesisError.SYNTHESIS_FAILED, "请求已超时")
+                        return
+                    }
+                    job.progress?.onSegmentStart(position, job.segments.size, job.segments[position].segment.text)
+                    if (stopped(job)) return
+                    readyCache[position]
+                } else if (job.lookahead) {
                     val current = ahead ?: prefetch(job, position)
                     // Keep ownership until await transfers the artifact; interruption must discard it.
                     ahead = current
@@ -515,6 +536,7 @@ class MultiSegmentSynthesizer(
                 val request = buildRequest(job, planned, voice).copy(
                     prefetch = job.lookahead && index > 0,
                     preferFreshConnection = attempt > 1,
+                    attemptNumber = attempt,
                     shortEdgeFirstFrame = job.shouldUseShortEdgeFirstFrame(voice, attempt),
                 )
                 val attemptStarted = ElapsedClock.nanos()
@@ -572,15 +594,17 @@ class MultiSegmentSynthesizer(
                 )
                 // 失败只返回、不在这里 failJob：预取时上一段可能还在播，由 play() 在轮到本段时再报。
                 if (isFatal(outcome.code)) return Prepared.Failed(lastCode, lastMessage)
-                if (!voice.requiresAccount && job.retryPolicy.shouldRetry(outcome.code, attempt)) {
-                    if (!pauseBeforeRetry(job, job.retryPolicy.retryDelayMillis(attempt))) return Prepared.Stopped
-                    attempt += 1
-                    continue
+                val retry = !voice.requiresAccount && job.retryPolicy.shouldRetry(outcome.code, attempt)
+                if (!retry && (candidateIndex == candidates.lastIndex || !job.retryPolicy.allowsStandby(outcome.code))) {
+                    return Prepared.Failed(lastCode, lastMessage)
                 }
-                if (!job.retryPolicy.allowsStandby(outcome.code)) return Prepared.Failed(lastCode, lastMessage)
-                if (candidateIndex < candidates.lastIndex &&
-                    !pauseBeforeRetry(job, job.retryPolicy.retryDelayMillis(attempt))) return Prepared.Stopped
-                break // 同音色不再重试，换备用音色
+                val delayMs = job.retryPolicy.retryDelayMillis(attempt)
+                if (!job.canWaitForRetry(delayMs)) {
+                    return Prepared.Failed(SynthesisError.RETRY_BUDGET_EXHAUSTED, "请求剩余时间不足以再次尝试")
+                }
+                if (!pauseBeforeRetry(job, delayMs)) return Prepared.Stopped
+                if (!retry) break
+                attempt += 1
             }
         }
 
@@ -796,7 +820,8 @@ class MultiSegmentSynthesizer(
                 }
                 resumed = true
                 attemptNumber += 1
-                request = prepared.request.copy(preferFreshConnection = true, shortEdgeFirstFrame = false)
+                request = prepared.request.copy(preferFreshConnection = true, shortEdgeFirstFrame = false,
+                    attemptNumber = attemptNumber)
                 val nextResumeFrom = deliveredBytes
                 attempt = startSpool(job, request, prepared.voice)
                 resumedAttempts += attempt
@@ -840,14 +865,49 @@ class MultiSegmentSynthesizer(
      */
     private fun isCacheable(voice: VoiceDescriptor): Boolean = !voice.draftPreview
 
+    private fun readyHttpCache(job: Job): List<Prepared.Cached>? {
+        val cache = cache ?: return null
+        if (!job.cacheEnabled || !cache.enabled || job.segments.size > MAX_READY_BATCHES) return null
+        val first = job.segments.first().segment
+        if (app.noveltts.domain.ChapterTitleDetector.isChapterTitle(first.text, first.isDialogue)) return null
+        val keys = job.segments.mapIndexed { index, planned ->
+            val key = readKey(job, planned) ?: return null
+            if (!cache.hasEntry(key)) {
+                DiagnosticsLog.debug(Category.SPEECH, "请求 ${job.requestId} · http-cache-queued",
+                    "first-miss=$index batches=${job.segments.size}")
+                return null
+            }
+            key
+        }
+        val held = ArrayList<Prepared.Cached>(keys.size)
+        try {
+            for ((index, key) in keys.withIndex()) {
+                if (stopped(job) || job.expired()) return null
+                held += acquireCached(job, job.segments[index], key) ?: return null
+            }
+            return held
+        } finally {
+            if (held.size != keys.size) held.forEach { it.release() }
+        }
+    }
+
     private fun cachedFor(job: Job, planned: PlannedSegment): Prepared.Cached? {
-        val cache = this.cache ?: return null
+        val key = readKey(job, planned) ?: return null
+        return acquireCached(job, planned, key)
+    }
+
+    private fun readKey(job: Job, planned: PlannedSegment): String? {
         val voice = planned.voice
         if (!job.cacheEnabled || !isCacheable(voice)) return null
         if (voice.requiresAccount && (!voice.usable || !accountCheck(voice))) return null
         val request = buildRequest(job, planned, voice)
         if (request.voiceCheck) return null
-        val key = cacheKeyOf(request, job)
+        return cacheKeyOf(request, job)
+    }
+
+    private fun acquireCached(job: Job, planned: PlannedSegment, key: String): Prepared.Cached? {
+        val cache = this.cache ?: return null
+        val voice = planned.voice
         val lease = cache.acquireRead(key) ?: return null
         val length = lease.file.length()
         if (!lease.file.isFile || length <= 0L || length > app.noveltts.engine.api.AudioBudget.SPOOL || length % BYTES_PER_FRAME != 0L) {
@@ -865,6 +925,10 @@ class MultiSegmentSynthesizer(
         val buffer = ByteArray(SPOOL_CHUNK_BYTES)
         var accountRevision = -1L
         while (!stopped(job)) {
+            if (job.expired()) {
+                failJob(job, index, SynthesisError.SYNTHESIS_FAILED, "读取缓存时请求已超时")
+                return false
+            }
             if (prepared.voice.requiresAccount && accountRevision != app.noveltts.data.voicepack.VoicePackEvents.revision) {
                 accountRevision = app.noveltts.data.voicepack.VoicePackEvents.revision
                 if (!accountCheck(prepared.voice)) {
@@ -1207,12 +1271,16 @@ class MultiSegmentSynthesizer(
         private val requestDeadlineNanos: Long?,
         /** 是否对流式后端提前返回 Growing；整句缓冲型入口关闭后允许中途断流重试。 */
         val incrementalDelivery: Boolean = true,
+        val systemTts: Boolean,
     ) {
         private val createdAt = ElapsedClock.nanos()
         fun elapsedMs(): Long = (ElapsedClock.nanos() - createdAt) / 1_000_000
         fun expired() = requestDeadlineNanos != null && ElapsedClock.nanos() - requestDeadlineNanos >= 0L
+        fun canWaitForRetry(delayMs: Long) = incrementalDelivery || requestDeadlineNanos == null ||
+            requestDeadlineNanos - ElapsedClock.nanos() > TimeUnit.MILLISECONDS.toNanos(delayMs)
         fun shouldUseShortEdgeFirstFrame(voice: VoiceDescriptor, attempt: Int): Boolean =
-            !incrementalDelivery && requestDeadlineNanos != null && !voice.requiresAccount &&
+            (systemTts || (!incrementalDelivery && requestDeadlineNanos != null)) &&
+                !voice.requiresAccount && !voice.draftPreview &&
                 app.noveltts.data.voicepack.SupportedOriginalEngines.isEdgeCompatible(voice.engineCode) &&
                 retryPolicy.shouldRetry(SynthesisError.NETWORK_FAILED, attempt)
         fun canResumeEdgeStream(voice: VoiceDescriptor, completedAttempts: Int, code: Int): Boolean =
@@ -1233,6 +1301,7 @@ class MultiSegmentSynthesizer(
         const val SAMPLE_RATE_HZ = 24_000
         const val SPOOL_CHUNK_BYTES = 4 * 1024
         const val MAX_STANDBY_VOICES = 2
+        const val MAX_READY_BATCHES = 8 // 限制一次提前打开的文件描述符数量
         const val DEFAULT_SILENCE_MS = 80
         const val MAX_SILENCE_MS = 2_000
         const val DEFAULT_REQUEST_TIMEOUT_SEC = 60

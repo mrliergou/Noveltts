@@ -196,7 +196,7 @@ class EdgeTtsEngine(
             if (reused) {
                 val now = ElapsedClock.nanos()
                 DiagnosticsLog.key(Category.ENGINE, "请求 ${request.requestId} · ${request.segmentId} · edge-connection",
-                    "conn=${socket.serial} mode=reused age=${socket.ageMs(now)}ms idle=${socket.idleMs(now)}ms")
+                    "conn=${socket.serial} mode=reused age=${socket.ageMs(now)}ms idle=${socket.idleMs(now)}ms attempt=${request.attemptNumber}")
                 request.timing.mark("connected-reused")
                 request.timing.mark("connected")
             }
@@ -224,6 +224,9 @@ class EdgeTtsEngine(
             var decodeMarked = false
             var healthyForReuse = false
             var returnedToPool = false
+            var sentAt: Long? = null
+            var firstFrameAt: Long? = null
+            var firstPcmAt: Long? = null
             val decoder = Mp3PcmDecoder.Stream(
                 gain = request.volume,
                 deadlineNanos = request.deadlineNanos,
@@ -232,6 +235,7 @@ class EdgeTtsEngine(
                 if (pcm.isEmpty() || cancelled.get() || closed.get()) return@Stream
                 if (!started) {
                     started = true
+                    firstPcmAt = ElapsedClock.nanos()
                     listener.onStart(24_000, AudioFormat.ENCODING_PCM_16BIT, 1)
                 }
                 var offset = 0
@@ -248,7 +252,9 @@ class EdgeTtsEngine(
                 if (!socket.send(ssmlMessage(ssml, turnId))) {
                     throw IOException("在线语音连接写入失败")
                 }
-                val firstFrame = EdgeFirstFrame(reused, ElapsedClock.nanos(), request.shortEdgeFirstFrame)
+                val sent = ElapsedClock.nanos()
+                sentAt = sent
+                val firstFrame = EdgeFirstFrame(reused, sent, request.shortEdgeFirstFrame)
                 var streamStall: EdgeStreamStall? = null
                 request.timing.enter(if (reused) "edge-wait-reused" else "edge-wait-new")
                 while (true) {
@@ -283,6 +289,7 @@ class EdgeTtsEngine(
                         is StreamEvent.Audio -> {
                             if (!decodeMarked) {
                                 decodeMarked = true
+                                firstFrameAt = event.receivedNanos
                                 streamStall = EdgeStreamStall(event.receivedNanos)
                                 request.timing.enter("decode-start")
                             } else {
@@ -330,6 +337,13 @@ class EdgeTtsEngine(
                 if (!returnedToPool) {
                     activeSocket.compareAndSet(socket, null)
                     socket.closeNow()
+                }
+                sentAt?.let { sent ->
+                    fun sinceSend(time: Long?) = time?.let { (it - sent) / 1_000_000 } ?: -1L
+                    DiagnosticsLog.debug(Category.ENGINE, "请求 ${request.requestId} · ${request.segmentId} · edge-turn",
+                        "attempt=${request.attemptNumber} conn=${socket.serial} reused=$reused " +
+                            "sent-budget-ms=${request.remainingTimeoutMillis(sent)} frame-ms=${sinceSend(firstFrameAt)} " +
+                            "pcm-ms=${sinceSend(firstPcmAt)} remaining-ms=${request.remainingTimeoutMillis()}")
                 }
             }
         }
@@ -387,7 +401,7 @@ class EdgeTtsEngine(
                 val socket = PooledSocket(endpointKey, webSocket, now, serial)
                 val stages = EdgeConnectionPolicy.handshake((now - startNanos) / 1_000_000, startMs,
                     response.sentRequestAtMillis, response.receivedResponseAtMillis)
-                DiagnosticsLog.key(Category.ENGINE, logTitle, "conn=$serial mode=new result=open $stages")
+                DiagnosticsLog.key(Category.ENGINE, logTitle, "conn=$serial mode=new result=open $stages attempt=${request.attemptNumber}")
                 holder.set(socket)
                 if (!webSocket.send(speechConfigMessage())) {
                     openFailure.compareAndSet(null, IOException("Edge 初始化配置发送失败"))
@@ -515,7 +529,7 @@ class EdgeTtsEngine(
         } catch (error: Exception) {
             val result = if (cancelled.get() || closed.get()) "cancelled" else error.javaClass.simpleName
             DiagnosticsLog.key(Category.ENGINE, logTitle,
-                "conn=$serial mode=new result=$result open=${(ElapsedClock.nanos() - startNanos) / 1_000_000}ms")
+                "conn=$serial mode=new result=$result open=${(ElapsedClock.nanos() - startNanos) / 1_000_000}ms attempt=${request.attemptNumber}")
             throw error
         } finally {
             pendingHandshake.compareAndSet(ws, null)
