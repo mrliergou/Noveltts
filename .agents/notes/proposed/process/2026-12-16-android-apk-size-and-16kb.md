@@ -10,9 +10,9 @@ Status: proposed
 
 ## Proposal
 
-1.3.1-beta.11 提前采用[阶段 1–3 的构建方案](../../implemented/process/2026-12-20-r8-shrinking-and-native-lib-trimming.md)，保留离线 SDK 1.37.0。小米已测试可调试的 beta 包，正式签名 release 仍待验收。
+1.3.1-beta.11 起已采用[阶段 1–3 的构建方案](../../implemented/process/2026-12-20-r8-shrinking-and-native-lib-trimming.md)（`beta.14` 测试包体积稳定在 ~42.0 MiB），保留离线 SDK 1.37.0。小米已测试可调试的 beta 包，正式签名 release 随 1.3.1 发布验收。
 
-1.4.0 继续验证新版微软 Embedded SDK、旧模型授权和 16 KB 内存页兼容性（现有 `microsoft` 离线包继续支持；新增离线引擎与现成离线包适配已于 2026-12-21 放弃，见[被否提案](../../rejected/architecture/2026-12-16-independent-engine-adapters.md)）。优先维护一个含离线合成的 arm64 完整包，按相同变体跟踪体积。以下样包仅供实验对照。
+后续小版本（待 `1.3.1` 稳定发布并按 `1.3.x` 路线推进时）按大页设备与 SDK 升级条件择机推进阶段 4：验证新版微软 Embedded SDK、旧模型授权和 16 KB 内存页兼容性（现有 `microsoft` 离线包继续支持；新增离线引擎与现成离线包适配已于 2026-12-21 放弃，见[被否提案](../../rejected/architecture/2026-12-16-independent-engine-adapters.md)）。优先维护一个含离线合成的 arm64 完整包，按相同变体跟踪体积。以下样包仅供实验对照。
 
 ### 对照实验
 
