@@ -51,6 +51,34 @@
 - **本机可选样本评估**：`OnlinePackTest` 中读取本机旧包的两项用例与 `ReplacementFixtureAssessmentTest`（需设置 `NOVELTTS_FIXTURE_ASSESSMENT=1`）均带条件跳过；缺少本机 `test-fixtures/` 目录时常规单测全部自动通过。
 - **真机验证规范**：获明确授权后再安装或运行探针；操作前备份 `files/config` 与 `shared_prefs`，完成后完整还原并校验 SHA-256；默认采用无障碍节点采集（零截图），不改系统安全设置。
 
+### I-025 停声现场采集
+
+Windows PowerShell 7.4 及以上从仓库根目录运行。先用 [Test-I025.ps1](../tools/Test-I025.ps1) 检查工具。它用本机 .NET Framework 的 `csc.exe` 编译模拟 ADB，所有设备指令均发往模拟程序。
+
+```powershell
+.\tools\Test-I025.ps1
+```
+
+获授权后用 [Collect-I025.ps1](../tools/Collect-I025.ps1) 做两轮独立对照。先让阅读保持前台，再在游戏前台等阅读已有音频自然用完。使用非敏感编号段，核对原有日志设置，先记下设备时间。多台设备同时连接时指定 `-Serial`。端口、阅读包名、ADB 路径可用 `-Port`、`-ReaderPackage`、`-AdbPath` 指定。
+
+```powershell
+# 第一轮结束后再开始第二轮
+.\tools\Collect-I025.ps1 -Mode Watch -Label reader -DurationSeconds 4500
+.\tools\Collect-I025.ps1 -Mode Watch -Label game -DurationSeconds 4500
+```
+
+**停声时先留在原应用。** 即使没有触发提示，也在第二个 PowerShell 窗口运行下面第一条命令，标签中的 042 换成最后听清的编号。快照完成后再尝试恢复，记下操作、时间及实际听到的第一段，运行第二条命令。需要提前结束时，在第二个窗口执行监视器启动时打印的 `New-Item` 命令，等待清单写完。
+
+```powershell
+.\tools\Collect-I025.ps1 -Mode Snapshot -Label before-042
+.\tools\Collect-I025.ps1 -Mode Snapshot -Label after-043
+```
+
+`Watch` 默认录制 3600 秒，实时日志上限 512 MiB，自动快照最多 8 份，同类事件间隔 10 秒。按需设置 `-MaxLogMiB`、`-MaxSnapshots`、`-CooldownSeconds`。快照另占空间。采集只读设备，不清空日志、不发 HTTP 探针、不启动应用。USB 连接可能影响复现。日志与系统快照可能含正文、设备信息和其他应用活动，仅保存在本机 `.tmp`，不要直接外发。
+
+- 查看 `events.jsonl` 的设备时间、原始行号与触发结果，再按标签查 `verification.json` 的 `snapshots`。`partial` 或 `interrupted` 时检查每条命令的退出码、标准错误、时间与文件哈希。无触发只能说明未匹配到对应日志。
+- 快照中 `targets` 的 `groups` 区分实际冻结与冻结请求。`lastHansUpdate` 仅代表留存日志里该 UID 最近一次更新。`sockets.rows` 保留目标端口两侧的原始行，按 `source` 解释队列字段。空行或读取受限不能证明监听已退出。工具无法读取正式阅读包的内部下载任务、播放器队列或实听位置，仍需对照阅读错误导出和编号记录。详见[取证依据](../.agents/notes/implemented/testing/2026-12-28-beta16-reader-restart-and-idle-release.md#现场采集顺序与验证边界)。
+
 ## 修改时不能破坏的约束
 
 - **身份与存储**：主音色 ID 为 `noveltts:<packId>:<engineCode>:<voiceCode>`，旧 `multitts:` 引用原样保留；保留原版双 YAML 解析与 `multitts` 加密凭据只读兼容；离线包优先就近读 `license.txt` 再回退全局许可证。规则/备份仅读写 `schema 2`，书库保持内部 `schema 1`；文件损坏与不存在严格区分，局部修改须在配置锁内重读最新文件。
